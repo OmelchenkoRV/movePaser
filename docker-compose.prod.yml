@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   postgres_worker:
     # Production-specific settings
@@ -8,7 +6,8 @@ services:
     # Override database connection for production
     environment:
       # Database (External PostgreSQL on VPS host)
-      DB_HOST: localhost
+      # Use host.docker.internal which is mapped via extra_hosts
+      DB_HOST: host.docker.internal
       DB_PORT: ${DB_PORT:-5432}
       DB_NAME: ${DB_NAME:-rightmove}
       DB_USER: ${DB_USER:-postgres}

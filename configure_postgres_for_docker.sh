@@ -76,9 +76,9 @@ echo "Step 4: Verifying configuration..."
 echo "==================================="
 
 # Check PostgreSQL is listening
-if sudo netstat -tlnp | grep -q :5432; then
+if sudo ss -tlnp | grep -q :5432; then
     echo "✓ PostgreSQL is listening on port 5432"
-    sudo netstat -tlnp | grep :5432
+    sudo ss -tlnp | grep :5432
 else
     echo "✗ PostgreSQL is not listening on port 5432"
     exit 1
