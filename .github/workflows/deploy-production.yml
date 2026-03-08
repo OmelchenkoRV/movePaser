@@ -76,9 +76,11 @@ jobs:
           SMTP_HOST=smtp.ionos.co.uk
           SMTP_PORT=587
           SMTP_USER=${{ secrets.SMTP_USER }}
+          SMTP_USERNAME=${{ secrets.SMTP_USER }}
           SMTP_PASSWORD=${{ secrets.SMTP_PASSWORD }}
           SMTP_FROM_EMAIL=${{ secrets.SMTP_USER }}
           SMTP_FROM_NAME=Rightmove Property Alerts
+          FROM_NAME=Rightmove Property Alerts
           SMTP_USE_TLS=true
           NOTIFICATION_EMAILS=
 
