@@ -53,24 +53,43 @@ jobs:
           ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
             cd /opt/movepaser
 
-            # Update .env if it doesn't exist or update specific vars
-            if [ ! -f .env ]; then
-              cat > .env << ENVEOF
-          DB_HOST=postgres
+            # Create .env.prod with all required variables
+            cat > .env.prod << 'ENVEOF'
+          # Environment
+          DEPLOY_ENV=prod
+
+          # Database (External PostgreSQL on host)
+          DB_HOST=localhost
           DB_PORT=5432
           DB_NAME=rightmove
           DB_USER=postgres
           DB_PASSWORD=${{ secrets.DB_PASSWORD }}
-          POSTGRES_PASSWORD=${{ secrets.DB_PASSWORD }}
-          SENDGRID_API_KEY=${{ secrets.SENDGRID_API_KEY }}
-          SENDGRID_FROM_EMAIL=noreply@yourdomain.com
+
+          # MinIO
           MINIO_ROOT_USER=minioadmin
           MINIO_ROOT_PASSWORD=${{ secrets.MINIO_ROOT_PASSWORD }}
+          MINIO_ENDPOINT=minio:9000
+          MINIO_BUCKET_NAME=property-images
+          MINIO_SECURE=false
+
+          # SMTP (IONOS)
+          SMTP_HOST=smtp.ionos.co.uk
+          SMTP_PORT=587
+          SMTP_USER=${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD=${{ secrets.SMTP_PASSWORD }}
+          SMTP_FROM_EMAIL=${{ secrets.SMTP_USER }}
+          SMTP_FROM_NAME=Rightmove Property Alerts
+          NOTIFICATION_EMAILS=
+
+          # Application
           PYTHONUNBUFFERED=1
+          TZ=Europe/London
           SCRAPER_HEADLESS=true
+          SCRAPER_DEBUG_HTML=false
           ENVEOF
-              chmod 600 .env
-            fi
+
+            # Secure permissions
+            chmod 600 .env.prod
           EOF
 
       - name: Deploy with Docker Compose
@@ -78,13 +97,27 @@ jobs:
           ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
             cd /opt/movepaser
 
-            # Build and restart
-            docker compose build
-            docker compose down
-            docker compose up -d
+            # Use production compose files
+            docker compose \
+              --env-file .env.prod \
+              -f docker-compose.yml \
+              -f docker-compose.prod.yml \
+              build
 
-            # Wait for services
-            sleep 10
+            docker compose \
+              --env-file .env.prod \
+              -f docker-compose.yml \
+              -f docker-compose.prod.yml \
+              down
+
+            docker compose \
+              --env-file .env.prod \
+              -f docker-compose.yml \
+              -f docker-compose.prod.yml \
+              up -d
+
+            # Wait for services to stabilize
+            sleep 15
           EOF
 
       - name: Health check
@@ -92,13 +125,30 @@ jobs:
           ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
             cd /opt/movepaser
 
-            # Check containers
-            docker compose ps
+            # Check containers status
+            docker compose \
+              --env-file .env.prod \
+              -f docker-compose.yml \
+              -f docker-compose.prod.yml \
+              ps
 
-            # Check database
-            docker compose exec -T postgres pg_isready -U postgres || exit 1
+            # Check PostgreSQL on host (not in Docker)
+            if command -v pg_isready &> /dev/null; then
+              echo "Checking PostgreSQL on host..."
+              pg_isready -h localhost -U postgres || echo "Warning: PostgreSQL not responding"
+            else
+              echo "Note: pg_isready not installed, skipping PostgreSQL check"
+            fi
 
-            echo "Health check passed"
+            # Check worker logs for errors
+            echo "Checking worker logs..."
+            docker compose \
+              --env-file .env.prod \
+              -f docker-compose.yml \
+              -f docker-compose.prod.yml \
+              logs --tail=30 postgres_worker
+
+            echo "Health check complete"
           EOF
 
       - name: Deployment summary

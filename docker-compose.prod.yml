@@ -1,0 +1,61 @@
+version: '3.8'
+
+services:
+  postgres_worker:
+    # Production-specific settings
+    restart: always
+
+    # Override database connection for production
+    environment:
+      # Database (External PostgreSQL on VPS host)
+      DB_HOST: localhost
+      DB_PORT: ${DB_PORT:-5432}
+      DB_NAME: ${DB_NAME:-rightmove}
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD}
+
+      # MinIO
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      MINIO_SECURE: ${MINIO_SECURE:-false}
+      MINIO_BUCKET: ${MINIO_BUCKET_NAME:-property-images}
+
+      # SMTP
+      SMTP_HOST: ${SMTP_HOST}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USER}
+      SMTP_PASSWORD: ${SMTP_PASSWORD}
+      SMTP_USE_TLS: "true"
+      FROM_NAME: ${SMTP_FROM_NAME:-Rightmove Property Alerts}
+      NOTIFICATION_EMAILS: ${NOTIFICATION_EMAILS:-}
+
+      # Application
+      PYTHONUNBUFFERED: 1
+      TZ: ${TZ:-Europe/London}
+      SCRAPER_HEADLESS: ${SCRAPER_HEADLESS:-true}
+      SCRAPER_DEBUG_HTML: ${SCRAPER_DEBUG_HTML:-false}
+
+    # Production uses host network to access PostgreSQL on localhost
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    # Don't mount code volumes in production (code is in container)
+    volumes:
+      - ./logs:/app/logs
+
+  minio:
+    # Production-specific settings
+    restart: always
+
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+
+    # Use Docker volume in production (not bind mount)
+    volumes:
+      - minio_data:/data
+
+volumes:
+  minio_data:
+    driver: local
