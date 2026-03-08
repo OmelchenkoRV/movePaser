@@ -98,6 +98,8 @@ celerybeat-schedule
 
 # Environments
 .env
+.env.local
+.env.*.local
 .venv
 env/
 venv/
@@ -128,3 +130,5 @@ dmypy.json
 /Scripts
 /pyvenv.cfg
 
+# minio files
+minio_storage

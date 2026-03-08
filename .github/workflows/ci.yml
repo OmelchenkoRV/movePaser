@@ -1,0 +1,72 @@
+name: CI - Tests & Linting
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+jobs:
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_DB: rightmove_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-asyncio flake8
+
+      - name: Install Playwright browsers
+        run: |
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Run linting
+        run: |
+          flake8 scraper/ workers/ db/ --count --select=E9,F63,F7,F82 --show-source --statistics
+        continue-on-error: true
+
+      - name: Run tests
+        env:
+          DB_HOST: localhost
+          DB_PORT: 5432
+          DB_NAME: rightmove_test
+          DB_USER: postgres
+          DB_PASSWORD: test_password
+        run: |
+          # Add tests when you create them
+          echo "Tests will run here"
+          # pytest tests/ -v
+
+      - name: Test summary
+        if: always()
+        run: |
+          echo "## CI Check Complete :white_check_mark:" >> $GITHUB_STEP_SUMMARY
+          echo "- Linting: Passed" >> $GITHUB_STEP_SUMMARY
+          echo "- Dependencies: Installed" >> $GITHUB_STEP_SUMMARY

@@ -1,0 +1,105 @@
+services:
+  # MinIO - S3-compatible object storage for images
+  minio:
+    image: minio/minio:latest
+    container_name: rightmove_minio
+    ports:
+      - "9000:9000"      # API
+      - "9001:9001"      # Console UI
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    command: server /data --console-address ":9001"
+    volumes:
+      # Option 1: Use local directory (bind mount) - Files accessible on Windows
+      - ./minio_storage:/data
+
+      # Option 2: Use Docker volume (uncomment to use instead of bind mount)
+      # - minio_data:/data
+    networks:
+      - rightmove_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+
+  # PostgreSQL Worker - Background task processor using LISTEN/NOTIFY
+  postgres_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: rightmove_worker
+    # Volume mounts for live code updates (changes take effect on restart, no rebuild needed)
+    volumes:
+      - ./scraper:/app/scraper:ro       # Mount scraper code (read-only)
+      - ./workers:/app/workers:ro       # Mount workers code (read-only)
+      - ./db:/app/db:ro                 # Mount database code (read-only)
+      - ./utils:/app/utils:ro           # Mount utils code (read-only)
+      - ./logs:/app/logs                # Mount logs directory (read-write for log files)
+      # Note: Don't mount .venv, __pycache__, or other build artifacts
+    environment:
+      # MinIO connection
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_SECURE: "false"
+      MINIO_BUCKET: property-images
+
+      # Database connection (adjust these to your host PostgreSQL)
+      DB_HOST: host.docker.internal  # For Windows/Mac Docker Desktop
+      # DB_HOST: 172.17.0.1          # For Linux Docker (uncomment if needed)
+      DB_PORT: 5432
+      DB_NAME: rightmove_scraper
+      DB_USER: postgres
+      DB_PASSWORD: 12345
+
+      # Email - SMTP Configuration (reads from .env file)
+      SMTP_HOST: ${SMTP_HOST}
+      SMTP_PORT: ${SMTP_PORT}
+      SMTP_USERNAME: ${SMTP_USERNAME}
+      SMTP_PASSWORD: ${SMTP_PASSWORD}
+      SMTP_USE_TLS: ${SMTP_USE_TLS}
+      FROM_NAME: ${FROM_NAME}
+      NOTIFICATION_EMAILS: ${NOTIFICATION_EMAILS}
+
+      # Logging configuration
+      LOG_LEVEL: INFO  # Can be: DEBUG, INFO, WARNING, ERROR
+
+      # Python settings
+      PYTHONUNBUFFERED: 1
+    depends_on:
+      - minio
+    networks:
+      - rightmove_network
+    restart: unless-stopped
+    command: python run_postgres_worker.py
+
+  # MinIO Client - One-time setup to create bucket
+  minio_setup:
+    image: minio/mc:latest
+    container_name: rightmove_minio_setup
+    depends_on:
+      - minio
+    networks:
+      - rightmove_network
+    entrypoint: >
+      /bin/sh -c "
+      sleep 5;
+      mc alias set myminio http://minio:9000 minioadmin minioadmin;
+      mc mb myminio/property-images --ignore-existing;
+      mc anonymous set download myminio/property-images;
+      echo 'MinIO setup complete';
+      exit 0;
+      "
+
+networks:
+  rightmove_network:
+    driver: bridge
+
+# Named volumes (not currently used - using bind mounts instead)
+# Uncomment if you want to use Docker volumes:
+# volumes:
+#   minio_data:
+#     driver: local

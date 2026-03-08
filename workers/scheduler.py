@@ -1,0 +1,255 @@
+"""
+PostgreSQL-Based Task Scheduler
+
+Provides cron-like scheduling for background tasks using PostgreSQL.
+Supports task chains (sequential execution).
+"""
+import asyncio
+import asyncpg
+import logging
+from datetime import datetime
+from typing import Optional
+from db.config import DB_CONFIG
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+class TaskScheduler:
+    """
+    PostgreSQL-based task scheduler
+
+    Features:
+    - Cron-like scheduling (minute, hour, day, month, weekday)
+    - Interval-based scheduling (every N seconds)
+    - Task chains (sequential execution)
+    - Enable/disable schedules
+    """
+
+    def __init__(self, check_interval: int = 60):
+        """
+        Initialize scheduler
+
+        Args:
+            check_interval: How often to check for scheduled tasks (seconds)
+        """
+        self.check_interval = check_interval
+        self.pool: Optional[asyncpg.Pool] = None
+        self.running = False
+
+    async def start(self):
+        """Start the scheduler"""
+        logger.info("Starting task scheduler...")
+
+        # Create connection pool
+        self.pool = await asyncpg.create_pool(**DB_CONFIG, min_size=2, max_size=5)
+
+        # Ensure scheduled_tasks table exists
+        async with self.pool.acquire() as conn:
+            exists = await conn.fetchval("""
+                SELECT EXISTS (
+                    SELECT FROM information_schema.tables
+                    WHERE table_name = 'scheduled_tasks'
+                )
+            """)
+
+            if not exists:
+                logger.error("scheduled_tasks table does not exist! Run migration first.")
+                logger.error("Execute: psql -U postgres -d rightmove_scraper -f db/migrate_add_scheduler.sql")
+                return
+
+        self.running = True
+        logger.info(f"Scheduler started. Checking every {self.check_interval} seconds.")
+
+        # Main scheduler loop
+        while self.running:
+            try:
+                await self._check_and_enqueue_tasks()
+            except Exception as e:
+                logger.error(f"Scheduler error: {e}", exc_info=True)
+
+            # Wait before next check
+            await asyncio.sleep(self.check_interval)
+
+    async def _check_and_enqueue_tasks(self):
+        """Check for tasks due to run and enqueue them"""
+        async with self.pool.acquire() as conn:
+            # Find all scheduled tasks that are due
+            tasks = await conn.fetch("""
+                SELECT id, name, task_type, task_payload,
+                       next_task_type, next_task_payload,
+                       priority, max_retries, next_run_at
+                FROM scheduled_tasks
+                WHERE enabled = true
+                  AND next_run_at IS NOT NULL
+                  AND next_run_at <= now()
+                ORDER BY next_run_at ASC
+            """)
+
+            if not tasks:
+                logger.debug("No scheduled tasks due")
+                return
+
+            logger.info(f"Found {len(tasks)} scheduled task(s) due to run")
+
+            # Process each scheduled task
+            for task in tasks:
+                try:
+                    await self._enqueue_scheduled_task(conn, task)
+                except Exception as e:
+                    logger.error(f"Failed to enqueue scheduled task {task['name']}: {e}")
+
+    async def _enqueue_scheduled_task(self, conn: asyncpg.Connection, schedule: dict):
+        """
+        Enqueue a scheduled task to the task queue
+
+        Args:
+            conn: Database connection
+            schedule: Scheduled task record
+        """
+        schedule_id = schedule['id']
+        schedule_name = schedule['name']
+        task_type = schedule['task_type']
+        task_payload = schedule['task_payload']
+        priority = schedule['priority']
+        max_retries = schedule['max_retries']
+        next_task_type = schedule.get('next_task_type')
+        next_task_payload = schedule.get('next_task_payload')
+
+        logger.info(f"[SCHEDULER] Enqueueing task: {schedule_name} (type: {task_type})")
+
+        # Insert task into task_queue
+        task_id = await conn.fetchval("""
+            INSERT INTO task_queue (
+                task_type, task_payload, priority, max_retries
+            )
+            VALUES ($1, $2, $3, $4)
+            RETURNING id
+        """, task_type, task_payload, priority, max_retries)
+
+        logger.info(f"[SCHEDULER] Enqueued task #{task_id}: {schedule_name}")
+
+        # If this task has a next task (task chain), record it
+        if next_task_type:
+            await conn.execute("""
+                INSERT INTO task_chains (
+                    parent_task_id, next_task_type, next_task_payload,
+                    priority, max_retries
+                )
+                VALUES ($1, $2, $3, $4, $5)
+            """, task_id, next_task_type, next_task_payload or {}, priority, max_retries)
+
+            logger.info(f"[SCHEDULER] Task chain: {task_type} -> {next_task_type}")
+
+            # Special case: If next task is geocoding, add email as the final step
+            if next_task_type == 'geocoding':
+                # Create a placeholder task chain entry for geocoding -> email
+                # This will be resolved when geocoding task is enqueued
+                logger.info(f"[SCHEDULER] Note: Geocoding will trigger email notification upon completion")
+
+        # Send NOTIFY to wake up workers
+        await conn.execute(f"NOTIFY task_{task_type}, '{task_id}'")
+
+        # Update schedule: set last_run_at and calculate next_run_at
+        await conn.execute("SELECT update_next_run_time($1)", schedule_id)
+
+        # Log the next scheduled run
+        next_run = await conn.fetchval(
+            "SELECT next_run_at FROM scheduled_tasks WHERE id = $1",
+            schedule_id
+        )
+        logger.info(f"[SCHEDULER] Next run for '{schedule_name}': {next_run}")
+
+    async def stop(self):
+        """Stop the scheduler"""
+        logger.info("Stopping scheduler...")
+        self.running = False
+
+        if self.pool:
+            await self.pool.close()
+
+        logger.info("Scheduler stopped")
+
+
+async def handle_task_completion(task_id: int):
+    """
+    Handle task completion and trigger next task in chain if exists
+
+    This should be called by task handlers after successful completion.
+
+    Args:
+        task_id: ID of the completed task
+    """
+    conn = await asyncpg.connect(**DB_CONFIG)
+
+    try:
+        # Check if this task has a next task in the chain
+        chains = await conn.fetch("""
+            SELECT next_task_type, next_task_payload, priority, max_retries
+            FROM task_chains
+            WHERE parent_task_id = $1
+        """, task_id)
+
+        if not chains:
+            return
+
+        logger.info(f"[CHAIN] Task #{task_id} completed. Triggering {len(chains)} chained task(s).")
+
+        # Enqueue all chained tasks
+        for chain in chains:
+            next_task_type = chain['next_task_type']
+            next_task_payload = chain['next_task_payload']
+            priority = chain['priority']
+            max_retries = chain['max_retries']
+
+            # Parse JSON payload if it's a string
+            import json
+            if isinstance(next_task_payload, str):
+                next_task_payload_dict = json.loads(next_task_payload)
+            else:
+                next_task_payload_dict = next_task_payload
+
+            # Insert next task
+            next_task_id = await conn.fetchval("""
+                INSERT INTO task_queue (
+                    task_type, task_payload, priority, max_retries
+                )
+                VALUES ($1, $2, $3, $4)
+                RETURNING id
+            """, next_task_type, next_task_payload, priority, max_retries)
+
+            logger.info(f"[CHAIN] Enqueued chained task #{next_task_id}: {next_task_type}")
+
+            # Send NOTIFY
+            await conn.execute(f"NOTIFY task_{next_task_type}, '{next_task_id}'")
+
+            # Special handling for email task - add default payload if needed
+            if next_task_type == 'email' and not next_task_payload_dict.get('minutes'):
+                logger.info(f"[CHAIN] Adding default 'minutes' parameter to email task")
+                await conn.execute("""
+                    UPDATE task_queue
+                    SET task_payload = jsonb_set(task_payload, '{minutes}', '1440')
+                    WHERE id = $1
+                """, next_task_id)
+
+            # Special chain extension: If next task is geocoding (from scraper), add email as next step
+            if next_task_type == 'geocoding':
+                logger.info(f"[CHAIN] Extending chain: geocoding -> email")
+                await conn.execute("""
+                    INSERT INTO task_chains (
+                        parent_task_id, next_task_type, next_task_payload,
+                        priority, max_retries
+                    )
+                    VALUES ($1, 'email', '{"minutes": 1440}', $2, $3)
+                """, next_task_id, priority, max_retries)
+                logger.info(f"[CHAIN] Full chain: scraper -> geocoding -> email")
+
+        # Delete the chain records (they've been processed)
+        await conn.execute("DELETE FROM task_chains WHERE parent_task_id = $1", task_id)
+
+    finally:
+        await conn.close()
+
+
+# For backward compatibility and easy imports
+__all__ = ['TaskScheduler', 'handle_task_completion']

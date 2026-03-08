@@ -1,11 +1,18 @@
 import asyncio
-from playwright.async_api import async_playwright
+import logging
+from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeoutError
 from urllib.parse import parse_qs, urlparse
 from scraper.utils import accept_cookies
 from scraper.property_parser import extract_property_details
 from scraper.search_urls import get_enabled_urls, get_url_count, PAGE_SIZE, MAX_PAGES
 from db.database import DatabaseConnector
 from db.config import DB_CONFIG
+
+logger = logging.getLogger(__name__)
+
+# Browser restart configuration
+# Restart browser every N properties to prevent memory exhaustion
+BROWSER_RESTART_INTERVAL = 75  # Restart after processing this many properties
 
 
 def extract_town_from_url(url: str) -> str:
@@ -49,6 +56,11 @@ async def collect_property_links(page, base_url, page_size=24, max_pages=50):
     """
     property_links = set()
 
+    # Remove existing index parameter from base URL to avoid duplicates
+    if '&index=' in base_url or '?index=' in base_url:
+        # Split on index parameter and take everything before it
+        base_url = base_url.split('&index=')[0].split('?index=')[0]
+
     for page_num in range(max_pages):
         offset = page_num * page_size
         page_url = f"{base_url}&index={offset}"
@@ -59,8 +71,16 @@ async def collect_property_links(page, base_url, page_size=24, max_pages=50):
         if page_num == 0:
             await accept_cookies(page)
 
-        # Wait for DOM to settle
-        await page.wait_for_timeout(1500)
+        # Wait for DOM to settle (increased for headless mode)
+        await page.wait_for_timeout(3000)
+
+        # Try to wait for search results to load
+        try:
+            await page.wait_for_selector('.propertyCard-wrapper, .propertyCard', timeout=5000)
+        except PlaywrightTimeoutError:
+            logger.warning(f"Page {page_num + 1}: propertyCard selector not found (timeout), continuing anyway")
+        except Exception as e:
+            logger.error(f"Page {page_num + 1}: Unexpected error waiting for selector: {e}")
 
         links = await page.query_selector_all('a[href^="/properties/"]')
 
@@ -90,7 +110,7 @@ async def collect_property_links(page, base_url, page_size=24, max_pages=50):
     return list(property_links)
 
 
-async def scrape_search_url(page, db, search_config, search_num, total_searches):
+async def scrape_search_url(page, db, search_config, search_num, total_searches, browser=None, playwright_instance=None):
     """
     Scrape a single search URL
 
@@ -100,6 +120,8 @@ async def scrape_search_url(page, db, search_config, search_num, total_searches)
         search_config: Search configuration dict
         search_num: Current search number (1-indexed)
         total_searches: Total number of searches
+        browser: Browser instance (for restart capability)
+        playwright_instance: Playwright instance (for restart capability)
     """
     url = search_config["url"]
     description = search_config.get("description", "No description")
@@ -125,6 +147,18 @@ async def scrape_search_url(page, db, search_config, search_num, total_searches)
     error_count = 0
 
     for i, prop_url in enumerate(property_links, 1):
+        # Browser restart logic - restart every N properties to prevent memory exhaustion
+        if browser and playwright_instance and i > 1 and (i - 1) % BROWSER_RESTART_INTERVAL == 0:
+            print(f"\n[BROWSER RESTART] Restarting browser after {i-1} properties (memory management)")
+            try:
+                await page.close()
+                await browser.close()
+                browser = await playwright_instance.chromium.launch(headless=True)
+                page = await browser.new_page()
+                print("[BROWSER RESTART] Browser restarted successfully")
+            except Exception as e:
+                print(f"[WARNING] Browser restart failed: {e}, continuing with existing browser")
+
         print(f"\n[{i}/{len(property_links)}] Extracting: {prop_url}")
         try:
             data = await extract_property_details(page, prop_url)
@@ -139,6 +173,19 @@ async def scrape_search_url(page, db, search_config, search_num, total_searches)
                 elif status == 'skipped':
                     skipped_count += 1
                     print(f"  [SKIP] No changes: {data.get('property_id')}")
+
+                # Emit task to download and store images if available
+                if data.get('images') and data['images'].get('full'):
+                    image_urls = data['images']['full']
+                    try:
+                        from workers.task_queue import trigger_image_download
+                        task_id = await trigger_image_download(
+                            property_id=data['property_id'],
+                            image_urls=image_urls
+                        )
+                        print(f"  [IMAGES] Queued {len(image_urls)} images for processing (Task: #{task_id})")
+                    except Exception as e:
+                        print(f"  [WARNING] Failed to queue image task: {e}")
             else:
                 error_count += 1
                 print(f"  [ERROR] Failed to save: {data.get('property_id')}")
@@ -163,12 +210,18 @@ async def scrape_search_url(page, db, search_config, search_num, total_searches)
         "found": len(property_links),
         "inserted": inserted_count,
         "skipped": skipped_count,
-        "errors": error_count
+        "errors": error_count,
+        "page": page,  # Return updated page reference
+        "browser": browser  # Return updated browser reference
     }
 
 
 async def main():
     """Main scraper function - processes all enabled search URLs"""
+
+    # Setup logging
+    from utils.logging_config import setup_logging
+    setup_logging()
 
     # Get enabled search URLs
     search_configs = get_enabled_urls()
@@ -201,13 +254,21 @@ async def main():
 
     # Initialize browser
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=False)
+        # Use headless mode when running in Docker/worker environment
+        # headless=True is required for running in containers without display
+        browser = await p.chromium.launch(headless=True)
         page = await browser.new_page()
 
         # Process each search URL
         results = []
         for i, search_config in enumerate(search_configs, 1):
-            result = await scrape_search_url(page, db, search_config, i, total_searches)
+            result = await scrape_search_url(
+                page, db, search_config, i, total_searches,
+                browser=browser, playwright_instance=p
+            )
+            # Update browser and page references (may have been restarted during scraping)
+            page = result.get("page", page)
+            browser = result.get("browser", browser)
             results.append(result)
 
         await browser.close()

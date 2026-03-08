@@ -1,57 +1,63 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from scraper.utils import accept_cookies
 import re
-import os
+
 
 
 def parse_address(address_str: str) -> dict:
     """
     Parse address string into components
 
+    IMPORTANT: Only extracts FULL UK postcodes (e.g., "CM3 1NZ", "SW1A 2AA")
+    Partial postcodes (e.g., "KT19", "CM3") are ignored and left as NULL
+    These will be filled in later by reverse geocoding from coordinates
+
     Example input: "Wandle Court, West Ewell, Epsom, KT19"
     Returns: {
         "line1": "Wandle Court",
-        "line2": "West Ewell, Epsom",
-        "postcode": "KT19"
+        "postcode": None  # KT19 is partial, not full
+    }
+
+    Example input: "123 High Street, Chelmsford, CM3 1NZ"
+    Returns: {
+        "line1": "123 High Street",
+        "postcode": "CM3 1NZ"  # Full postcode accepted
     }
     """
     if not address_str:
-        return {"line1": None, "line2": None, "postcode": None}
+        return {"line1": None, "postcode": None}
 
     parts = [p.strip() for p in address_str.split(',')]
 
-    # Try to identify postcode (usually at the end, contains letters and numbers)
+    # Only accept FULL UK postcodes with inward code (digit + 2 letters at end)
+    # Format: AA9A 9AA, A9A 9AA, A9 9AA, A99 9AA, AA9 9AA, AA99 9AA
+    # Examples: CM3 1NZ, SW1A 2AA, W1 2AB, EC1A 1BB
+    # Rejects partial: CM3, KT19, SW1A
     postcode = None
-    postcode_pattern = r'^[A-Z]{1,2}\d{1,2}[A-Z]?\s?\d?[A-Z]{0,2}$'
+    full_postcode_pattern = r'^[A-Z]{1,2}\d{1,2}[A-Z]?\s?\d[A-Z]{2}$'
 
     if len(parts) > 0:
-        # Check last part for postcode
+        # Check last part for FULL postcode
         last_part = parts[-1].strip()
-        if re.match(postcode_pattern, last_part, re.IGNORECASE):
+        if re.match(full_postcode_pattern, last_part, re.IGNORECASE):
             postcode = last_part
             parts = parts[:-1]
+        # If partial postcode detected, leave as None for reverse geocoding
 
     # First part is line1 (street/building)
     line1 = parts[0] if len(parts) > 0 else None
 
-    # Rest is line2 (area, town)
-    line2 = ', '.join(parts[1:]) if len(parts) > 1 else None
-
     return {
         "line1": line1,
-        "line2": line2,
         "postcode": postcode
     }
 
 
-def thumbnail_to_fullsize(url: str) -> str:
-    # Remove _max_XXXxYYY from Rightmove image URLs
-    return re.sub(r"_max_\d+x\d+", "", url)
 
 
 async def extract_property_details(page, url):
     """
-    Given a property URL, extract key info and images
+    Given a property URL, extract key info and full-size images
     """
     await page.goto(url, wait_until="domcontentloaded")
     await accept_cookies(page)
@@ -59,11 +65,113 @@ async def extract_property_details(page, url):
     # Wait for page to fully load
     await page.wait_for_timeout(2000)
 
+    # Check if property is "OFF THE MARKET" (has banner but details still present)
+    async def check_if_off_market():
+        """
+        Detect if property is "OFF THE MARKET" - has removal banner but details intact
+        Returns True if off the market, False otherwise
+        """
+        try:
+            # Check for specific "off the market" indicators
+            page_text = await page.evaluate("() => document.body.innerText")
+            page_text_lower = page_text.lower()
+
+            # Check for banner/alert about removal
+            has_removal_banner = any(phrase in page_text_lower for phrase in [
+                "property has been removed by the agent",
+                "removed by the agent",
+                "off the market"
+            ])
+
+            if has_removal_banner:
+                # Check if property details are still present (indicates OFF THE MARKET, not fully removed)
+                has_price = await page.query_selector('[data-testid="price"]') is not None
+                has_address = await page.query_selector('[data-testid="address-label"]') is not None
+
+                if has_price or has_address:
+                    print(f"[OFF THE MARKET] Property has removal banner but details present")
+                    return True
+
+            return False
+        except Exception as e:
+            print(f"[WARNING] Error checking if property is off the market: {e}")
+            return False
+
+    # Check if property has been completely removed (no details available)
+    async def check_if_removed():
+        """
+        Detect if property was completely removed (no details available)
+        Returns True if property is removed, False otherwise
+        """
+        try:
+            # Get page text content
+            page_text = await page.evaluate("() => document.body.innerText")
+
+            # Check for common removal messages
+            removal_phrases = [
+                "property has been removed by the agent",
+                "removed by the agent",
+                "couldn't find the property",
+                "removed the details",
+                "property you're looking for",
+                "agent marketing the property has removed",
+                "link you have used is incorrect"
+            ]
+
+            page_text_lower = page_text.lower()
+            for phrase in removal_phrases:
+                if phrase in page_text_lower:
+                    # Check if this is actually OFF THE MARKET (details still present)
+                    if await check_if_off_market():
+                        return False  # Not fully removed, just off market
+
+                    print(f"[REMOVED] Property appears to be removed - found phrase: '{phrase}'")
+                    return True
+
+            return False
+        except Exception as e:
+            print(f"[WARNING] Error checking if property is removed: {e}")
+            return False
+
+    # Track if property is off the market
+    is_off_market = await check_if_off_market()
+
+    # If property is completely removed (no details), return special data dict with removed flag
+    if await check_if_removed():
+        print(f"[REMOVED] Property has been removed by agent: {url}")
+        return {
+            "url": url,
+            "property_id": url.split("/properties/")[1].split("/")[0],
+            "timestamp": datetime.utcnow(),
+            "removed": True,  # Flag to indicate property was removed
+            "status": "removed",  # Status for database
+            "description": "This property has been removed by the agent.",  # Tracking message
+            "price": None,
+            "full_address": None,
+            "address_parts": {"line1": None, "postcode": None},
+            "coordinates": {"latitude": None, "longitude": None},
+            "bedrooms": None,
+            "bathrooms": None,
+            "property_type": None,
+            "price_qualifier": None,
+            "added_on": None,
+            "reduced_on": None,
+            "size": None,
+            "tenure": None,
+            "council_tax_band": None,
+            "images": {"count": 0, "full": []}
+        }
+
     data = {
         "url": url,
         "property_id": url.split("/properties/")[1].split("/")[0],
         "timestamp": datetime.utcnow(),  # Keep as datetime object, not string
+        "removed": False,  # Property has data (even if off market)
+        "status": "OFF THE MARKET" if is_off_market else None  # Set status if off the market
     }
+
+    if is_off_market:
+        print(f"[OFF THE MARKET] Property {data['property_id']} is off the market but has details - will continue monitoring")
 
     async def get_text(selectors_list):
         """Try multiple selectors and return the first match"""
@@ -258,8 +366,256 @@ async def extract_property_details(page, url):
 
     data["status"] = await get_status()
 
-    # 6. Images (thumbnails + full size)
-    thumbnails = []
+    # 7. Bathrooms
+    data["bathrooms"] = await get_text([
+        'span[data-testid="info-reel-BATHROOMS-text"] p',
+        'span[data-testid="info-reel-BATHROOMS-text"]',
+        'dd:has(svg[data-testid="svg-bathroom"]) span p',
+    ])
+
+    # 8. Added on date
+    async def get_added_on():
+        """Extract 'Added on' date"""
+        try:
+            # Search all elements for "Added on" text
+            elements = await page.query_selector_all('div, p, span')
+            for el in elements:
+                try:
+                    text = await el.inner_text()
+                    if text and 'added' in text.lower():
+                        text_lower = text.lower()
+
+                        # Check for "added today"
+                        if 'added today' in text_lower or 'added on today' in text_lower:
+                            today_str = datetime.now().strftime('%d/%m/%Y')
+                            print(f"[DEBUG] Added today detected, using date: {today_str}")
+                            return today_str
+
+                        # Check for "added yesterday"
+                        if 'added yesterday' in text_lower or 'added on yesterday' in text_lower:
+                            yesterday = datetime.now() - timedelta(days=1)
+                            yesterday_str = yesterday.strftime('%d/%m/%Y')
+                            print(f"[DEBUG] Added yesterday detected, using date: {yesterday_str}")
+                            return yesterday_str
+
+                        # Check for "X days ago" format
+                        days_ago_match = re.search(r'added (?:on )?(\d+) days? ago', text_lower)
+                        if days_ago_match:
+                            days = int(days_ago_match.group(1))
+                            past_date = datetime.now() - timedelta(days=days)
+                            past_date_str = past_date.strftime('%d/%m/%Y')
+                            print(f"[DEBUG] Added {days} days ago detected, using date: {past_date_str}")
+                            return past_date_str
+
+                        # Extract explicit date from "Added on 22/01/2026"
+                        date_match = re.search(r'added on (\d{2}/\d{2}/\d{4})', text, re.IGNORECASE)
+                        if date_match:
+                            date_str = date_match.group(1)
+                            print(f"[DEBUG] Added on date found: {date_str}")
+                            return date_str
+                except Exception:
+                    continue
+        except Exception as e:
+            print(f"[DEBUG] Could not extract 'Added on' date: {e}")
+        return None
+
+    data["added_on"] = await get_added_on()
+
+    # 9. Reduced on date
+    async def get_reduced_on():
+        """Extract 'Reduced on' date"""
+        try:
+            # Search all elements for "Reduced on" text
+            elements = await page.query_selector_all('div, p, span')
+            for el in elements:
+                try:
+                    text = await el.inner_text()
+                    if text and 'reduced' in text.lower():
+                        text_lower = text.lower()
+
+                        # Check for "reduced today"
+                        if 'reduced today' in text_lower or 'reduced on today' in text_lower:
+                            today_str = datetime.now().strftime('%d/%m/%Y')
+                            print(f"[DEBUG] Reduced today detected, using date: {today_str}")
+                            return today_str
+
+                        # Check for "reduced yesterday"
+                        if 'reduced yesterday' in text_lower or 'reduced on yesterday' in text_lower:
+                            yesterday = datetime.now() - timedelta(days=1)
+                            yesterday_str = yesterday.strftime('%d/%m/%Y')
+                            print(f"[DEBUG] Reduced yesterday detected, using date: {yesterday_str}")
+                            return yesterday_str
+
+                        # Check for "X days ago" format
+                        days_ago_match = re.search(r'reduced (?:on )?(\d+) days? ago', text_lower)
+                        if days_ago_match:
+                            days = int(days_ago_match.group(1))
+                            past_date = datetime.now() - timedelta(days=days)
+                            past_date_str = past_date.strftime('%d/%m/%Y')
+                            print(f"[DEBUG] Reduced {days} days ago detected, using date: {past_date_str}")
+                            return past_date_str
+
+                        # Extract explicit date from "Reduced on 22/01/2026"
+                        date_match = re.search(r'reduced on (\d{2}/\d{2}/\d{4})', text, re.IGNORECASE)
+                        if date_match:
+                            date_str = date_match.group(1)
+                            print(f"[DEBUG] Reduced on date found: {date_str}")
+                            return date_str
+                except Exception:
+                    continue
+        except Exception as e:
+            print(f"[DEBUG] Could not extract 'Reduced on' date: {e}")
+        return None
+
+    data["reduced_on"] = await get_reduced_on()
+
+    # 10. Property size (sq ft or sq m)
+    async def get_size():
+        """Extract property size as integer (numeric value only)"""
+        try:
+            # Search all elements for size information
+            elements = await page.query_selector_all('dt, dd, p, span, div')
+            for el in elements:
+                try:
+                    text = await el.inner_text()
+                    if not text:
+                        continue
+
+                    text = text.strip()
+
+                    # Look for patterns like "1,200 sq ft", "120 m²", "100 sq m"
+                    if len(text) < 100:  # Avoid large text blocks
+                        # Match patterns with numbers and size units
+                        size_match = re.search(r'(\d+[,\s]*\d*)\s*(sq\s*ft|sq\s*m|m²|sqft|sqm)', text, re.IGNORECASE)
+                        if size_match:
+                            # Extract numeric part and remove commas/spaces
+                            size_str = size_match.group(1).replace(',', '').replace(' ', '')
+                            size_int = int(size_str)
+                            print(f"[DEBUG] Property size found: {size_int} (from '{text.strip()}')")
+                            return size_int
+                except Exception:
+                    continue
+        except Exception as e:
+            print(f"[DEBUG] Could not extract size: {e}")
+        return None
+
+    data["size"] = await get_size()
+
+    # 11. Tenure (Freehold/Leasehold)
+    async def get_tenure():
+        """Extract tenure information"""
+        try:
+            # Search all elements for tenure information
+            elements = await page.query_selector_all('dt, dd, p, span, div')
+            for el in elements:
+                try:
+                    text = await el.inner_text()
+                    if not text:
+                        continue
+
+                    text = text.strip()
+
+                    # Look for TENURE label or direct mentions
+                    if 'tenure' in text.lower() or len(text) < 30:
+                        # Check for Freehold or Leasehold
+                        if 'freehold' in text.lower():
+                            print(f"[DEBUG] Tenure: Freehold")
+                            return 'Freehold'
+                        elif 'leasehold' in text.lower():
+                            print(f"[DEBUG] Tenure: Leasehold")
+                            return 'Leasehold'
+                except Exception:
+                    continue
+        except Exception as e:
+            print(f"[DEBUG] Could not extract tenure: {e}")
+        return None
+
+    data["tenure"] = await get_tenure()
+
+    # 12. Council tax band
+    async def get_council_tax_band():
+        """Extract council tax band (A-H)"""
+        try:
+            # Strategy 1: Look for specific dt/dd pairs with COUNCIL TAX
+            council_elements = await page.query_selector_all('dt, dd, p, span, div')
+
+            for el in council_elements:
+                try:
+                    text = await el.inner_text()
+                    if not text:
+                        continue
+
+                    text = text.strip()
+
+                    # Look for council tax band patterns
+                    # Matches: "Band A", "Band: D", "Tax Band B", "Council Tax Band C", etc.
+                    if 'council' in text.lower() and 'tax' in text.lower() and 'band' in text.lower():
+                        # Extract band letter (with optional colon)
+                        band_match = re.search(r'band\s*:?\s*([A-H])', text, re.IGNORECASE)
+                        if band_match:
+                            band = band_match.group(1).upper()
+                            print(f"[DEBUG] Council tax band found: {band}")
+                            return band
+
+                    # Also check for standalone "Band X" or "Band: X" near council tax labels
+                    elif 'band' in text.lower() and len(text) < 20:
+                        # Short text like "Band A", "Band: D" or just "A"
+                        band_match = re.search(r'band\s*:?\s*([A-H])|^([A-H])$', text, re.IGNORECASE)
+                        if band_match:
+                            band = (band_match.group(1) or band_match.group(2)).upper()
+                            # Verify this is near council tax by checking nearby elements
+                            parent = await el.evaluate_handle('el => el.parentElement')
+                            if parent:
+                                parent_text = await parent.inner_text()
+                                if 'council' in parent_text.lower():
+                                    print(f"[DEBUG] Council tax band found (parent check): {band}")
+                                    return band
+
+                except Exception:
+                    continue
+
+            # Strategy 2: Use JavaScript to search PAGE_MODEL
+            try:
+                council_script = """
+                () => {
+                    // Check if council tax band is in the page model
+                    if (window.PAGE_MODEL && window.PAGE_MODEL.propertyData) {
+                        const data = window.PAGE_MODEL.propertyData;
+
+                        // Check various possible locations
+                        if (data.councilTaxBand) return data.councilTaxBand;
+                        if (data.keyFeatures) {
+                            for (const feature of data.keyFeatures) {
+                                const match = feature.match(/council.*tax.*band\s*([A-H])/i);
+                                if (match) return match[1];
+                            }
+                        }
+                    }
+
+                    // Search all text content for council tax band
+                    const allText = document.body.innerText;
+                    const match = allText.match(/council.*tax.*band\s*([A-H])/i);
+                    if (match) return match[1];
+
+                    return null;
+                }
+                """
+                band = await page.evaluate(council_script)
+                if band:
+                    band = band.upper()
+                    print(f"[DEBUG] Council tax band found via JavaScript: {band}")
+                    return band
+            except Exception as e:
+                print(f"[DEBUG] JavaScript council tax extraction failed: {e}")
+
+        except Exception as e:
+            print(f"[DEBUG] Could not extract council tax band: {e}")
+
+        return None
+
+    data["council_tax_band"] = await get_council_tax_band()
+
+    # 13. Images (full size only)
     full_images = []
 
     # Extract images from meta tags with itemprop="contentUrl"
@@ -281,44 +637,14 @@ async def extract_property_details(page, url):
         if "media.rightmove.co.uk" in url and url.endswith(('.jpeg', '.jpg', '.png')):
             full_images.append(url)
 
-    # Also check for thumbnail images in img tags
-    img_elements = await page.query_selector_all("img")
-    print(f"[DEBUG] Found {len(img_elements)} img tags")
-
-    for img in img_elements:
-        src = await img.get_attribute("src")
-        if not src:
-            continue
-
-        # Accept thumbnails from media.rightmove.co.uk with _max_ (indicating thumbnail size)
-        if "media.rightmove.co.uk" in src and "_max_" in src and src.endswith(('.jpeg', '.jpg', '.png')):
-            thumbnails.append(src)
-
-    print(f"[DEBUG] Captured {len(full_images)} full images and {len(thumbnails)} thumbnails")
+    print(f"[DEBUG] Captured {len(full_images)} full images")
 
     # Deduplicate while preserving order
-    unique_thumbnails = list(dict.fromkeys(thumbnails))
     unique_full_images = list(dict.fromkeys(full_images))
 
     data["images"] = {
-        "count": len(unique_full_images),  # Count unique images (not counting thumbnails separately)
-        "thumbnails": unique_thumbnails,
+        "count": len(unique_full_images),
         "full": unique_full_images,
     }
-
-    # Debug: Save HTML if we're getting None values for key fields
-    if not data.get("price") or not data.get("address"):
-        debug_dir = "debug_html"
-        os.makedirs(debug_dir, exist_ok=True)
-        debug_file = os.path.join(debug_dir, f"{data['property_id']}.html")
-
-        html_content = await page.content()
-        with open(debug_file, "w", encoding="utf-8") as f:
-            f.write(html_content)
-
-        print(f"[WARNING] Missing key data for {data['property_id']}")
-        print(f"  HTML saved to: {debug_file}")
-        print(f"  Price: {data.get('price')}")
-        print(f"  Address: {data.get('address')}")
 
     return data

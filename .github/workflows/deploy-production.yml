@@ -1,0 +1,110 @@
+name: Deploy to Production
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    name: Deploy to IONOS VPS
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.VPS_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H ${{ secrets.VPS_HOST }} >> ~/.ssh/known_hosts
+
+      - name: Create backup
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
+            cd /opt/movepaser
+            if [ -f scripts/backup_database.sh ]; then
+              ./scripts/backup_database.sh
+              echo "Backup created"
+            else
+              echo "Backup script not found, skipping"
+            fi
+          EOF
+
+      - name: Transfer files
+        run: |
+          rsync -avz --delete \
+            -e "ssh -i ~/.ssh/deploy_key" \
+            --exclude='.git' \
+            --exclude='.env' \
+            --exclude='scraper/debug_html' \
+            --exclude='backups' \
+            --exclude='__pycache__' \
+            --exclude='.venv' \
+            --exclude='property_images' \
+            --exclude='minio_storage' \
+            ./ ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}:/opt/movepaser/
+
+      - name: Update environment
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
+            cd /opt/movepaser
+
+            # Update .env if it doesn't exist or update specific vars
+            if [ ! -f .env ]; then
+              cat > .env << ENVEOF
+          DB_HOST=postgres
+          DB_PORT=5432
+          DB_NAME=rightmove
+          DB_USER=postgres
+          DB_PASSWORD=${{ secrets.DB_PASSWORD }}
+          POSTGRES_PASSWORD=${{ secrets.DB_PASSWORD }}
+          SENDGRID_API_KEY=${{ secrets.SENDGRID_API_KEY }}
+          SENDGRID_FROM_EMAIL=noreply@yourdomain.com
+          MINIO_ROOT_USER=minioadmin
+          MINIO_ROOT_PASSWORD=${{ secrets.MINIO_ROOT_PASSWORD }}
+          PYTHONUNBUFFERED=1
+          SCRAPER_HEADLESS=true
+          ENVEOF
+              chmod 600 .env
+            fi
+          EOF
+
+      - name: Deploy with Docker Compose
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
+            cd /opt/movepaser
+
+            # Build and restart
+            docker compose build
+            docker compose down
+            docker compose up -d
+
+            # Wait for services
+            sleep 10
+          EOF
+
+      - name: Health check
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
+            cd /opt/movepaser
+
+            # Check containers
+            docker compose ps
+
+            # Check database
+            docker compose exec -T postgres pg_isready -U postgres || exit 1
+
+            echo "Health check passed"
+          EOF
+
+      - name: Deployment summary
+        if: success()
+        run: |
+          echo "## Deployment Successful :rocket:" >> $GITHUB_STEP_SUMMARY
+          echo "- Environment: Production" >> $GITHUB_STEP_SUMMARY
+          echo "- Commit: ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Deployed by: ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
