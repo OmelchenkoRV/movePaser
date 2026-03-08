@@ -8,7 +8,7 @@ on:
 jobs:
   deploy:
     name: Deploy to IONOS VPS
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04  # Use 22.04 for consistency
     environment: production
 
     steps:

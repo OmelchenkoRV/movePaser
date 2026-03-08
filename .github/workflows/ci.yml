@@ -9,7 +9,7 @@ on:
 jobs:
   test:
     name: Run Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04  # Use 22.04 to match Dockerfile and avoid libasound2t64 issues
 
     services:
       postgres:
