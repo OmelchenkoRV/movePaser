@@ -61,7 +61,7 @@ jobs:
           # Database (External PostgreSQL on host)
           DB_HOST=localhost
           DB_PORT=5432
-          DB_NAME=rightmove
+          DB_NAME=rightmove_scraper
           DB_USER=postgres
           DB_PASSWORD=${{ secrets.DB_PASSWORD }}
 
