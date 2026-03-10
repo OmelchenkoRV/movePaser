@@ -127,6 +127,23 @@ async def get_or_create_place(
         if parent_id is None:
             raise ValueError(f"{place_type} must have parent_id")
 
+    # ── Special handling for postcodes (unique on name+type only) ──
+    if place_type == "postcode":
+        # Postcodes have a unique constraint on (name, place_type) only
+        # If postcode exists with different parent_id, use it anyway
+        place_id = await conn.fetchval(
+            """
+            SELECT id FROM places
+            WHERE name = $1
+              AND place_type = $2
+            """,
+            name,
+            place_type,
+        )
+
+        if place_id:
+            return place_id
+
     # ── First, try to find existing entry ──────────
     place_id = await conn.fetchval(
         """
@@ -165,24 +182,36 @@ async def get_or_create_place(
             return place_id
 
     except Exception:
-        # Another worker inserted concurrently
+        # Another worker inserted concurrently, or postcode unique constraint violated
         print(f"[GEOCODING] Conflict creating {place_type} {name}, fetching existing...")
 
     # ── Fetch again after conflict ─────────────────
-    place_id = await conn.fetchval(
-        """
-        SELECT id FROM places
-        WHERE name = $1
-          AND place_type = $2
-          AND (
-                parent_id = $3
-             OR (parent_id IS NULL AND $3 IS NULL)
-          )
-        """,
-        name,
-        place_type,
-        parent_id,
-    )
+    # For postcodes, fetch by name+type only (ignore parent_id due to unique constraint)
+    if place_type == "postcode":
+        place_id = await conn.fetchval(
+            """
+            SELECT id FROM places
+            WHERE name = $1
+              AND place_type = $2
+            """,
+            name,
+            place_type,
+        )
+    else:
+        place_id = await conn.fetchval(
+            """
+            SELECT id FROM places
+            WHERE name = $1
+              AND place_type = $2
+              AND (
+                    parent_id = $3
+                 OR (parent_id IS NULL AND $3 IS NULL)
+              )
+            """,
+            name,
+            place_type,
+            parent_id,
+        )
 
     return place_id
 
