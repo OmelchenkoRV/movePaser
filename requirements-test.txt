@@ -6,4 +6,7 @@ pytest-asyncio>=0.21.0
 pytest-cov>=4.1.0
 pytest-mock>=3.11.0
 
+# Linting (required for CI)
+flake8>=6.1.0
+
 # Note: unittest.mock is built into Python 3.3+ - no separate package needed
