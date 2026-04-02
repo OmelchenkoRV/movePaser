@@ -26,14 +26,14 @@ def run_scraper(self):
     async def _run_scraper():
         """Run the scraper main function (V2 - Crash-Safe)"""
         # Import here to avoid circular dependencies
-        # Using run_v2 for crash-safe two-phase scraping with property_state
-        from scraper.run_v2 import main as scraper_main
+        # Using run_v2_pom (Page Object Model) for crash-safe two-phase scraping
+        from scraper.run_v2_pom import main as scraper_main
 
         try:
-            # Run the V2 scraper (crash-safe with hash-based change detection)
+            # Run the POM scraper (crash-safe with hash-based change detection)
             await scraper_main()
 
-            print("[SCRAPER WORKER] Scraping completed successfully (V2)")
+            print("[SCRAPER WORKER] Scraping completed successfully (POM)")
             return {"status": "success"}
 
         except Exception as e:

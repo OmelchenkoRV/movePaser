@@ -1,0 +1,356 @@
+"""
+Scraper Service - Business logic for scraping workflow
+Orchestrates page objects and managers
+"""
+from typing import Dict, List, Tuple
+from scraper.pages.search_results_page import SearchResultsPage
+from scraper.pages.property_detail_page import PropertyDetailPage
+from scraper.services.property_state_service import PropertyStateService
+from scraper.services.property_scrapes_service import PropertyScrapesService
+from scraper.utils_pom.hash_utils import compute_scrape_hash
+from db.database import DatabaseConnector
+
+
+class ScraperService:
+    """
+    Main scraping orchestration service
+    Implements two-phase scraping strategy using Page Objects
+    """
+
+    def __init__(
+        self,
+        search_page: SearchResultsPage,
+        detail_page: PropertyDetailPage,
+        db: DatabaseConnector,
+        state_service: PropertyStateService,
+        scrapes_service: PropertyScrapesService
+    ):
+        """
+        Initialize scraper service
+
+        Args:
+            search_page: Search results page object
+            detail_page: Property detail page object
+            db: Database connector
+            state_service: Property state service
+            scrapes_service: Property scrapes service
+        """
+        self.search_page = search_page
+        self.detail_page = detail_page
+        self.db = db
+        self.state_service = state_service
+        self.scrapes_service = scrapes_service
+
+    async def discover_urls(
+        self,
+        base_url: str,
+        page_size: int = 24,
+        max_pages: int = 50
+    ) -> List[Tuple[str, str]]:
+        """
+        Phase 1: URL Discovery
+        Collect property URLs from search pages
+
+        Args:
+            base_url: Search URL
+            page_size: Results per page
+            max_pages: Maximum pages to scrape
+
+        Returns:
+            List of (property_id, url) tuples
+        """
+        print("\n[PHASE 1] URL DISCOVERY")
+        print("=" * 60)
+
+        all_properties = []
+
+        for page_num in range(max_pages):
+            print(f"  [Page {page_num + 1}] Scraping search results (index={page_num * page_size})")
+
+            await self.search_page.load_search_page(base_url, page_num, page_size)
+
+            # Check if page has results
+            if not await self.search_page.has_property_cards():
+                print(f"  [Page {page_num + 1}] Warning: No property cards found")
+
+            # Get property links
+            properties = await self.search_page.get_property_links()
+
+            if not properties:
+                print(f"  [Page {page_num + 1}] No properties found. Ending pagination.")
+                break
+
+            before_count = len(all_properties)
+            all_properties.extend(properties)
+            after_count = len(all_properties)
+
+            print(f"  [Page {page_num + 1}] New properties found: {after_count - before_count}")
+
+            if after_count == before_count:
+                print(f"  [Page {page_num + 1}] No new properties. Pagination complete.")
+                break
+
+        # Save discovered URLs
+        print(f"\n[PHASE 1] Discovered {len(all_properties)} properties")
+        print("[PHASE 1] Inserting into property_state...")
+
+        inserted = await self.state_service.insert_discovered_urls(all_properties)
+        print(f"[PHASE 1] Inserted {inserted} new properties")
+        print(f"[PHASE 1] Skipped {len(all_properties) - inserted} existing properties")
+
+        return all_properties
+
+    async def smart_scrape(self, max_properties: int = None) -> Dict:
+        """
+        Phase 2: Smart Scraping
+        Only scrape changed properties using hash comparison
+
+        Args:
+            max_properties: Maximum properties to scrape
+
+        Returns:
+            Statistics dict with inserted, skipped, errors, no_change counts
+        """
+        print("\n[PHASE 2] SMART SCRAPING WITH CHANGE DETECTION")
+        print("=" * 60)
+
+        # Crash recovery
+        recovered = await self.state_service.recover_crashed_scrapes()
+        if recovered > 0:
+            print(f"[PHASE 2] Recovered {recovered} crashed scrapes")
+
+        # Get properties to check
+        properties = await self.state_service.get_properties_to_check(
+            limit=max_properties or 1000
+        )
+        print(f"[PHASE 2] Found {len(properties)} properties to recheck")
+
+        if not properties:
+            print("[PHASE 2] No properties need rechecking")
+            return self._empty_result()
+
+        stats = {
+            "inserted": 0,
+            "skipped": 0,
+            "errors": 0,
+            "no_change": 0,
+            "total_checked": len(properties)
+        }
+
+        for i, prop in enumerate(properties, 1):
+            result = await self._scrape_property(i, len(properties), prop)
+
+            # Update stats
+            for key in ["inserted", "skipped", "errors", "no_change"]:
+                if result.get(key):
+                    stats[key] += 1
+
+        return stats
+
+    async def _scrape_property(self, index: int, total: int, prop: Dict) -> Dict:
+        """
+        Scrape single property with change detection
+
+        Args:
+            index: Current property index
+            total: Total properties
+            prop: Property dictionary
+
+        Returns:
+            Result dict with status flag
+        """
+        property_id = prop['property_id']
+        url = prop['url']
+        stored_hash = prop['scrape_hash']
+
+        print(f"\n[{index}/{total}] Checking: {property_id}")
+
+        # Atomic claim
+        if not await self.state_service.claim_property(property_id):
+            print(f"  [SKIP] Already being scraped")
+            return {"skipped": True}
+
+        try:
+            # Load property page
+            await self.detail_page.load_property(url)
+
+            # Check if removed
+            if await self.detail_page.is_removed():
+                return await self._handle_removed_property(property_id)
+
+            # Extract details
+            data = await self.detail_page.extract_details()
+
+            # Compute hash for change detection
+            price = data.get('price', 0)
+            status = data.get('status', 'Unknown')
+            new_hash = compute_scrape_hash(price, status)
+
+            print(f"  Hash: old={stored_hash}, new={new_hash}")
+
+            # Check if changed
+            if new_hash == stored_hash:
+                return await self._handle_no_change(property_id, price, status, new_hash)
+
+            # Changed - save to database
+            return await self._handle_changed_property(property_id, data, price, status, new_hash)
+
+        except Exception as e:
+            return await self._handle_error(property_id, str(e))
+
+    async def _handle_removed_property(self, property_id: str) -> Dict:
+        """
+        Handle property that has been removed by agent
+
+        Args:
+            property_id: Property ID
+
+        Returns:
+            Result dictionary
+        """
+        print(f"  [REMOVED] Property has been removed - saving tracking record")
+
+        data = {
+            'property_id': property_id,
+            'removed': True,
+            'status': 'removed',
+            'description': 'Property removed by agent'
+        }
+
+        success, _ = await self.db.insert_property(data)
+
+        if success:
+            print(f"  [OK] Removed property record saved")
+            await self.scrapes_service.record_removed(property_id)
+            await self.state_service.mark_completed_removed(property_id)
+            return {"inserted": True}
+        else:
+            print(f"  [ERROR] Failed to save removed property")
+            await self.state_service.mark_failed(property_id, "Save failed")
+            return {"errors": True}
+
+    async def _handle_no_change(
+        self,
+        property_id: str,
+        price: int,
+        status: str,
+        new_hash: str
+    ) -> Dict:
+        """
+        Handle property with no changes
+
+        Args:
+            property_id: Property ID
+            price: Property price
+            status: Property status
+            new_hash: Content hash
+
+        Returns:
+            Result dictionary
+        """
+        print(f"  [NO CHANGE] Skipping full scrape")
+
+        await self.scrapes_service.record_no_change(property_id, price, status)
+        await self.state_service.mark_completed(property_id, new_hash)
+
+        return {"no_change": True}
+
+    async def _handle_changed_property(
+        self,
+        property_id: str,
+        data: Dict,
+        price: int,
+        status: str,
+        new_hash: str
+    ) -> Dict:
+        """
+        Handle property with changes
+
+        Args:
+            property_id: Property ID
+            data: Full property data
+            price: Property price
+            status: Property status
+            new_hash: Content hash
+
+        Returns:
+            Result dictionary
+        """
+        print(f"  [CHANGED] Saving to database")
+
+        success, db_status = await self.db.insert_property(data)
+
+        if success:
+            await self.scrapes_service.record_success(property_id, price, status)
+            await self._queue_images(property_id, data)
+            await self.state_service.mark_completed(property_id, new_hash)
+
+            if db_status == 'inserted':
+                print(f"  [OK] New snapshot saved")
+                return {"inserted": True}
+            else:
+                print(f"  [SKIP] No DB changes")
+                return {"skipped": True}
+        else:
+            await self.scrapes_service.record_failure(
+                property_id,
+                price,
+                status,
+                "Database save failed"
+            )
+            await self.state_service.mark_failed(property_id, "Save failed")
+            print(f"  [ERROR] Database save failed")
+            return {"errors": True}
+
+    async def _handle_error(self, property_id: str, error: str) -> Dict:
+        """
+        Handle scraping error
+
+        Args:
+            property_id: Property ID
+            error: Error message
+
+        Returns:
+            Result dictionary
+        """
+        print(f"  [ERROR] Failed to scrape: {error}")
+
+        await self.scrapes_service.record_error(property_id, error)
+        await self.state_service.mark_failed(property_id, error)
+
+        return {"errors": True}
+
+    async def _queue_images(self, property_id: str, data: Dict):
+        """
+        Queue image download task
+
+        Args:
+            property_id: Property ID
+            data: Property data containing images
+        """
+        if data.get('images') and data['images'].get('full'):
+            try:
+                from workers.task_queue import trigger_image_download
+                task_id = await trigger_image_download(
+                    property_id=property_id,
+                    image_urls=data['images']['full']
+                )
+                print(f"  [IMAGES] Queued {len(data['images']['full'])} images (Task: #{task_id})")
+            except Exception as e:
+                print(f"  [WARNING] Failed to queue images: {e}")
+
+    @staticmethod
+    def _empty_result() -> Dict:
+        """
+        Return empty result stats
+
+        Returns:
+            Empty statistics dictionary
+        """
+        return {
+            "inserted": 0,
+            "skipped": 0,
+            "errors": 0,
+            "no_change": 0,
+            "total_checked": 0
+        }

@@ -16,6 +16,20 @@ A comprehensive property scraping and monitoring system for Rightmove.co.uk with
 - **Property State Tracking**: Retry logic with exponential backoff, automatic crash recovery
 - **Complete Audit Trail**: SHA-256 content hashing, every scrape attempt recorded
 
+## Documentation
+
+### Operational Guides
+- **[Deployment Guide](docs/IONOS_DEPLOYMENT.md)** - Complete IONOS VPS deployment with CI/CD
+- **[Scheduler Guide](docs/SCHEDULER_GUIDE.md)** - Task scheduling and automation
+- **[Email Configuration](docs/IONOS_EMAIL_CONFIGURATION.md)** - SMTP setup and email notifications
+- **[Database Backup & Restore](docs/DATABASE_BACKUP_RESTORE_GUIDE.md)** - Backup strategies and recovery
+- **[Secrets Management](docs/SECRETS_MANAGEMENT_GUIDE.md)** - Security and configuration best practices
+
+### Additional Resources
+- **[Development History](DEVELOPMENT.md)** - Complete project evolution and phase documentation
+- **[Database Documentation](db/README.md)** - Schema details and query examples
+- **[Worker Documentation](workers/README.md)** - Worker system and task queue details
+
 ## Architecture
 
 ### System Overview
@@ -259,7 +273,7 @@ python manage_scheduler.py disable <name>
 python manage_scheduler.py create-daily morning_scraper 9 0 scraper --next-task geocoding
 ```
 
-See `SCHEDULER_GUIDE.md` for detailed documentation.
+See [Scheduler Guide](docs/SCHEDULER_GUIDE.md) for detailed documentation.
 
 ## Key Features Explained
 
@@ -1050,6 +1064,63 @@ For issues and questions:
 - Check Docker logs for errors
 - Verify configuration in `.env`
 
+
+## Testing
+
+### Unit Tests
+
+The project includes comprehensive unit tests for the Page Object Model implementation using pytest.
+
+**Test Structure**:
+```
+tests/
+├── conftest.py           # Shared fixtures
+├── utils/                # Utility function tests
+│   ├── test_hash_utils.py
+│   └── test_url_utils.py
+├── pages/                # Page object tests
+│   ├── test_base_page.py
+│   ├── test_search_results_page.py
+│   └── test_property_detail_page.py
+└── services/             # Service layer tests
+    └── test_scraper_service.py
+```
+
+**Running Tests**:
+
+```bash
+# Install test dependencies
+pip install -r requirements-test.txt
+
+# Run all tests
+pytest
+
+# Run with coverage report
+pytest --cov=scraper --cov-report=html
+
+# Run specific test file
+pytest tests/pages/test_base_page.py
+
+# Run specific test
+pytest tests/utils/test_hash_utils.py::TestComputeScrapeHash::test_compute_hash_with_valid_data
+```
+
+**Test Features**:
+- ✅ Async test support with pytest-asyncio
+- ✅ Mocked page objects for isolated testing
+- ✅ Shared fixtures in conftest.py
+- ✅ Coverage reporting with pytest-cov
+- ✅ 50+ unit tests covering utilities, pages, and services
+
+**Coverage Goals**:
+- Utilities: 100%
+- Page Objects: 90%+
+- Services: 85%+
+- Overall: 85%+
+
+See full testing documentation in `tests/README.md`
+
+---
 
 ## Recent Improvements (2026-02)
 

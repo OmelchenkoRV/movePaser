@@ -1,0 +1,317 @@
+"""
+Unit tests for ScraperService
+"""
+import pytest
+from unittest.mock import AsyncMock, patch
+from scraper.services.scraper_service import ScraperService
+
+
+@pytest.mark.asyncio
+class TestScraperService:
+    """Tests for ScraperService class"""
+
+    @pytest.fixture
+    def scraper_service(
+        self,
+        mock_search_results_page,
+        mock_property_detail_page,
+        mock_database,
+        mock_property_state_service,
+        mock_property_scrapes_service
+    ):
+        """Create ScraperService with mocked dependencies"""
+        return ScraperService(
+            search_page=mock_search_results_page,
+            detail_page=mock_property_detail_page,
+            db=mock_database,
+            state_service=mock_property_state_service,
+            scrapes_service=mock_property_scrapes_service
+        )
+
+    async def test_discover_urls_single_page(
+        self,
+        scraper_service,
+        mock_search_results_page,
+        mock_property_state_service,
+        sample_property_urls
+    ):
+        """Test URL discovery with single page"""
+        # Mock search page returns properties on first call, empty on second
+        mock_search_results_page.get_property_links = AsyncMock(
+            side_effect=[sample_property_urls, []]
+        )
+
+        # Mock state service
+        mock_property_state_service.manager.insert_discovered_urls_batch = AsyncMock(
+            return_value=len(sample_property_urls)
+        )
+
+        result = await scraper_service.discover_urls("https://test.url")
+
+        assert len(result) == len(sample_property_urls)
+        mock_search_results_page.load_search_page.assert_called()
+
+    async def test_discover_urls_multiple_pages(
+        self,
+        scraper_service,
+        mock_search_results_page,
+        mock_property_state_service
+    ):
+        """Test URL discovery with multiple pages"""
+        # Page 1: 3 properties
+        page1_urls = [
+            ('111', 'url1'),
+            ('222', 'url2'),
+            ('333', 'url3')
+        ]
+
+        # Page 2: 2 properties
+        page2_urls = [
+            ('444', 'url4'),
+            ('555', 'url5')
+        ]
+
+        # Page 3: empty (stop)
+        mock_search_results_page.get_property_links = AsyncMock(
+            side_effect=[page1_urls, page2_urls, []]
+        )
+
+        mock_property_state_service.manager.insert_discovered_urls_batch = AsyncMock(
+            return_value=5
+        )
+
+        result = await scraper_service.discover_urls("https://test.url")
+
+        # Should get all 5 properties
+        assert len(result) == 5
+        assert mock_search_results_page.load_search_page.call_count == 3
+
+    async def test_discover_urls_no_results(
+        self,
+        scraper_service,
+        mock_search_results_page,
+        mock_property_state_service
+    ):
+        """Test URL discovery when no properties found"""
+        mock_search_results_page.get_property_links = AsyncMock(return_value=[])
+        mock_property_state_service.manager.insert_discovered_urls_batch = AsyncMock(
+            return_value=0
+        )
+
+        result = await scraper_service.discover_urls("https://test.url")
+
+        assert len(result) == 0
+
+    async def test_discover_urls_stops_at_max_pages(
+        self,
+        scraper_service,
+        mock_search_results_page,
+        mock_property_state_service
+    ):
+        """Test URL discovery respects max_pages limit"""
+        # Always return properties (infinite pages)
+        mock_search_results_page.get_property_links = AsyncMock(
+            return_value=[('123', 'url')]
+        )
+
+        mock_property_state_service.manager.insert_discovered_urls_batch = AsyncMock(
+            return_value=1
+        )
+
+        result = await scraper_service.discover_urls(
+            "https://test.url",
+            max_pages=5
+        )
+
+        # Should stop at 5 pages
+        assert mock_search_results_page.load_search_page.call_count == 5
+
+    async def test_smart_scrape_no_properties(
+        self,
+        scraper_service,
+        mock_property_state_service
+    ):
+        """Test smart scrape when no properties need checking"""
+        mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
+            return_value=[]
+        )
+
+        result = await scraper_service.smart_scrape()
+
+        assert result['total_checked'] == 0
+        assert result['inserted'] == 0
+        assert result['no_change'] == 0
+
+    async def test_smart_scrape_with_crash_recovery(
+        self,
+        scraper_service,
+        mock_property_state_service
+    ):
+        """Test smart scrape runs crash recovery"""
+        mock_property_state_service.manager.recover_crashed_scrapes = AsyncMock(
+            return_value=3
+        )
+        mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
+            return_value=[]
+        )
+
+        await scraper_service.smart_scrape()
+
+        mock_property_state_service.manager.recover_crashed_scrapes.assert_called_once()
+
+    async def test_smart_scrape_property_no_change(
+        self,
+        scraper_service,
+        mock_property_detail_page,
+        mock_property_state_service,
+        mock_property_scrapes_service,
+        sample_property_data
+    ):
+        """Test scraping property with no changes"""
+        # Property to scrape
+        property_state = {
+            'property_id': '123456789',
+            'url': 'https://test.url',
+            'scrape_hash': 'abc123'  # Same as will be computed
+        }
+
+        mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
+            return_value=[property_state]
+        )
+        mock_property_state_service.manager.claim_property = AsyncMock(return_value=True)
+
+        # Extract details
+        mock_property_detail_page.extract_details = AsyncMock(
+            return_value=sample_property_data
+        )
+
+        # Mock hash computation to match stored hash
+        with patch('scraper.services.scraper_service.compute_scrape_hash', return_value='abc123'):
+            result = await scraper_service.smart_scrape()
+
+        assert result['total_checked'] == 1
+        assert result['no_change'] == 1
+        assert result['inserted'] == 0
+
+    async def test_smart_scrape_property_changed(
+        self,
+        scraper_service,
+        mock_property_detail_page,
+        mock_property_state_service,
+        mock_property_scrapes_service,
+        mock_database,
+        sample_property_data
+    ):
+        """Test scraping property with changes"""
+        property_state = {
+            'property_id': '123456789',
+            'url': 'https://test.url',
+            'scrape_hash': 'old_hash'
+        }
+
+        mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
+            return_value=[property_state]
+        )
+        mock_property_state_service.manager.claim_property = AsyncMock(return_value=True)
+
+        mock_property_detail_page.extract_details = AsyncMock(
+            return_value=sample_property_data
+        )
+
+        # Different hash (property changed)
+        with patch('scraper.services.scraper_service.compute_scrape_hash', return_value='new_hash'):
+            result = await scraper_service.smart_scrape()
+
+        assert result['total_checked'] == 1
+        assert result['inserted'] == 1
+        assert result['no_change'] == 0
+
+        # Database insert should be called
+        mock_database.insert_property.assert_called_once()
+
+    async def test_smart_scrape_property_removed(
+        self,
+        scraper_service,
+        mock_property_detail_page,
+        mock_property_state_service,
+        mock_property_scrapes_service,
+        mock_database
+    ):
+        """Test scraping removed property"""
+        property_state = {
+            'property_id': '123456789',
+            'url': 'https://test.url',
+            'scrape_hash': 'old_hash'
+        }
+
+        mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
+            return_value=[property_state]
+        )
+        mock_property_state_service.manager.claim_property = AsyncMock(return_value=True)
+
+        # Property is removed
+        mock_property_detail_page.is_removed = AsyncMock(return_value=True)
+
+        result = await scraper_service.smart_scrape()
+
+        assert result['total_checked'] == 1
+        assert result['inserted'] == 1
+
+        # Should record as removed
+        mock_property_scrapes_service.manager.record_scrape.assert_called()
+
+    async def test_smart_scrape_property_already_claimed(
+        self,
+        scraper_service,
+        mock_property_state_service
+    ):
+        """Test scraping when property already claimed by another worker"""
+        property_state = {
+            'property_id': '123456789',
+            'url': 'https://test.url',
+            'scrape_hash': 'old_hash'
+        }
+
+        mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
+            return_value=[property_state]
+        )
+
+        # Claim fails (already claimed)
+        mock_property_state_service.manager.claim_property = AsyncMock(return_value=False)
+
+        result = await scraper_service.smart_scrape()
+
+        assert result['total_checked'] == 1
+        assert result['skipped'] == 1
+
+    async def test_smart_scrape_property_error(
+        self,
+        scraper_service,
+        mock_property_detail_page,
+        mock_property_state_service,
+        mock_property_scrapes_service
+    ):
+        """Test scraping handles errors gracefully"""
+        property_state = {
+            'property_id': '123456789',
+            'url': 'https://test.url',
+            'scrape_hash': 'old_hash'
+        }
+
+        mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
+            return_value=[property_state]
+        )
+        mock_property_state_service.manager.claim_property = AsyncMock(return_value=True)
+
+        # Extraction fails
+        mock_property_detail_page.load_property = AsyncMock(
+            side_effect=Exception("Network error")
+        )
+
+        result = await scraper_service.smart_scrape()
+
+        assert result['total_checked'] == 1
+        assert result['errors'] == 1
+
+        # Should record error
+        mock_property_scrapes_service.manager.record_scrape.assert_called()

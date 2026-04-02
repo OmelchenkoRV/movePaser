@@ -33,9 +33,9 @@ async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None
 
     try:
         # Import here to avoid circular dependencies
-        from scraper.run_v2 import main as scraper_main
+        from scraper.run_v2_pom import main as scraper_main
 
-        # Run the V2 scraper (crash-safe with hash-based change detection)
+        # Run the POM scraper (crash-safe with hash-based change detection)
         await scraper_main()
 
         print("[SCRAPER HANDLER] ✓ Scraping completed successfully")

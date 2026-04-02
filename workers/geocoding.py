@@ -130,10 +130,10 @@ async def get_or_create_place(
     # ── Special handling for postcodes (unique on name+type only) ──
     if place_type == "postcode":
         # Postcodes have a unique constraint on (name, place_type) only
-        # If postcode exists with different parent_id, use it anyway
-        place_id = await conn.fetchval(
+        # If postcode exists, check if parent_id needs updating
+        existing_postcode = await conn.fetchrow(
             """
-            SELECT id FROM places
+            SELECT id, parent_id FROM places
             WHERE name = $1
               AND place_type = $2
             """,
@@ -141,8 +141,21 @@ async def get_or_create_place(
             place_type,
         )
 
-        if place_id:
-            return place_id
+        if existing_postcode:
+            # If parent_id is different, update it (migration or data correction)
+            if existing_postcode['parent_id'] != parent_id:
+                await conn.execute(
+                    """
+                    UPDATE places
+                    SET parent_id = $1, updated_at = NOW()
+                    WHERE id = $2
+                    """,
+                    parent_id,
+                    existing_postcode['id']
+                )
+                print(f"[GEOCODING] Updated postcode {name} parent: {existing_postcode['parent_id']} → {parent_id}")
+
+            return existing_postcode['id']
 
     # ── First, try to find existing entry ──────────
     place_id = await conn.fetchval(
@@ -188,15 +201,32 @@ async def get_or_create_place(
     # ── Fetch again after conflict ─────────────────
     # For postcodes, fetch by name+type only (ignore parent_id due to unique constraint)
     if place_type == "postcode":
-        place_id = await conn.fetchval(
+        existing_postcode = await conn.fetchrow(
             """
-            SELECT id FROM places
+            SELECT id, parent_id FROM places
             WHERE name = $1
               AND place_type = $2
             """,
             name,
             place_type,
         )
+
+        if existing_postcode:
+            # If parent_id is different, update it (migration or data correction)
+            if existing_postcode['parent_id'] != parent_id:
+                await conn.execute(
+                    """
+                    UPDATE places
+                    SET parent_id = $1, updated_at = NOW()
+                    WHERE id = $2
+                    """,
+                    parent_id,
+                    existing_postcode['id']
+                )
+                print(f"[GEOCODING] Updated postcode {name} parent after conflict: {existing_postcode['parent_id']} → {parent_id}")
+
+            return existing_postcode['id']
+        return None
     else:
         place_id = await conn.fetchval(
             """
@@ -212,8 +242,7 @@ async def get_or_create_place(
             place_type,
             parent_id,
         )
-
-    return place_id
+        return place_id
 
 
 def is_partial_postcode(postcode: str) -> bool:

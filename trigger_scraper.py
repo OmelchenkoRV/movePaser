@@ -10,6 +10,7 @@ import asyncio
 from workers.task_queue import trigger_scraper, get_task_status
 
 
+
 async def main():
     print("=" * 80)
     print("Triggering Scraper Task (PostgreSQL Queue)")

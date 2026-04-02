@@ -134,4 +134,4 @@ dmypy.json
 minio_storage
 
 # Markup files
-*.md
+*.mdnul
