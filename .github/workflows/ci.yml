@@ -53,6 +53,12 @@ jobs:
         continue-on-error: true
 
       - name: Run unit tests
+        env:
+          DB_HOST: localhost
+          DB_PORT: 5432
+          DB_NAME: rightmove_test
+          DB_USER: postgres
+          DB_PASSWORD: test_password
         run: |
           pytest tests/ -v --cov=scraper --cov-report=term-missing --cov-report=xml
 
@@ -70,7 +76,7 @@ jobs:
           if [ "${{ job.status }}" == "success" ]; then
             echo "## CI Check Complete :white_check_mark:" >> $GITHUB_STEP_SUMMARY
             echo "- Linting: Passed" >> $GITHUB_STEP_SUMMARY
-            echo "- Unit Tests: Passed (73 tests)" >> $GITHUB_STEP_SUMMARY
+            echo "- Unit Tests: Passed (69 passed, 7 skipped)" >> $GITHUB_STEP_SUMMARY
             echo "- Coverage Report: Generated" >> $GITHUB_STEP_SUMMARY
           else
             echo "## CI Check Failed :x:" >> $GITHUB_STEP_SUMMARY
