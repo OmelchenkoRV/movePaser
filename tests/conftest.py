@@ -43,7 +43,22 @@ def mock_database():
 @pytest.fixture
 def mock_property_state_manager():
     """Mock PropertyStateManager"""
+    # Create mock connection
+    mock_conn = AsyncMock()
+    mock_conn.execute = AsyncMock()
+    mock_conn.fetch = AsyncMock(return_value=[])
+    mock_conn.fetchrow = AsyncMock(return_value=None)
+
+    # Create context manager for pool.acquire()
+    class MockAcquire:
+        async def __aenter__(self):
+            return mock_conn
+        async def __aexit__(self, *args):
+            pass
+
     manager = AsyncMock()
+    manager.pool = Mock()
+    manager.pool.acquire = Mock(side_effect=lambda: MockAcquire())
     manager.insert_discovered_urls_batch = AsyncMock(return_value=10)
     manager.get_properties_to_recheck = AsyncMock(return_value=[])
     manager.claim_property = AsyncMock(return_value=True)
@@ -64,7 +79,21 @@ def mock_property_state_manager():
 @pytest.fixture
 def mock_property_scrapes_manager():
     """Mock PropertyScrapesManager"""
+    # Create mock connection
+    mock_conn = AsyncMock()
+    mock_conn.execute = AsyncMock()
+    mock_conn.fetch = AsyncMock(return_value=[])
+
+    # Create context manager for pool.acquire()
+    class MockAcquire:
+        async def __aenter__(self):
+            return mock_conn
+        async def __aexit__(self, *args):
+            pass
+
     manager = AsyncMock()
+    manager.pool = Mock()
+    manager.pool.acquire = Mock(side_effect=lambda: MockAcquire())
     manager.record_scrape = AsyncMock()
     return manager
 
@@ -72,8 +101,27 @@ def mock_property_scrapes_manager():
 @pytest.fixture
 def mock_asyncpg_pool():
     """Mock asyncpg connection pool"""
+    # Create a mock connection
+    mock_conn = AsyncMock()
+    mock_conn.execute = AsyncMock()
+    mock_conn.fetch = AsyncMock(return_value=[])
+    mock_conn.fetchrow = AsyncMock(return_value=None)
+    mock_conn.fetchval = AsyncMock(return_value=None)
+
+    # Create async context manager for acquire()
+    class MockAcquireContext:
+        async def __aenter__(self):
+            return mock_conn
+
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            pass
+
+    # Create pool mock
     pool = AsyncMock()
+    # Make acquire() return a new MockAcquireContext instance each time
+    pool.acquire = Mock(side_effect=lambda: MockAcquireContext())
     pool.close = AsyncMock()
+
     return pool
 
 
@@ -158,16 +206,17 @@ def mock_property_detail_page(mock_page):
 
 @pytest.fixture
 def mock_property_state_service(mock_property_state_manager):
-    """Mock PropertyStateService"""
+    """Mock PropertyStateService - uses real service with mocked manager"""
     from scraper.services.property_state_service import PropertyStateService
+    # Real service wrapping mocked manager - this way calls pass through correctly
     service = PropertyStateService(mock_property_state_manager)
-    # The service wraps the manager, so mock the manager methods
     return service
 
 
 @pytest.fixture
 def mock_property_scrapes_service(mock_property_scrapes_manager):
-    """Mock PropertyScrapesService"""
+    """Mock PropertyScrapesService - uses real service with mocked manager"""
     from scraper.services.property_scrapes_service import PropertyScrapesService
+    # Real service wrapping mocked manager - this way calls pass through correctly
     service = PropertyScrapesService(mock_property_scrapes_manager)
     return service

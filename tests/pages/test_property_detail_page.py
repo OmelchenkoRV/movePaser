@@ -26,7 +26,7 @@ class TestPropertyDetailPage:
         await detail_page.load_property(url)
 
         assert detail_page.current_url == url
-        mock_page.goto.assert_called_once_with(url, timeout=30000)
+        mock_page.goto.assert_called_once_with(url, wait_until='domcontentloaded', timeout=30000)
         mock_page.wait_for_timeout.assert_called_once()
 
     async def test_is_removed_no_banner(self, mock_page):
