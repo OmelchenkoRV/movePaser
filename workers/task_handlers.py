@@ -75,6 +75,7 @@ async def geocoding_handler(payload: Dict[str, Any], task_id: Optional[int] = No
     """
     Handle geocoding tasks
 
+    Uses refactored geocoding module with clean architecture.
     Replaces: workers.geocoding.reverse_geocode_missing_postcodes
 
     Args:
@@ -82,53 +83,29 @@ async def geocoding_handler(payload: Dict[str, Any], task_id: Optional[int] = No
         task_id: Optional task ID (used for task chains)
 
     Returns:
-        Dict with geocoded count and updated properties
+        Dict with statistics:
+            - status: 'success'
+            - total_processed: Number of addresses attempted
+            - successfully_geocoded: Successfully updated addresses
+            - api_failures: Failed API calls
+            - database_errors: Database operation failures
+            - duplicates_merged: Duplicate addresses merged
+            - success_rate: Success percentage
     """
     print("[GEOCODING HANDLER] Starting reverse geocoding...")
 
     try:
-        # Import geocoding function
-        # Note: The original function is synchronous and uses asyncio.run()
-        # We need to call it in a way that works with our async context
+        # Import refactored geocoding function (already async, no wrapper needed!)
+        from workers.geocoding_refactored import reverse_geocode_missing_postcodes
 
-        async def _run_geocoding():
-            """Wrapper to run the geocoding function"""
-            from workers.geocoding import reverse_geocode_missing_postcodes
+        # Call the async function directly
+        result = await reverse_geocode_missing_postcodes()
 
-            # The function internally uses asyncio.run(), which might conflict
-            # We'll need to refactor it or use run_in_executor
-
-            # For now, try direct import of the async internal function
-            # This requires accessing the internal _reverse_geocode function
-            import asyncpg
-            from db.config import DB_CONFIG
-
-            conn = await asyncpg.connect(**DB_CONFIG)
-
-            try:
-                # Import the actual reverse geocoding logic
-                # (This is a simplified version - in production you'd import the actual function)
-                from workers import geocoding
-
-                # Get the internal async function
-                # Since reverse_geocode_missing_postcodes wraps an async function,
-                # we can call it but need to handle the asyncio.run() issue
-
-                # Temporary solution: Call the sync function in executor
-                loop = asyncio.get_event_loop()
-                result = await loop.run_in_executor(
-                    None,
-                    reverse_geocode_missing_postcodes
-                )
-
-                return result
-
-            finally:
-                await conn.close()
-
-        result = await _run_geocoding()
-
-        print(f"[GEOCODING HANDLER] ✓ Geocoding completed")
+        print(
+            f"[GEOCODING HANDLER] ✓ Geocoding completed: "
+            f"{result['successfully_geocoded']}/{result['total_processed']} addresses "
+            f"({result['success_rate']:.1f}% success)"
+        )
 
         # Auto-trigger email notification ONLY if not part of a task chain
         auto_trigger = payload.get('auto_trigger_email', task_id is None)
@@ -138,23 +115,15 @@ async def geocoding_handler(payload: Dict[str, Any], task_id: Optional[int] = No
             email_task_id = await enqueue_task('email', {'minutes': 1440}, priority=5)
             print(f"[GEOCODING HANDLER] ✓ Triggered email notification task #{email_task_id}")
 
-            return {
-                'status': 'success',
-                'geocoded': result.get('geocoded', 0),
-                'updated_addresses': result.get('updated_addresses', 0),
-                'email_task_id': email_task_id
-            }
+            result['email_task_id'] = email_task_id
 
         # Trigger next task in chain if exists
         if task_id:
             from workers.scheduler import handle_task_completion
             await handle_task_completion(task_id)
 
-        return {
-            'status': 'success',
-            'geocoded': result.get('geocoded', 0),
-            'updated_addresses': result.get('updated_addresses', 0)
-        }
+        result['status'] = 'success'
+        return result
 
     except Exception as e:
         print(f"[GEOCODING HANDLER] ✗ Geocoding failed: {e}")

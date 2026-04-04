@@ -1,0 +1,536 @@
+"""
+Unit tests for refactored geocoding module
+Tests models, enums, API client, repositories, and services
+"""
+import pytest
+from decimal import Decimal
+from unittest.mock import AsyncMock, MagicMock, patch
+from workers.geocoding_refactored.enums import PlaceType, UNITARY_TO_CEREMONIAL_COUNTY
+from workers.geocoding_refactored.models import (
+    GeocodingResult,
+    AddressToGeocode,
+    PlaceHierarchy,
+    GeocodingStats
+)
+from workers.geocoding_refactored.api_client import PostcodesIOClient
+from workers.geocoding_refactored.repositories import PlaceRepository, AddressRepository
+from workers.geocoding_refactored.services import GeocodingService
+
+
+# ============================================================================
+# Tests for Enums
+# ============================================================================
+
+class TestPlaceType:
+    """Test PlaceType enum"""
+
+    def test_hierarchy_levels(self):
+        """Test hierarchy level ordering"""
+        assert PlaceType.COUNTY.hierarchy_level == 0
+        assert PlaceType.TOWN.hierarchy_level == 1
+        assert PlaceType.LOCALITY.hierarchy_level == 2
+        assert PlaceType.POSTCODE.hierarchy_level == 3
+
+    def test_requires_parent(self):
+        """Test parent requirement logic"""
+        assert not PlaceType.COUNTY.requires_parent()
+        assert PlaceType.TOWN.requires_parent()
+        assert PlaceType.LOCALITY.requires_parent()
+        assert PlaceType.POSTCODE.requires_parent()
+
+    def test_enum_values(self):
+        """Test enum string values"""
+        assert PlaceType.COUNTY.value == 'county'
+        assert PlaceType.TOWN.value == 'town'
+        assert PlaceType.LOCALITY.value == 'locality'
+        assert PlaceType.POSTCODE.value == 'postcode'
+
+
+class TestUnitaryMapping:
+    """Test unitary authority to ceremonial county mapping"""
+
+    def test_berkshire_authorities(self):
+        """Test Berkshire unitary authorities map correctly"""
+        assert UNITARY_TO_CEREMONIAL_COUNTY['Reading'] == 'Berkshire'
+        assert UNITARY_TO_CEREMONIAL_COUNTY['Slough'] == 'Berkshire'
+        assert UNITARY_TO_CEREMONIAL_COUNTY['Windsor and Maidenhead'] == 'Berkshire'
+
+    def test_mapping_contains_common_unitaries(self):
+        """Test mapping contains expected entries"""
+        assert 'Brighton and Hove' in UNITARY_TO_CEREMONIAL_COUNTY
+        assert 'Southampton' in UNITARY_TO_CEREMONIAL_COUNTY
+        assert 'Milton Keynes' in UNITARY_TO_CEREMONIAL_COUNTY
+
+
+# ============================================================================
+# Tests for Models
+# ============================================================================
+
+class TestGeocodingResult:
+    """Test GeocodingResult dataclass"""
+
+    def test_county_with_admin_county(self):
+        """Test county property returns admin_county when available"""
+        result = GeocodingResult(
+            postcode='KT19 9PR',
+            admin_county='Surrey',
+            admin_district='Epsom and Ewell',
+            admin_ward='West Ewell'
+        )
+        assert result.county == 'Surrey'
+
+    def test_county_with_unitary_authority(self):
+        """Test county property maps unitary authority"""
+        result = GeocodingResult(
+            postcode='RG1 1AA',
+            admin_county=None,
+            admin_district='Reading',
+            admin_ward='Abbey'
+        )
+        assert result.county == 'Berkshire'  # Mapped from Reading
+
+    def test_county_fallback_to_district(self):
+        """Test county property falls back to admin_district"""
+        result = GeocodingResult(
+            postcode='XX1 1XX',
+            admin_county=None,
+            admin_district='Some District',
+            admin_ward='Some Ward'
+        )
+        assert result.county == 'Some District'
+
+    def test_is_valid_with_complete_data(self):
+        """Test is_valid with postcode and county"""
+        result = GeocodingResult(
+            postcode='KT19 9PR',
+            admin_county='Surrey',
+            admin_district='Epsom and Ewell',
+            admin_ward='West Ewell'
+        )
+        assert result.is_valid is True
+
+    def test_is_valid_missing_postcode(self):
+        """Test is_valid returns False without postcode"""
+        result = GeocodingResult(
+            postcode=None,
+            admin_county='Surrey',
+            admin_district='Epsom and Ewell',
+            admin_ward='West Ewell'
+        )
+        assert result.is_valid is False
+
+    def test_is_valid_missing_county(self):
+        """Test is_valid returns False without county"""
+        result = GeocodingResult(
+            postcode='KT19 9PR',
+            admin_county=None,
+            admin_district=None,
+            admin_ward='West Ewell'
+        )
+        assert result.is_valid is False
+
+
+class TestAddressToGeocode:
+    """Test AddressToGeocode dataclass"""
+
+    def test_needs_geocoding_when_place_id_null(self):
+        """Test needs_geocoding returns True when place_id is None"""
+        address = AddressToGeocode(
+            id=1,
+            latitude=Decimal('51.5074'),
+            longitude=Decimal('-0.1278'),
+            place_id=None,
+            building='123'
+        )
+        assert address.needs_geocoding is True
+
+    def test_needs_geocoding_when_place_id_set(self):
+        """Test needs_geocoding returns False when place_id is set"""
+        address = AddressToGeocode(
+            id=1,
+            latitude=Decimal('51.5074'),
+            longitude=Decimal('-0.1278'),
+            place_id=100,
+            building='123'
+        )
+        assert address.needs_geocoding is False
+
+    def test_coordinates_returns_float_tuple(self):
+        """Test coordinates property returns (lat, lon) as floats"""
+        address = AddressToGeocode(
+            id=1,
+            latitude=Decimal('51.5074'),
+            longitude=Decimal('-0.1278'),
+            place_id=None
+        )
+        lat, lon = address.coordinates
+        assert isinstance(lat, float)
+        assert isinstance(lon, float)
+        assert lat == 51.5074
+        assert lon == -0.1278
+
+
+class TestPlaceHierarchy:
+    """Test PlaceHierarchy dataclass"""
+
+    def test_most_specific_id_with_postcode(self):
+        """Test most_specific_id returns postcode when available"""
+        hierarchy = PlaceHierarchy(
+            county_id=1,
+            town_id=2,
+            locality_id=3,
+            postcode_id=4
+        )
+        assert hierarchy.most_specific_id == 4
+
+    def test_most_specific_id_without_postcode(self):
+        """Test most_specific_id returns locality when postcode missing"""
+        hierarchy = PlaceHierarchy(
+            county_id=1,
+            town_id=2,
+            locality_id=3,
+            postcode_id=None
+        )
+        assert hierarchy.most_specific_id == 3
+
+    def test_most_specific_id_county_only(self):
+        """Test most_specific_id returns county when nothing else"""
+        hierarchy = PlaceHierarchy(
+            county_id=1,
+            town_id=None,
+            locality_id=None,
+            postcode_id=None
+        )
+        assert hierarchy.most_specific_id == 1
+
+    def test_depth_full_hierarchy(self):
+        """Test depth returns 4 for complete hierarchy"""
+        hierarchy = PlaceHierarchy(
+            county_id=1,
+            town_id=2,
+            locality_id=3,
+            postcode_id=4
+        )
+        assert hierarchy.depth == 4
+
+    def test_depth_county_only(self):
+        """Test depth returns 1 for county only"""
+        hierarchy = PlaceHierarchy(
+            county_id=1,
+            town_id=None,
+            locality_id=None,
+            postcode_id=None
+        )
+        assert hierarchy.depth == 1
+
+    def test_depth_county_and_town(self):
+        """Test depth returns 2 for county + town"""
+        hierarchy = PlaceHierarchy(
+            county_id=1,
+            town_id=2,
+            locality_id=None,
+            postcode_id=None
+        )
+        assert hierarchy.depth == 2
+
+
+class TestGeocodingStats:
+    """Test GeocodingStats dataclass"""
+
+    def test_success_rate_with_data(self):
+        """Test success_rate calculation"""
+        stats = GeocodingStats(
+            total_processed=100,
+            successfully_geocoded=80,
+            api_failures=15,
+            database_errors=5
+        )
+        assert stats.success_rate == 80.0
+
+    def test_success_rate_zero_processed(self):
+        """Test success_rate returns 0 when nothing processed"""
+        stats = GeocodingStats()
+        assert stats.success_rate == 0.0
+
+    def test_to_dict(self):
+        """Test to_dict conversion"""
+        stats = GeocodingStats(
+            total_processed=100,
+            successfully_geocoded=75,
+            api_failures=20,
+            database_errors=5,
+            duplicates_merged=3
+        )
+        result = stats.to_dict()
+        assert result['total_processed'] == 100
+        assert result['successfully_geocoded'] == 75
+        assert result['success_rate'] == 75.0
+        assert result['duplicates_merged'] == 3
+
+
+# ============================================================================
+# Tests for API Client
+# ============================================================================
+
+class TestPostcodesIOClient:
+    """Test PostcodesIOClient"""
+
+    @pytest.mark.asyncio
+    async def test_reverse_geocode_success(self):
+        """Test successful reverse geocoding"""
+        # Mock HTTP response
+        mock_response = MagicMock()
+        mock_response.status = 200
+        mock_response.json = AsyncMock(return_value={
+            'status': 200,
+            'result': [{
+                'postcode': 'KT19 9PR',
+                'admin_county': 'Surrey',
+                'admin_district': 'Epsom and Ewell',
+                'admin_ward': 'West Ewell'
+            }]
+        })
+        mock_response.__aenter__ = AsyncMock(return_value=mock_response)
+        mock_response.__aexit__ = AsyncMock()
+
+        mock_session = MagicMock()
+        mock_session.get = MagicMock(return_value=mock_response)
+
+        client = PostcodesIOClient(session=mock_session)
+        result = await client.reverse_geocode(51.3548, -0.2623)
+
+        assert result is not None
+        assert result.postcode == 'KT19 9PR'
+        assert result.admin_county == 'Surrey'
+        assert result.admin_district == 'Epsom and Ewell'
+
+    @pytest.mark.asyncio
+    async def test_reverse_geocode_no_results(self):
+        """Test reverse geocoding with no results"""
+        mock_response = AsyncMock()
+        mock_response.status = 200
+        mock_response.json = AsyncMock(return_value={
+            'status': 200,
+            'result': []
+        })
+
+        mock_session = AsyncMock()
+        mock_session.get = MagicMock(return_value=mock_response)
+
+        client = PostcodesIOClient(session=mock_session)
+        result = await client.reverse_geocode(0.0, 0.0)
+
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_reverse_geocode_http_error(self):
+        """Test reverse geocoding with HTTP error"""
+        mock_response = AsyncMock()
+        mock_response.status = 500
+
+        mock_session = AsyncMock()
+        mock_session.get = MagicMock(return_value=mock_response)
+
+        client = PostcodesIOClient(session=mock_session)
+        result = await client.reverse_geocode(51.3548, -0.2623)
+
+        assert result is None
+
+
+# ============================================================================
+# Tests for Repositories
+# ============================================================================
+
+class TestPlaceRepository:
+    """Test PlaceRepository"""
+
+    @pytest.mark.asyncio
+    async def test_get_or_create_place_creates_new(self):
+        """Test creating new place"""
+        mock_conn = AsyncMock()
+        mock_conn.fetchval = AsyncMock(side_effect=[
+            None,  # _find_place returns None
+            123    # _insert_place returns ID
+        ])
+
+        repo = PlaceRepository(mock_conn)
+        place_id = await repo.get_or_create_place(
+            name='Surrey',
+            place_type=PlaceType.COUNTY,
+            parent_id=None
+        )
+
+        assert place_id == 123
+
+    @pytest.mark.asyncio
+    async def test_get_or_create_place_finds_existing(self):
+        """Test finding existing place"""
+        mock_conn = AsyncMock()
+        mock_conn.fetchval = AsyncMock(return_value=456)
+
+        repo = PlaceRepository(mock_conn)
+        place_id = await repo.get_or_create_place(
+            name='Surrey',
+            place_type=PlaceType.COUNTY,
+            parent_id=None
+        )
+
+        assert place_id == 456
+
+    @pytest.mark.asyncio
+    async def test_validate_hierarchy_county_with_parent(self):
+        """Test validation rejects county with parent_id"""
+        mock_conn = AsyncMock()
+        repo = PlaceRepository(mock_conn)
+
+        with pytest.raises(ValueError, match="County cannot have parent_id"):
+            await repo.get_or_create_place(
+                name='Surrey',
+                place_type=PlaceType.COUNTY,
+                parent_id=100  # Invalid
+            )
+
+    @pytest.mark.asyncio
+    async def test_validate_hierarchy_town_without_parent(self):
+        """Test validation rejects town without parent_id"""
+        mock_conn = AsyncMock()
+        repo = PlaceRepository(mock_conn)
+
+        with pytest.raises(ValueError, match="town requires parent_id"):
+            await repo.get_or_create_place(
+                name='Epsom',
+                place_type=PlaceType.TOWN,
+                parent_id=None  # Invalid
+            )
+
+
+class TestAddressRepository:
+    """Test AddressRepository"""
+
+    @pytest.mark.asyncio
+    async def test_get_addresses_needing_geocoding(self):
+        """Test fetching addresses needing geocoding"""
+        mock_conn = AsyncMock()
+        mock_conn.fetch = AsyncMock(return_value=[
+            {
+                'id': 1,
+                'latitude': Decimal('51.5074'),
+                'longitude': Decimal('-0.1278'),
+                'place_id': None,
+                'building': '123'
+            }
+        ])
+
+        repo = AddressRepository(mock_conn)
+        addresses = await repo.get_addresses_needing_geocoding(limit=100)
+
+        assert len(addresses) == 1
+        assert addresses[0].id == 1
+        assert addresses[0].needs_geocoding is True
+
+    @pytest.mark.asyncio
+    async def test_update_address_with_place_success(self):
+        """Test updating address with place_id"""
+        mock_conn = AsyncMock()
+        mock_conn.execute = AsyncMock(return_value='UPDATE 1')
+
+        repo = AddressRepository(mock_conn)
+        updated = await repo.update_address_with_place(
+            address_id=1,
+            place_id=100,
+            display_address='123, Surrey, KT19 9PR'
+        )
+
+        assert updated is True
+
+    @pytest.mark.asyncio
+    async def test_update_address_already_has_place(self):
+        """Test updating address that already has place_id"""
+        mock_conn = AsyncMock()
+        mock_conn.execute = AsyncMock(return_value='UPDATE 0')
+
+        repo = AddressRepository(mock_conn)
+        updated = await repo.update_address_with_place(
+            address_id=1,
+            place_id=100,
+            display_address='123, Surrey, KT19 9PR'
+        )
+
+        assert updated is False
+
+
+# ============================================================================
+# Tests for Services
+# ============================================================================
+
+class TestGeocodingService:
+    """Test GeocodingService"""
+
+    @pytest.mark.asyncio
+    async def test_build_display_address(self):
+        """Test display address building"""
+        mock_api = AsyncMock()
+        mock_place_repo = AsyncMock()
+        mock_address_repo = AsyncMock()
+
+        service = GeocodingService(mock_api, mock_place_repo, mock_address_repo)
+
+        geocoding_result = GeocodingResult(
+            postcode='KT19 9PR',
+            admin_county='Surrey',
+            admin_district='Epsom and Ewell',
+            admin_ward='West Ewell'
+        )
+
+        display = service._build_display_address('123 Main St', geocoding_result)
+
+        assert display == '123 Main St, West Ewell, Epsom and Ewell, Surrey, KT19 9PR'
+
+    @pytest.mark.asyncio
+    async def test_build_display_address_without_building(self):
+        """Test display address without building"""
+        mock_api = AsyncMock()
+        mock_place_repo = AsyncMock()
+        mock_address_repo = AsyncMock()
+
+        service = GeocodingService(mock_api, mock_place_repo, mock_address_repo)
+
+        geocoding_result = GeocodingResult(
+            postcode='KT19 9PR',
+            admin_county='Surrey',
+            admin_district='Epsom and Ewell',
+            admin_ward='West Ewell'
+        )
+
+        display = service._build_display_address(None, geocoding_result)
+
+        assert display == 'West Ewell, Epsom and Ewell, Surrey, KT19 9PR'
+
+    @pytest.mark.asyncio
+    async def test_build_place_hierarchy_complete(self):
+        """Test building complete place hierarchy"""
+        mock_api = AsyncMock()
+        mock_place_repo = AsyncMock()
+        mock_place_repo.get_or_create_place = AsyncMock(side_effect=[1, 2, 3, 4])
+        mock_address_repo = AsyncMock()
+
+        service = GeocodingService(mock_api, mock_place_repo, mock_address_repo)
+
+        geocoding_result = GeocodingResult(
+            postcode='KT19 9PR',
+            admin_county='Surrey',
+            admin_district='Epsom and Ewell',
+            admin_ward='West Ewell'
+        )
+
+        hierarchy = await service._build_place_hierarchy(geocoding_result)
+
+        assert hierarchy.county_id == 1
+        assert hierarchy.town_id == 2
+        assert hierarchy.locality_id == 3
+        assert hierarchy.postcode_id == 4
+        assert hierarchy.depth == 4
+
+
+if __name__ == '__main__':
+    pytest.main([__file__, '-v'])
