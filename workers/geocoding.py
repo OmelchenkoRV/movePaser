@@ -147,7 +147,7 @@ async def get_or_create_place(
                 await conn.execute(
                     """
                     UPDATE places
-                    SET parent_id = $1, updated_at = NOW()
+                    SET parent_id = $1
                     WHERE id = $2
                     """,
                     parent_id,
@@ -217,7 +217,7 @@ async def get_or_create_place(
                 await conn.execute(
                     """
                     UPDATE places
-                    SET parent_id = $1, updated_at = NOW()
+                    SET parent_id = $1
                     WHERE id = $2
                     """,
                     parent_id,
