@@ -113,19 +113,36 @@ jobs:
             chmod 600 .env.prod
           EOF
 
+      - name: Build Docker images
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
+            cd /opt/movepaser
+
+            echo "Building Docker images..."
+            docker compose \
+              --env-file .env.prod \
+              -f docker-compose.yml \
+              -f docker-compose.prod.yml \
+              build
+          EOF
+
       - name: Run database migrations
         run: |
           ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
             cd /opt/movepaser
 
-            # Install/upgrade alembic if needed
-            source .venv/bin/activate 2>/dev/null || python3 -m venv .venv
-            source .venv/bin/activate
-            pip install -q -r requirements.txt
-
-            # Run migrations
             echo "Running database migrations..."
-            alembic upgrade head
+
+            # Run migrations using Docker (has all dependencies including alembic)
+            # Use postgres_worker service which has Python and all project packages
+            docker compose \
+              --env-file .env.prod \
+              -f docker-compose.yml \
+              -f docker-compose.prod.yml \
+              run --rm \
+              --no-deps \
+              postgres_worker \
+              alembic upgrade head
 
             if [ $? -eq 0 ]; then
               echo "✓ Migrations completed successfully"
@@ -140,19 +157,14 @@ jobs:
           ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
             cd /opt/movepaser
 
-            # Use production compose files
-            docker compose \
-              --env-file .env.prod \
-              -f docker-compose.yml \
-              -f docker-compose.prod.yml \
-              build
-
+            echo "Stopping old containers..."
             docker compose \
               --env-file .env.prod \
               -f docker-compose.yml \
               -f docker-compose.prod.yml \
               down
 
+            echo "Starting new containers..."
             docker compose \
               --env-file .env.prod \
               -f docker-compose.yml \
