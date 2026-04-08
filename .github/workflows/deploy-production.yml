@@ -113,6 +113,28 @@ jobs:
             chmod 600 .env.prod
           EOF
 
+      - name: Run database migrations
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
+            cd /opt/movepaser
+
+            # Install/upgrade alembic if needed
+            source .venv/bin/activate 2>/dev/null || python3 -m venv .venv
+            source .venv/bin/activate
+            pip install -q -r requirements.txt
+
+            # Run migrations
+            echo "Running database migrations..."
+            alembic upgrade head
+
+            if [ $? -eq 0 ]; then
+              echo "✓ Migrations completed successfully"
+            else
+              echo "✗ Migration failed!"
+              exit 1
+            fi
+          EOF
+
       - name: Deploy with Docker Compose
         run: |
           ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
@@ -181,6 +203,7 @@ jobs:
           echo "- Deployed by: ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
           echo "- Tests: All passed (73 unit tests)" >> $GITHUB_STEP_SUMMARY
           echo "- Quality Gate: Passed" >> $GITHUB_STEP_SUMMARY
+          echo "- Database Migrations: Applied" >> $GITHUB_STEP_SUMMARY
 
       - name: Deployment failed
         if: failure()
