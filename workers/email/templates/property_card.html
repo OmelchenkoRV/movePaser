@@ -1,0 +1,75 @@
+{# Property card component - used in property update emails #}
+<div style="border: 1px solid #ddd; padding: 15px; margin-bottom: 20px; border-radius: 5px;
+            display: table; width: 100%; background-color: #fafafa;">
+
+    {# Change badge (NEW, PRICE REDUCED, etc.) #}
+    {% if snapshot.change_type %}
+    <div style="margin-bottom: 10px;">
+        {% if snapshot.change_type.value == 'new' %}
+            <span style="background: #28a745; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">NEW</span>
+        {% elif snapshot.change_type.value == 'price_change' %}
+            {% if snapshot.price and snapshot.previous_price %}
+                {% if snapshot.price < snapshot.previous_price %}
+                    <span style="background: #dc3545; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">
+                        PRICE REDUCED (was {{ snapshot.previous_price|format_price }})
+                    </span>
+                {% else %}
+                    <span style="background: #ffc107; color: black; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">
+                        PRICE INCREASED (was {{ snapshot.previous_price|format_price }})
+                    </span>
+                {% endif %}
+            {% endif %}
+        {% elif snapshot.change_type.value == 'status_change' %}
+            <span style="background: #17a2b8; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">
+                STATUS: {{ snapshot.status }} (was {{ snapshot.previous_status }})
+            </span>
+        {% else %}
+            <span style="background: #6c757d; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">UPDATED</span>
+        {% endif %}
+    </div>
+    {% endif %}
+
+    <div style="display: table-row;">
+        {# Left column: Property info (35%) #}
+        <div style="display: table-cell; width: 35%; vertical-align: top; padding-right: 15px;
+                    border-right: 2px solid #e0e0e0;">
+            <h3 style="margin-top: 0; font-size: 18px;">
+                <a href="{{ snapshot.url }}" style="color: #0066cc; text-decoration: none;">
+                    {{ snapshot.price|format_price }} -
+                    {{ snapshot.bedrooms or 'N/A' }} bed
+                    {{ snapshot.property_type or 'Unknown type' }}
+                </a>
+            </h3>
+            <p style="margin: 8px 0; font-size: 13px; line-height: 1.6;">
+                <strong>Property ID:</strong> {{ snapshot.property_id }}<br>
+                <strong>Location:</strong> {{ snapshot.display_address or 'Location not available' }}<br>
+                {% if snapshot.status %}
+                <strong>Status:</strong> {{ snapshot.status }}<br>
+                {% endif %}
+                {% if snapshot.reduced_on %}
+                <strong>Reduced on:</strong> {{ snapshot.reduced_on }}<br>
+                {% elif snapshot.added_on %}
+                <strong>Added on:</strong> {{ snapshot.added_on }}<br>
+                {% endif %}
+            </p>
+            <p style="margin: 12px 0 0 0;">
+                <a href="{{ snapshot.url }}"
+                   style="background-color: #0066cc; color: white; padding: 8px 16px;
+                          text-decoration: none; border-radius: 3px; display: inline-block;
+                          font-size: 13px;">
+                    View on Rightmove
+                </a>
+            </p>
+        </div>
+
+        {# Right column: Description (65%) #}
+        <div style="display: table-cell; width: 65%; vertical-align: top; padding-left: 15px;">
+            <h4 style="margin-top: 0; margin-bottom: 8px; color: #555; font-size: 14px;">
+                Property Description
+            </h4>
+            <p style="margin: 0; font-size: 13px; line-height: 1.7; color: #444; text-align: justify;">
+                {{ snapshot.description|truncate_description }}
+            </p>
+        </div>
+    </div>
+</div>
