@@ -1,10 +1,8 @@
 
 """
-Email worker tasks using SendGrid or Gmail SMTP
+Email worker tasks using SMTP
 
-Supports multiple email services with automatic fallback:
-1. SendGrid API (preferred)
-2. Gmail SMTP (fallback)
+Supports SMTP email providers: Gmail, Outlook, Yahoo, Ionos, or any SMTP server
 """
 import asyncio
 import asyncpg
@@ -14,15 +12,7 @@ from typing import List, Dict
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
-try:
-    from sendgrid import SendGridAPIClient
-    from sendgrid.helpers.mail import Mail, Email, To, Content
-    SENDGRID_AVAILABLE = True
-except ImportError:
-    SENDGRID_AVAILABLE = False
-
 from workers.email_config import (
-    SENDGRID_API_KEY,
     SMTP_HOST,
     SMTP_PORT,
     SMTP_USERNAME,
@@ -35,56 +25,6 @@ from workers.email_config import (
     EMAIL_SERVICE
 )
 from db.config import DB_CONFIG
-
-
-def send_email_via_sendgrid(to_emails: List[str], subject: str, html_content: str) -> dict:
-    """
-    Send email using SendGrid API
-
-    Args:
-        to_emails: List of recipient email addresses
-        subject: Email subject
-        html_content: HTML email body
-
-    Returns:
-        dict with status and message
-    """
-    if not SENDGRID_AVAILABLE:
-        print("[EMAIL ERROR] SendGrid library not installed")
-        return {"status": "error", "message": "SendGrid not available"}
-
-    if not SENDGRID_API_KEY:
-        print("[EMAIL ERROR] SENDGRID_API_KEY not set")
-        return {"status": "error", "message": "SendGrid API key not configured"}
-
-    if not to_emails:
-        print("[EMAIL ERROR] No recipient emails provided")
-        return {"status": "error", "message": "No recipients"}
-
-    try:
-        message = Mail(
-            from_email=Email(FROM_EMAIL, FROM_NAME),
-            to_emails=[To(email) for email in to_emails],
-            subject=subject,
-            html_content=Content("text/html", html_content)
-        )
-
-        sg = SendGridAPIClient(SENDGRID_API_KEY)
-        response = sg.send(message)
-
-        print(f"[EMAIL-SENDGRID] Sent to {len(to_emails)} recipients: {subject}")
-        print(f"[EMAIL-SENDGRID] Status code: {response.status_code}")
-
-        return {
-            "status": "success",
-            "service": "sendgrid",
-            "status_code": response.status_code,
-            "recipients": len(to_emails)
-        }
-
-    except Exception as e:
-        print(f"[EMAIL-SENDGRID ERROR] Failed to send email: {e}")
-        return {"status": "error", "service": "sendgrid", "message": str(e)}
 
 
 def send_email_via_smtp(to_emails: List[str], subject: str, html_content: str) -> dict:
@@ -116,6 +56,8 @@ def send_email_via_smtp(to_emails: List[str], subject: str, html_content: str) -
         smtp_provider = "OUTLOOK"
     elif "yahoo" in SMTP_HOST.lower():
         smtp_provider = "YAHOO"
+    elif "ionos" in SMTP_HOST.lower():
+        smtp_provider = "IONOS"
 
     try:
         # Create message
@@ -166,12 +108,7 @@ def send_email_via_smtp(to_emails: List[str], subject: str, html_content: str) -
 
 def send_email_smart(to_emails: List[str], subject: str, html_content: str) -> dict:
     """
-    Smart email sender - automatically chooses between SendGrid and SMTP
-
-    Priority:
-    1. SendGrid (if API key configured)
-    2. SMTP (if credentials configured) - works with Gmail, Outlook, Yahoo, etc.
-    3. Error (no service configured)
+    Send email using SMTP
 
     Args:
         to_emails: List of recipient email addresses
@@ -185,21 +122,16 @@ def send_email_smart(to_emails: List[str], subject: str, html_content: str) -> d
         print("[EMAIL ERROR] No recipient emails provided")
         return {"status": "error", "message": "No recipients"}
 
-    print(f"[EMAIL] Using service: {EMAIL_SERVICE}")
-
-    if EMAIL_SERVICE == 'sendgrid':
-        return send_email_via_sendgrid(to_emails, subject, html_content)
-    elif EMAIL_SERVICE == 'smtp':
-        return send_email_via_smtp(to_emails, subject, html_content)
-    else:
-        print("[EMAIL ERROR] No email service configured")
-        print("[EMAIL] Configure either:")
-        print("[EMAIL]   - SendGrid: Set SENDGRID_API_KEY")
-        print("[EMAIL]   - SMTP: Set SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD")
+    if EMAIL_SERVICE != 'smtp':
+        print("[EMAIL ERROR] SMTP service not configured")
+        print("[EMAIL] Required: SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD")
         return {
             "status": "error",
-            "message": "No email service configured (need SendGrid or SMTP credentials)"
+            "message": "SMTP service not configured"
         }
+
+    print(f"[EMAIL] Using SMTP service")
+    return send_email_via_smtp(to_emails, subject, html_content)
 
 
 def format_property_html(property_data: dict) -> str:
