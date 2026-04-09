@@ -1,0 +1,48 @@
+"""
+Constants for email system
+"""
+
+# Description truncation
+MAX_DESCRIPTION_LENGTH = 500
+
+# Lookback periods
+DEFAULT_LOOKBACK_MINUTES = 60
+DAILY_DIGEST_HOURS = 24
+
+# SMTP provider detection
+SMTP_PROVIDER_DETECTION = {
+    'gmail': 'Gmail',
+    'outlook': 'Outlook',
+    'office365': 'Outlook',
+    'yahoo': 'Yahoo',
+    'ionos': 'Ionos'
+}
+
+# Change badge styles (for template context)
+BADGE_STYLES = {
+    'new': {
+        'background': '#28a745',
+        'color': 'white',
+        'text': 'NEW'
+    },
+    'price_reduced': {
+        'background': '#dc3545',
+        'color': 'white',
+        'text': 'PRICE REDUCED'
+    },
+    'price_increased': {
+        'background': '#ffc107',
+        'color': 'black',
+        'text': 'PRICE INCREASED'
+    },
+    'status_change': {
+        'background': '#17a2b8',
+        'color': 'white',
+        'text': 'STATUS CHANGE'
+    },
+    'updated': {
+        'background': '#6c757d',
+        'color': 'white',
+        'text': 'UPDATED'
+    }
+}
