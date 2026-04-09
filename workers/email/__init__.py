@@ -4,12 +4,17 @@ Email notification system
 Modular email system with:
 - Jinja2 templates for HTML emails
 - Repository pattern for database operations
+- Service layer for business logic
 - SMTP-only provider (no SendGrid)
 - Clean separation of concerns
 
 Usage:
-    from workers.email.repositories import PropertyRepository, UserRepository
-    from workers.email.models import PropertySnapshot, EmailRecipient
+    # High-level usage with NotificationService
+    from workers.email import NotificationService, SMTPProvider, TemplateService
+
+    # Low-level usage with repositories
+    from workers.email import PropertyRepository, UserRepository
+    from workers.email import PropertySnapshot, EmailRecipient
 """
 
 from .models import (
@@ -25,6 +30,10 @@ from .repositories import (
     UserRepository,
     NotificationRepository
 )
+
+from .smtp_provider import SMTPProvider
+from .template_service import TemplateService
+from .notification_service import NotificationService
 
 from .constants import (
     MAX_DESCRIPTION_LENGTH,
@@ -46,6 +55,11 @@ __all__ = [
     'PropertyRepository',
     'UserRepository',
     'NotificationRepository',
+
+    # Services
+    'SMTPProvider',
+    'TemplateService',
+    'NotificationService',
 
     # Constants
     'MAX_DESCRIPTION_LENGTH',
