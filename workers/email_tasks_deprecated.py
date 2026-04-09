@@ -1,5 +1,31 @@
 
 """
+DEPRECATED: This file is deprecated as of 2026-04-09
+
+⚠️ DO NOT USE THIS MODULE - Use workers.email instead ⚠️
+
+This monolithic file (765 lines) has been refactored into a modular package.
+
+Migration:
+    OLD: from workers.email_tasks import send_new_snapshots_notification
+    NEW: from workers.email import send_new_snapshots_notification
+
+New structure:
+    workers/email/
+    ├── models.py              - Data models (PropertySnapshot, EmailRecipient)
+    ├── constants.py           - Configuration constants
+    ├── repositories.py        - Database operations
+    ├── smtp_provider.py       - SMTP email sending
+    ├── template_service.py    - Jinja2 template rendering
+    ├── notification_service.py - Business logic
+    ├── tasks.py               - Public API (backward compatible)
+    └── templates/             - HTML email templates
+
+See: docs/EMAIL_REFACTORING_PROPOSAL.md for details
+
+---
+
+OLD CODE BELOW (Kept for reference only)
 Email worker tasks using SMTP
 
 Supports SMTP email providers: Gmail, Outlook, Yahoo, Ionos, or any SMTP server
