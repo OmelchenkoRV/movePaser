@@ -133,20 +133,20 @@ END $$;
 -- 4. Create test user with notifications enabled
 -- ========================================
 
-INSERT INTO users (email, name, is_active, is_verified, preferences)
+INSERT INTO users (email, name, is_active, is_verified, send_notification)
 VALUES (
     'test@example.com',
     'Test User',
     true,
     true,
-    '{"notifications_enabled": true}'::jsonb
+    true
 )
 ON CONFLICT (email) DO UPDATE
 SET
     name = EXCLUDED.name,
     is_active = EXCLUDED.is_active,
     is_verified = EXCLUDED.is_verified,
-    preferences = EXCLUDED.preferences;
+    send_notification = EXCLUDED.send_notification;
 
 -- ========================================
 -- 5. Create property snapshots
