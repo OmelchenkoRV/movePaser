@@ -56,10 +56,12 @@ async def main():
         db_dir = Path(__file__).parent
 
         async with db.pool.acquire() as conn:
-            # Run required migrations for email tests
+            # Run required migrations for email tests (in dependency order)
             migrations = [
                 (db_dir / "migrate_add_users.sql", "Creating users table"),
+                (db_dir / "migrate_add_send_notification.sql", "Adding send_notification column to users"),
                 (db_dir / "migrate_add_user_notifications.sql", "Creating user_notifications table"),
+                (db_dir / "migrate_add_email_batches.sql", "Creating email_batches table"),
             ]
 
             for migration_file, description in migrations:
