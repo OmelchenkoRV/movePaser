@@ -392,8 +392,8 @@ async def trigger_email(minutes: int = 1440, priority: int = 5) -> int:
     """
     Trigger email notification task
 
-    Replaces: from workers.email_tasks import send_new_snapshots_notification;
-              send_new_snapshots_notification.delay(minutes=1440)
+    Uses: from workers.email import send_new_snapshots_notification;
+          via task queue system
 
     Args:
         minutes: Time window in minutes for new properties (default 1440 = 24 hours)

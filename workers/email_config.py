@@ -1,19 +1,11 @@
 """
-Email configuration for SendGrid and SMTP services
+Email configuration for SMTP services
 
-Supports multiple email services:
-1. SendGrid - API-based (preferred)
-2. SMTP - Gmail, Outlook, Yahoo, or any SMTP server
-
-Priority: SendGrid > SMTP
+Supports SMTP email providers: Gmail, Outlook, Yahoo, Ionos, or any SMTP server
 """
 import os
 
-# ===== SendGrid Configuration =====
-# SendGrid API Key - Set via environment variable or .env file
-SENDGRID_API_KEY = os.getenv('SENDGRID_API_KEY', '')
-
-# ===== SMTP Configuration (Gmail, Outlook, Yahoo, etc.) =====
+# ===== SMTP Configuration (Gmail, Outlook, Yahoo, Ionos, etc.) =====
 
 SMTP_HOST = os.getenv('SMTP_HOST', '')  # e.g., smtp.gmail.com or smtp-mail.outlook.com
 SMTP_PORT = int(os.getenv('SMTP_PORT', '587'))
@@ -51,17 +43,15 @@ TEMPLATES = {
     }
 }
 
-# ===== Auto-detect Email Service =====
+# ===== Email Service Detection =====
 def get_email_service():
     """
-    Automatically detect which email service to use
+    Check if SMTP credentials are configured
 
     Returns:
-        str: 'sendgrid', 'smtp', or 'none'
+        str: 'smtp' or 'none'
     """
-    if SENDGRID_API_KEY:
-        return 'sendgrid'
-    elif SMTP_HOST and SMTP_USERNAME and SMTP_PASSWORD:
+    if SMTP_HOST and SMTP_USERNAME and SMTP_PASSWORD:
         return 'smtp'
     else:
         return 'none'

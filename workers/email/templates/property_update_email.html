@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+
+{% block title %}Property Updates{% endblock %}
+
+{% block header %}
+<h1>Property Updates</h1>
+<p>{{ total_count }} propert{{ 'ies' if total_count != 1 else 'y' }} with updates</p>
+{% endblock %}
+
+{% block content %}
+<p>Hello {{ recipient_name }},</p>
+<p>Here are your property updates from Rightmove:</p>
+
+{# Summary of changes #}
+{% set new_count = snapshots|selectattr('change_type.value', 'equalto', 'new')|list|length %}
+{% set price_count = snapshots|selectattr('change_type.value', 'equalto', 'price_change')|list|length %}
+{% set status_count = snapshots|selectattr('change_type.value', 'equalto', 'status_change')|list|length %}
+
+{% if new_count > 0 or price_count > 0 or status_count > 0 %}
+<div style="background-color: #e9f5ff; border-left: 4px solid #0066cc; padding: 12px; margin: 15px 0; border-radius: 4px;">
+    <p style="margin: 0; font-size: 14px;">
+        <strong>Summary:</strong>
+        {% if new_count > 0 %}{{ new_count }} new{% endif %}
+        {% if price_count > 0 %}
+            {% if new_count > 0 %}, {% endif %}
+            {{ price_count }} price change{{ 's' if price_count != 1 else '' }}
+        {% endif %}
+        {% if status_count > 0 %}
+            {% if new_count > 0 or price_count > 0 %}, {% endif %}
+            {{ status_count }} status update{{ 's' if status_count != 1 else '' }}
+        {% endif %}
+    </p>
+</div>
+{% endif %}
+
+{# Render each property card #}
+{% for snapshot in snapshots %}
+    {% include 'property_card.html' %}
+{% endfor %}
+
+{% if total_count == 0 %}
+<p style="color: #666; font-style: italic;">No new property updates at this time.</p>
+{% endif %}
+
+{% endblock %}
