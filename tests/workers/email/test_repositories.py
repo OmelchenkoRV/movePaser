@@ -6,12 +6,14 @@ Run with pytest:
 """
 import pytest
 import asyncpg
+from datetime import datetime
 from db.config import DB_CONFIG
 from workers.email.repositories import (
     PropertyRepository,
     UserRepository,
     NotificationRepository
 )
+from workers.email.models import PropertySnapshot, ChangeType
 
 
 @pytest.mark.asyncio
@@ -84,9 +86,83 @@ async def test_notification_repository_structure():
         await conn.close()
 
 
+def test_property_snapshot_model_properties_unit():
+    """Test PropertySnapshot model properties with mock data (unit test)"""
+    # Test NEW property
+    new_snapshot = PropertySnapshot(
+        snapshot_id=1,
+        property_id='123456',
+        url='https://www.rightmove.co.uk/properties/123456',
+        price=450000,
+        bedrooms='3',
+        property_type='House',
+        offer_type='For sale',
+        status='Available',
+        display_address='Test Address',
+        description='Test description',
+        added_on='2026-04-01',
+        reduced_on=None,
+        created_at=datetime.now(),
+        change_type=ChangeType.NEW
+    )
+
+    assert hasattr(new_snapshot, 'is_new')
+    assert hasattr(new_snapshot, 'is_price_reduced')
+    assert hasattr(new_snapshot, 'is_price_increased')
+    assert new_snapshot.is_new is True
+    assert new_snapshot.is_price_reduced is False
+    assert new_snapshot.is_price_increased is False
+
+    # Test PRICE_REDUCED property
+    price_reduced_snapshot = PropertySnapshot(
+        snapshot_id=2,
+        property_id='234567',
+        url='https://www.rightmove.co.uk/properties/234567',
+        price=400000,
+        bedrooms='3',
+        property_type='House',
+        offer_type='For sale',
+        status='Available',
+        display_address='Test Address',
+        description='Test description',
+        added_on='2026-04-01',
+        reduced_on='2026-04-08',
+        created_at=datetime.now(),
+        change_type=ChangeType.PRICE_CHANGE,
+        previous_price=450000
+    )
+
+    assert price_reduced_snapshot.is_new is False
+    assert price_reduced_snapshot.is_price_reduced is True
+    assert price_reduced_snapshot.is_price_increased is False
+
+    # Test PRICE_INCREASED property
+    price_increased_snapshot = PropertySnapshot(
+        snapshot_id=3,
+        property_id='345678',
+        url='https://www.rightmove.co.uk/properties/345678',
+        price=500000,
+        bedrooms='3',
+        property_type='House',
+        offer_type='For sale',
+        status='Available',
+        display_address='Test Address',
+        description='Test description',
+        added_on='2026-04-01',
+        reduced_on=None,
+        created_at=datetime.now(),
+        change_type=ChangeType.PRICE_CHANGE,
+        previous_price=450000
+    )
+
+    assert price_increased_snapshot.is_new is False
+    assert price_increased_snapshot.is_price_reduced is False
+    assert price_increased_snapshot.is_price_increased is True
+
+
 @pytest.mark.asyncio
-async def test_property_snapshot_model_properties():
-    """Test PropertySnapshot model has correct properties"""
+async def test_property_snapshot_model_properties_integration():
+    """Test PropertySnapshot model properties from database (integration test)"""
     conn = await asyncpg.connect(**DB_CONFIG)
 
     try:
