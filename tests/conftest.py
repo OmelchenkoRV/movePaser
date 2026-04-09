@@ -205,18 +205,33 @@ def mock_property_detail_page(mock_page):
 
 
 @pytest.fixture
-def mock_property_state_service(mock_property_state_manager):
-    """Mock PropertyStateService - uses real service with mocked manager"""
+def mock_property_state_service(mock_asyncpg_pool, monkeypatch):
+    """Mock PropertyStateService with mocked pool and manager"""
     from scraper.services.property_state_service import PropertyStateService
-    # Real service wrapping mocked manager - this way calls pass through correctly
-    service = PropertyStateService(mock_property_state_manager)
+
+    # Create the service with mocked pool
+    service = PropertyStateService(mock_asyncpg_pool)
+
+    # Mock the manager methods
+    service.manager.insert_discovered_urls_batch = AsyncMock(return_value=10)
+    service.manager.get_properties_to_recheck = AsyncMock(return_value=[])
+    service.manager.claim_property = AsyncMock(return_value=True)
+    service.manager.mark_completed = AsyncMock()
+    service.manager.mark_failed = AsyncMock()
+    service.manager.recover_crashed_scrapes = AsyncMock(return_value=0)
+
     return service
 
 
 @pytest.fixture
-def mock_property_scrapes_service(mock_property_scrapes_manager):
-    """Mock PropertyScrapesService - uses real service with mocked manager"""
+def mock_property_scrapes_service(mock_asyncpg_pool):
+    """Mock PropertyScrapesService with mocked pool and manager"""
     from scraper.services.property_scrapes_service import PropertyScrapesService
-    # Real service wrapping mocked manager - this way calls pass through correctly
-    service = PropertyScrapesService(mock_property_scrapes_manager)
+
+    # Create the service with mocked pool
+    service = PropertyScrapesService(mock_asyncpg_pool)
+
+    # Mock the manager methods
+    service.manager.record_scrape = AsyncMock()
+
     return service
