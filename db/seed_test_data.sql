@@ -2,10 +2,9 @@
 --
 -- Purpose: Create minimal test data needed for email tests to pass
 -- Usage: psql -h localhost -U postgres -d rightmove_test -f db/seed_test_data.sql
+--       OR: Executed via asyncpg in init_test_db.py
 --
 -- Prerequisites: Database schema must be initialized first (tables created)
-
-\echo '🌱 Seeding test data for email integration tests...'
 
 -- ========================================
 -- 1. Create lookup data for reference tables
@@ -31,8 +30,6 @@ INSERT INTO statuses (name) VALUES
     ('Under Offer'),
     ('Sold STC')
 ON CONFLICT (name) DO NOTHING;
-
-\echo '  ✓ Lookup tables seeded'
 
 -- ========================================
 -- 2. Create hierarchical places
@@ -86,8 +83,6 @@ BEGIN
     ON CONFLICT (name, place_type, parent_id) DO NOTHING;
 END $$;
 
-\echo '  ✓ Places hierarchy created'
-
 -- ========================================
 -- 3. Create addresses
 -- ========================================
@@ -134,8 +129,6 @@ BEGIN
     END IF;
 END $$;
 
-\echo '  ✓ Addresses created'
-
 -- ========================================
 -- 4. Create test user with notifications enabled
 -- ========================================
@@ -154,8 +147,6 @@ SET
     is_active = EXCLUDED.is_active,
     is_verified = EXCLUDED.is_verified,
     preferences = EXCLUDED.preferences;
-
-\echo '  ✓ Test user created: test@example.com'
 
 -- ========================================
 -- 5. Create property snapshots
