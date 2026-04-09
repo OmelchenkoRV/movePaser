@@ -576,7 +576,7 @@ async def extract_property_details(page, url):
 
             # Strategy 2: Use JavaScript to search PAGE_MODEL
             try:
-                council_script = """
+                council_script = r"""
                 () => {
                     // Check if council tax band is in the page model
                     if (window.PAGE_MODEL && window.PAGE_MODEL.propertyData) {

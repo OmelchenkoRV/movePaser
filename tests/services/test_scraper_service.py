@@ -126,7 +126,6 @@ class TestScraperService:
         # Should stop at 5 pages
         assert mock_search_results_page.load_search_page.call_count == 5
 
-    @pytest.mark.skip(reason="TODO: Fix complex service mocking for database pool")
     async def test_smart_scrape_no_properties(
         self,
         scraper_service,
@@ -143,7 +142,6 @@ class TestScraperService:
         assert result['inserted'] == 0
         assert result['no_change'] == 0
 
-    @pytest.mark.skip(reason="TODO: Fix complex service mocking for database pool")
     async def test_smart_scrape_with_crash_recovery(
         self,
         scraper_service,
@@ -161,7 +159,6 @@ class TestScraperService:
 
         mock_property_state_service.manager.recover_crashed_scrapes.assert_called_once()
 
-    @pytest.mark.skip(reason="TODO: Fix complex service mocking for database pool")
     async def test_smart_scrape_property_no_change(
         self,
         scraper_service,
@@ -196,7 +193,6 @@ class TestScraperService:
         assert result['no_change'] == 1
         assert result['inserted'] == 0
 
-    @pytest.mark.skip(reason="TODO: Fix complex service mocking for database pool")
     async def test_smart_scrape_property_changed(
         self,
         scraper_service,
@@ -233,7 +229,6 @@ class TestScraperService:
         # Database insert should be called
         mock_database.insert_property.assert_called_once()
 
-    @pytest.mark.skip(reason="TODO: Fix complex service mocking for database pool")
     async def test_smart_scrape_property_removed(
         self,
         scraper_service,
@@ -265,7 +260,6 @@ class TestScraperService:
         # Should record as removed
         mock_property_scrapes_service.manager.record_scrape.assert_called()
 
-    @pytest.mark.skip(reason="TODO: Fix complex service mocking for database pool")
     async def test_smart_scrape_property_already_claimed(
         self,
         scraper_service,
@@ -290,7 +284,6 @@ class TestScraperService:
         assert result['total_checked'] == 1
         assert result['skipped'] == 1
 
-    @pytest.mark.skip(reason="TODO: Fix complex service mocking for database pool")
     async def test_smart_scrape_property_error(
         self,
         scraper_service,
