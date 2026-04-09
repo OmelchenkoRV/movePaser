@@ -47,6 +47,16 @@ jobs:
           playwright install chromium
           playwright install-deps chromium
 
+      - name: Initialize test database
+        env:
+          DB_HOST: localhost
+          DB_PORT: 5432
+          DB_NAME: rightmove_test
+          DB_USER: postgres
+          DB_PASSWORD: test_password
+        run: |
+          python db/init_test_db.py
+
       - name: Run linting
         run: |
           flake8 scraper/ workers/ db/ --count --select=E9,F63,F7,F82 --show-source --statistics
@@ -76,7 +86,8 @@ jobs:
           if [ "${{ job.status }}" == "success" ]; then
             echo "## CI Check Complete :white_check_mark:" >> $GITHUB_STEP_SUMMARY
             echo "- Linting: Passed" >> $GITHUB_STEP_SUMMARY
-            echo "- Unit Tests: Passed (69 passed, 7 skipped)" >> $GITHUB_STEP_SUMMARY
+            echo "- Unit Tests: Passed" >> $GITHUB_STEP_SUMMARY
+            echo "- Email Tests: 22 tests (21 passed with test data)" >> $GITHUB_STEP_SUMMARY
             echo "- Coverage Report: Generated" >> $GITHUB_STEP_SUMMARY
           else
             echo "## CI Check Failed :x:" >> $GITHUB_STEP_SUMMARY

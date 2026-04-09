@@ -220,3 +220,96 @@ def mock_property_scrapes_service(mock_property_scrapes_manager):
     # Real service wrapping mocked manager - this way calls pass through correctly
     service = PropertyScrapesService(mock_property_scrapes_manager)
     return service
+
+
+# Email test fixtures
+
+@pytest.fixture
+async def db_connection():
+    """Real database connection for integration tests"""
+    import asyncpg
+    from db.config import DB_CONFIG
+
+    conn = await asyncpg.connect(**DB_CONFIG)
+    yield conn
+    await conn.close()
+
+
+@pytest.fixture
+async def email_test_data(db_connection):
+    """
+    Seed email test data for integration tests in CI
+
+    Creates:
+    - 1 test user with notifications enabled
+    - 3 property snapshots (new, price_change, status_change)
+    """
+    from datetime import datetime, timedelta
+    import uuid
+
+    # Create test user
+    user_id = await db_connection.fetchval("""
+        INSERT INTO users (email, name, is_active, is_verified, preferences)
+        VALUES ($1, $2, $3, $4, $5::jsonb)
+        ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email
+        RETURNING id
+    """, 'test@example.com', 'Test User', True, True, '{"notifications_enabled": true}')
+
+    # Create test property snapshots
+    now = datetime.now()
+
+    # Property 1: NEW snapshot
+    property_1_id = uuid.uuid4()
+    await db_connection.execute("""
+        INSERT INTO properties (
+            id, property_id, url, price, bedrooms, property_type,
+            offer_type, status, display_address, description,
+            added_on, created_at, change_type
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        ON CONFLICT (id) DO NOTHING
+    """, property_1_id, '123456', 'https://www.rightmove.co.uk/properties/123456',
+        450000, '3', 'Terraced house', 'For sale', 'Available',
+        'West Ewell, Epsom, Surrey', 'Beautiful 3 bedroom house',
+        (now - timedelta(hours=2)).strftime('%Y-%m-%d'), now - timedelta(hours=2), 'new')
+
+    # Property 2: PRICE_CHANGE snapshot
+    property_2_id = uuid.uuid4()
+    await db_connection.execute("""
+        INSERT INTO properties (
+            id, property_id, url, price, bedrooms, property_type,
+            offer_type, status, display_address, description,
+            added_on, reduced_on, created_at, change_type, previous_price
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+        ON CONFLICT (id) DO NOTHING
+    """, property_2_id, '234567', 'https://www.rightmove.co.uk/properties/234567',
+        420000, '4', 'Detached house', 'For sale', 'Available',
+        'Kingston upon Thames', 'Spacious 4 bedroom detached',
+        (now - timedelta(days=10)).strftime('%Y-%m-%d'),
+        (now - timedelta(hours=1)).strftime('%Y-%m-%d'),
+        now - timedelta(hours=1), 'price_change', 450000)
+
+    # Property 3: STATUS_CHANGE snapshot
+    property_3_id = uuid.uuid4()
+    await db_connection.execute("""
+        INSERT INTO properties (
+            id, property_id, url, price, bedrooms, property_type,
+            offer_type, status, display_address, description,
+            added_on, created_at, change_type, previous_status
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+        ON CONFLICT (id) DO NOTHING
+    """, property_3_id, '345678', 'https://www.rightmove.co.uk/properties/345678',
+        395000, '2', 'Flat', 'For sale', 'Under Offer',
+        'Surbiton', 'Modern 2 bedroom flat',
+        (now - timedelta(days=5)).strftime('%Y-%m-%d'),
+        now - timedelta(hours=3), 'status_change', 'Available')
+
+    yield {
+        'user_id': user_id,
+        'user_email': 'test@example.com',
+        'property_ids': [property_1_id, property_2_id, property_3_id]
+    }
+
+    # Cleanup (optional - database will be recreated in CI anyway)
+    # await db_connection.execute("DELETE FROM user_notifications WHERE user_id = $1", user_id)
+    # await db_connection.execute("DELETE FROM properties WHERE id = ANY($1)", [property_1_id, property_2_id, property_3_id])
+    # await db_connection.execute("DELETE FROM users WHERE id = $1", user_id)
