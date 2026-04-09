@@ -136,7 +136,7 @@ async def email_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
     """
     Handle email notification tasks
 
-    Replaces: workers.email_tasks.send_new_snapshots_notification
+    Uses: workers.email.send_new_snapshots_notification
 
     Args:
         payload: Task payload with 'minutes' key (time window for new properties)
@@ -149,10 +149,10 @@ async def email_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
     print(f"[EMAIL HANDLER] Sending email for properties from last {minutes} minutes...")
 
     try:
-        # Import email function
-        from workers.email_tasks import send_new_snapshots_notification
+        # Import email function from new email package
+        from workers.email import send_new_snapshots_notification
 
-        # Call in executor since it's a synchronous Celery task
+        # Call in executor since it's a synchronous function
         loop = asyncio.get_event_loop()
         result = await loop.run_in_executor(
             None,

@@ -35,6 +35,9 @@ from .smtp_provider import SMTPProvider
 from .template_service import TemplateService
 from .notification_service import NotificationService
 
+# Import task functions for backward compatibility
+from .tasks import send_new_snapshots_notification
+
 from .constants import (
     MAX_DESCRIPTION_LENGTH,
     DEFAULT_LOOKBACK_MINUTES,
@@ -60,6 +63,9 @@ __all__ = [
     'SMTPProvider',
     'TemplateService',
     'NotificationService',
+
+    # Tasks (Public API)
+    'send_new_snapshots_notification',
 
     # Constants
     'MAX_DESCRIPTION_LENGTH',
