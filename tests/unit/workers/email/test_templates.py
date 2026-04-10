@@ -57,8 +57,6 @@ def format_price(price) -> str:
         return "Price not available"
     if price < 0:
         return f"-£{abs(price):,}"
-    elif price > 0:
-        return f"+£{price:,}"
     else:
         return f"£{price:,}"
 
