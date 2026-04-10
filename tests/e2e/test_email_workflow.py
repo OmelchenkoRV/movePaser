@@ -67,7 +67,7 @@ async def test_price_reduction_notification_workflow(db_connection):
         old_snapshot_id = await db_connection.fetchval(
             """
             INSERT INTO properties (
-                property_id, price, bedrooms, property_type_id, offer_type_id,
+                property_id, url, price, bedrooms, property_type_id, offer_type_id,
                 status_id, address_id, description, added_on, created_at
             )
             SELECT
@@ -92,7 +92,7 @@ async def test_price_reduction_notification_workflow(db_connection):
         new_snapshot_id = await db_connection.fetchval(
             """
             INSERT INTO properties (
-                property_id, price, bedrooms, property_type_id, offer_type_id,
+                property_id, url, price, bedrooms, property_type_id, offer_type_id,
                 status_id, address_id, description, added_on, reduced_on, created_at
             )
             SELECT
