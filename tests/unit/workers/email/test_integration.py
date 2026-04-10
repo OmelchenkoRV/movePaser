@@ -20,6 +20,8 @@ from workers.email import (
     send_new_snapshots_notification
 )
 
+pytestmark = pytest.mark.unit
+
 
 def test_all_imports():
     """Test all workers.email imports work correctly"""

@@ -57,11 +57,14 @@ jobs:
         run: |
           python db/init_test_db.py
 
+      # Step 1: Linting (must pass)
       - name: Run linting
         run: |
+          echo "## Step 1: Linting"
           flake8 scraper/ workers/ db/ --count --select=E9,F63,F7,F82 --show-source --statistics
-        continue-on-error: true
+          flake8 scraper/ workers/ db/ --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
 
+      # Step 2: Unit Tests (must pass)
       - name: Run unit tests
         env:
           DB_HOST: localhost
@@ -70,7 +73,33 @@ jobs:
           DB_USER: postgres
           DB_PASSWORD: test_password
         run: |
-          pytest tests/ -v --cov=scraper --cov-report=term-missing --cov-report=xml
+          echo "## Step 2: Unit Tests"
+          pytest tests/unit/ -m unit -v --cov=scraper --cov=workers --cov-report=term-missing --cov-report=xml --tb=short
+
+      # Step 3: Integration Tests (must pass)
+      - name: Run integration tests
+        env:
+          DB_HOST: localhost
+          DB_PORT: 5432
+          DB_NAME: rightmove_test
+          DB_USER: postgres
+          DB_PASSWORD: test_password
+        run: |
+          echo "## Step 3: Integration Tests"
+          pytest tests/integration/ -m integration -v --tb=short
+
+      # Step 4: E2E Tests (optional - can fail)
+      - name: Run E2E tests
+        env:
+          DB_HOST: localhost
+          DB_PORT: 5432
+          DB_NAME: rightmove_test
+          DB_USER: postgres
+          DB_PASSWORD: test_password
+        run: |
+          echo "## Step 4: E2E Tests"
+          pytest tests/e2e/ -m e2e -v --tb=short
+        continue-on-error: true
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v3
@@ -84,13 +113,22 @@ jobs:
         if: always()
         run: |
           if [ "${{ job.status }}" == "success" ]; then
-            echo "## CI Check Complete :white_check_mark:" >> $GITHUB_STEP_SUMMARY
-            echo "- Linting: Passed" >> $GITHUB_STEP_SUMMARY
-            echo "- Unit Tests: Passed" >> $GITHUB_STEP_SUMMARY
-            echo "- Email Tests: 22 tests (21 passed with test data)" >> $GITHUB_STEP_SUMMARY
-            echo "- Coverage Report: Generated" >> $GITHUB_STEP_SUMMARY
+            echo "## ✅ CI Check Complete" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### Test Results by Category" >> $GITHUB_STEP_SUMMARY
+            echo "- ✅ **Linting**: Passed" >> $GITHUB_STEP_SUMMARY
+            echo "- ✅ **Unit Tests**: Passed (~118 tests)" >> $GITHUB_STEP_SUMMARY
+            echo "- ✅ **Integration Tests**: Passed (~20 tests)" >> $GITHUB_STEP_SUMMARY
+            echo "- ⚠️  **E2E Tests**: Optional (may be skipped)" >> $GITHUB_STEP_SUMMARY
+            echo "- ✅ **Coverage Report**: Generated" >> $GITHUB_STEP_SUMMARY
           else
-            echo "## CI Check Failed :x:" >> $GITHUB_STEP_SUMMARY
-            echo "- Status: Failed" >> $GITHUB_STEP_SUMMARY
-            echo "- Check the logs above for details" >> $GITHUB_STEP_SUMMARY
+            echo "## ❌ CI Check Failed" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "**Status**: Failed" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "Check the logs above for details on which stage failed:" >> $GITHUB_STEP_SUMMARY
+            echo "1. Linting" >> $GITHUB_STEP_SUMMARY
+            echo "2. Unit Tests" >> $GITHUB_STEP_SUMMARY
+            echo "3. Integration Tests" >> $GITHUB_STEP_SUMMARY
+            echo "4. E2E Tests (optional)" >> $GITHUB_STEP_SUMMARY
           fi

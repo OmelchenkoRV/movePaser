@@ -16,6 +16,8 @@ from workers.geocoding_refactored.api_client import PostcodesIOClient
 from workers.geocoding_refactored.repositories import PlaceRepository, AddressRepository
 from workers.geocoding_refactored.services import GeocodingService
 
+pytestmark = pytest.mark.unit
+
 
 # ============================================================================
 # Tests for Enums

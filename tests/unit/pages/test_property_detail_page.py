@@ -5,6 +5,8 @@ import pytest
 from unittest.mock import AsyncMock, patch
 from scraper.pages.property_detail_page import PropertyDetailPage
 
+pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
+
 
 @pytest.mark.asyncio
 class TestPropertyDetailPage:

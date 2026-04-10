@@ -4,6 +4,8 @@ Unit tests for url_utils module
 import pytest
 from scraper.utils_pom.url_utils import extract_property_id, extract_town_from_url
 
+pytestmark = pytest.mark.unit
+
 
 class TestExtractPropertyId:
     """Tests for extract_property_id function"""
