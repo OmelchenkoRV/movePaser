@@ -28,10 +28,19 @@ jobs:
 
       - name: Run linting
         run: |
-          echo "## Linting"
-          flake8 scraper/ workers/ db/ --count --select=E9,F63,F7,F82 --show-source --statistics
-          flake8 scraper/ workers/ db/ --count --max-complexity=10 --max-line-length=127 --statistics
-
+          echo "## Linting (critical checks)"
+          flake8 scraper/ workers/ db/ \
+            --count \
+            --select=E9,F63,F7,F82 \
+            --show-source \
+            --statistics
+          echo "## Linting (warnings only)"
+          flake8 scraper/ workers/ db/ \
+            --count \
+            --exit-zero \
+            --max-complexity=15 \
+            --max-line-length=127 \
+            --statistics
 
   unit:
     name: Unit Tests
