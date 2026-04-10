@@ -410,7 +410,7 @@ nano /opt/movepaser/scripts/run_scraper.sh
 ```bash
 #!/bin/bash
 cd /opt/movepaser
-docker compose exec -T postgres_worker python scraper/run.py >> /var/log/movepaser/scraper.log 2>&1
+docker compose exec -T postgres_worker python -m scraper.run_v2_pom >> /var/log/movepaser/scraper.log 2>&1
 ```
 
 ### Create Backup Script
@@ -1033,7 +1033,7 @@ docker compose up -d --build
 docker compose exec postgres psql -U postgres -d rightmove
 
 # Manual scraper run
-docker compose exec postgres_worker python scraper/run.py
+docker compose exec postgres_worker python -m scraper.run_v2_pom
 
 # Check backups
 ls -lh /opt/movepaser/backups/

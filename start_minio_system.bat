@@ -44,7 +44,7 @@ if errorlevel 1 (
     echo  - MinIO UI:   http://localhost:9001
     echo.
     echo To start scraping:
-    echo   python -m scraper.run
+    echo   python -m scraper.run_v2_pom
     echo.
     echo To view worker logs:
     echo   docker-compose logs -f celery_worker
