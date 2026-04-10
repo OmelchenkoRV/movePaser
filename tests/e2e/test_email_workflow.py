@@ -55,13 +55,28 @@ async def test_price_reduction_notification_workflow(db_connection):
     property_id = "e2e_test_456"  # Shorter ID to avoid varchar limits
 
     try:
-        # Get first available address for test
+        # Get required lookup IDs - skip test if not available
         test_address_id = await db_connection.fetchval(
             "SELECT id FROM addresses LIMIT 1"
+        )
+        property_type_id = await db_connection.fetchval(
+            "SELECT id FROM property_types WHERE name = 'Terraced house' LIMIT 1"
+        )
+        offer_type_id = await db_connection.fetchval(
+            "SELECT id FROM offer_types WHERE name = 'For sale' LIMIT 1"
+        )
+        status_id = await db_connection.fetchval(
+            "SELECT id FROM statuses WHERE name = 'Available' LIMIT 1"
         )
 
         if not test_address_id:
             pytest.skip("No addresses available for test")
+        if not property_type_id:
+            pytest.skip("Property type 'Terraced house' not found in test database")
+        if not offer_type_id:
+            pytest.skip("Offer type 'For sale' not found in test database")
+        if not status_id:
+            pytest.skip("Status 'Available' not found in test database")
 
         # Step 1: Insert property with old price (without url column)
         old_snapshot_id = await db_connection.fetchval(
@@ -70,19 +85,19 @@ async def test_price_reduction_notification_workflow(db_connection):
                 property_id, price, bedrooms, property_type_id, offer_type_id,
                 status_id, address_id, description, added_on, created_at
             )
-            SELECT
-                $1, $2, $3,
-                (SELECT id FROM property_types WHERE name = 'Terraced house' LIMIT 1),
-                (SELECT id FROM offer_types WHERE name = 'For sale' LIMIT 1),
-                (SELECT id FROM statuses WHERE name = 'Available' LIMIT 1),
-                $4, $5, $6, $7
+            VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+            )
             RETURNING id
             """,
             property_id,
             500000,
             '4',
+            property_type_id,
+            offer_type_id,
+            status_id,
             test_address_id,
-            'E2E test property',  # Shorter description
+            'E2E test property',
             '2026-03-01',
             datetime.now() - timedelta(days=7)
         )
@@ -95,17 +110,16 @@ async def test_price_reduction_notification_workflow(db_connection):
                 status_id, address_id, description, added_on, reduced_on, created_at
             )
             VALUES (
-                $1, $2, $3,
-                (SELECT id FROM property_types WHERE name = 'Terraced house' LIMIT 1),
-                (SELECT id FROM offer_types WHERE name = 'For sale' LIMIT 1),
-                (SELECT id FROM statuses WHERE name = 'Available' LIMIT 1),
-                $4, $5, $6, $7, $8
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
             )
             RETURNING id
             """,
             property_id,
             465000,  # Reduced by £35,000
             '4',
+            property_type_id,
+            offer_type_id,
+            status_id,
             test_address_id,
             'E2E test property',
             '2026-03-01',
