@@ -10,6 +10,8 @@ from pathlib import Path
 from datetime import datetime
 from enum import Enum
 
+pytestmark = pytest.mark.unit
+
 
 class ChangeType(str, Enum):
     """Temporary enum for testing"""

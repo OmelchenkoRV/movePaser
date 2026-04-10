@@ -4,6 +4,8 @@ Unit tests for hash_utils module
 import pytest
 from scraper.utils_pom.hash_utils import compute_scrape_hash
 
+pytestmark = pytest.mark.unit
+
 
 class TestComputeScrapeHash:
     """Tests for compute_scrape_hash function"""

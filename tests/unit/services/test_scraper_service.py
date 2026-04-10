@@ -5,6 +5,8 @@ import pytest
 from unittest.mock import AsyncMock, patch
 from scraper.services.scraper_service import ScraperService
 
+pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
+
 
 @pytest.mark.asyncio
 class TestScraperService:

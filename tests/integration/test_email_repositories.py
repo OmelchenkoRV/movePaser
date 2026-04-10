@@ -2,7 +2,7 @@
 Test suite for email repository layer
 
 Run with pytest:
-    pytest tests/workers/email/test_repositories.py -v
+    pytest tests/integration/test_email_repositories.py -v
 """
 import pytest
 import asyncpg
@@ -14,6 +14,8 @@ from workers.email.repositories import (
     NotificationRepository
 )
 from workers.email.models import PropertySnapshot, ChangeType
+
+pytestmark = [pytest.mark.integration, pytest.mark.requires_db, pytest.mark.asyncio]
 
 
 @pytest.mark.asyncio

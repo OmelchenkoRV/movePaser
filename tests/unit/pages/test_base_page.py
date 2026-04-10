@@ -5,6 +5,8 @@ import pytest
 from unittest.mock import AsyncMock
 from scraper.pages.base_page import BasePage
 
+pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
+
 
 @pytest.mark.asyncio
 class TestBasePage:

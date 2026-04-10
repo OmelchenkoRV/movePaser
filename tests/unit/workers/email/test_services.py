@@ -20,6 +20,8 @@ from workers.email import (
 )
 from db.config import DB_CONFIG
 
+pytestmark = pytest.mark.unit
+
 
 def test_smtp_provider_initialization():
     """Test SMTPProvider initialization and configuration"""
