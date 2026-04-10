@@ -34,7 +34,7 @@ import asyncio
 import asyncpg
 import smtplib
 from datetime import datetime, timedelta
-from typing import List, Dict
+from typing import List
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
@@ -44,7 +44,6 @@ from workers.email_config import (
     SMTP_USERNAME,
     SMTP_PASSWORD,
     SMTP_USE_TLS,
-    FROM_EMAIL,
     FROM_NAME,
     NOTIFICATION_EMAILS,
     TEMPLATES,
@@ -156,7 +155,7 @@ def send_email_smart(to_emails: List[str], subject: str, html_content: str) -> d
             "message": "SMTP service not configured"
         }
 
-    print(f"[EMAIL] Using SMTP service")
+    print("[EMAIL] Using SMTP service")
     return send_email_via_smtp(to_emails, subject, html_content)
 
 
@@ -368,23 +367,33 @@ def format_property_with_changes(snapshot: dict) -> str:
     change_type = snapshot.get('change_type', 'new')
 
     # Build change badge
+    _span = 'style="padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;"'
     badge = ""
     if change_type == 'new':
-        badge = '<span style="background: #28a745; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">NEW</span>'
+        badge = f'<span style="background: #28a745; color: white; {_span}>NEW</span>'
     elif change_type == 'price_change':
         old_price = snapshot.get('previous_price')
         new_price = snapshot.get('price')
         if old_price and new_price:
             if new_price < old_price:
-                badge = f'<span style="background: #dc3545; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">PRICE REDUCED (was £{old_price:,})</span>'
+                badge = (
+                    f'<span style="background: #dc3545; color: white; {_span}>'
+                    f'PRICE REDUCED (was £{old_price:,})</span>'
+                )
             else:
-                badge = f'<span style="background: #ffc107; color: black; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">PRICE INCREASED (was £{old_price:,})</span>'
+                badge = (
+                    f'<span style="background: #ffc107; color: black; {_span}>'
+                    f'PRICE INCREASED (was £{old_price:,})</span>'
+                )
     elif change_type == 'status_change':
         prev_status = snapshot.get('previous_status', 'Unknown')
         curr_status = snapshot.get('status', 'Unknown')
-        badge = f'<span style="background: #17a2b8; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">STATUS: {curr_status} (was {prev_status})</span>'
+        badge = (
+            f'<span style="background: #17a2b8; color: white; {_span}>'
+            f'STATUS: {curr_status} (was {prev_status})</span>'
+        )
     else:
-        badge = '<span style="background: #6c757d; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">UPDATED</span>'
+        badge = f'<span style="background: #6c757d; color: white; {_span}>UPDATED</span>'
 
     price_str = f"£{snapshot['price']:,}" if snapshot.get('price') else "Price not available"
     bedrooms_str = f"{snapshot['bedrooms']} bed" if snapshot.get('bedrooms') else "Bedrooms N/A"
@@ -449,7 +458,7 @@ def format_property_with_changes(snapshot: dict) -> str:
     """
 
 
-def send_new_snapshots_notification(minutes: int = 60):
+def send_new_snapshots_notification(minutes: int = 60):  # noqa: C901
     """
     Send email notification about new property snapshots to each user
     Uses user_notifications table to track which snapshots each user has seen
@@ -484,7 +493,7 @@ def send_new_snapshots_notification(minutes: int = 60):
 
     if not recipients:
         # Fallback to old behavior if no users configured
-        print(f"[EMAIL] No users with send_notification=true. Skipping per-user notification tracking.")
+        print("[EMAIL] No users with send_notification=true. Skipping per-user notification tracking.")
         return {"status": "no_recipients", "count": 0}
 
     hours = minutes / 60
@@ -592,7 +601,11 @@ def send_new_snapshots_notification(minutes: int = 60):
 
             total_sent += 1
             total_snapshots_sent += len(unsent)
-            print(f"[EMAIL] Sent to {user['email']}: {len(unsent)} snapshots ({new_count} new, {price_change_count} price, {status_change_count} status, {other_count} other)")
+            print(
+                f"[EMAIL] Sent to {user['email']}: {len(unsent)} snapshots "
+                f"({new_count} new, {price_change_count} price, "
+                f"{status_change_count} status, {other_count} other)"
+            )
         else:
             print(f"[EMAIL] Failed to send to {user['email']}: {result.get('message', 'Unknown error')}")
 
@@ -663,9 +676,9 @@ def send_price_alert(property_id: str, old_price: int, new_price: int):
         # Fallback to hardcoded emails if no users have notifications enabled
         if NOTIFICATION_EMAILS:
             recipient_emails = NOTIFICATION_EMAILS
-            print(f"[EMAIL] No users with send_notification=true. Using hardcoded NOTIFICATION_EMAILS")
+            print("[EMAIL] No users with send_notification=true. Using hardcoded NOTIFICATION_EMAILS")
         else:
-            print(f"[EMAIL] No notification recipients configured")
+            print("[EMAIL] No notification recipients configured")
             return {"status": "no_recipients"}
     else:
         print(f"[EMAIL] Sending price alert to {len(recipient_emails)} users from database")

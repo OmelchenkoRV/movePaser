@@ -3,7 +3,6 @@ from scraper.utils import accept_cookies
 import re
 
 
-
 def parse_address(address_str: str) -> dict:
     """
     Parse address string into components
@@ -53,9 +52,7 @@ def parse_address(address_str: str) -> dict:
     }
 
 
-
-
-async def extract_property_details(page, url):
+async def extract_property_details(page, url):  # noqa: C901
     """
     Given a property URL, extract key info and full-size images
     """
@@ -89,7 +86,7 @@ async def extract_property_details(page, url):
                 has_address = await page.query_selector('[data-testid="address-label"]') is not None
 
                 if has_price or has_address:
-                    print(f"[OFF THE MARKET] Property has removal banner but details present")
+                    print("[OFF THE MARKET] Property has removal banner but details present")
                     return True
 
             return False
@@ -338,7 +335,8 @@ async def extract_property_details(page, url):
                     if text and text.strip():
                         text = text.strip()
                         # Only accept short text (< 100 chars) to avoid capturing large sections
-                        if len(text) < 100 and any(keyword in text.upper() for keyword in ['SOLD', 'STC', 'UNDER OFFER', 'LET AGREED', 'RESERVED']):
+                        keywords = ['SOLD', 'STC', 'UNDER OFFER', 'LET AGREED', 'RESERVED']
+                        if len(text) < 100 and any(keyword in text.upper() for keyword in keywords):
                             print(f"[DEBUG] Found status '{text}' with selector: {selector}")
                             return text
             except Exception:
@@ -519,10 +517,10 @@ async def extract_property_details(page, url):
                     if 'tenure' in text.lower() or len(text) < 30:
                         # Check for Freehold or Leasehold
                         if 'freehold' in text.lower():
-                            print(f"[DEBUG] Tenure: Freehold")
+                            print("[DEBUG] Tenure: Freehold")
                             return 'Freehold'
                         elif 'leasehold' in text.lower():
-                            print(f"[DEBUG] Tenure: Leasehold")
+                            print("[DEBUG] Tenure: Leasehold")
                             return 'Leasehold'
                 except Exception:
                     continue

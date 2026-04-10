@@ -43,6 +43,7 @@ TEMPLATES = {
     }
 }
 
+
 # ===== Email Service Detection =====
 def get_email_service():
     """
@@ -55,5 +56,6 @@ def get_email_service():
         return 'smtp'
     else:
         return 'none'
+
 
 EMAIL_SERVICE = get_email_service()

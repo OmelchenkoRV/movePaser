@@ -1,7 +1,6 @@
 """
 Property Scrapes Service - Wraps PropertyScrapesManager with clean interface
 """
-from typing import Dict
 from db.property_scrapes import PropertyScrapesManager
 
 

@@ -159,7 +159,7 @@ async def email_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
             lambda: send_new_snapshots_notification(minutes=minutes)
         )
 
-        print(f"[EMAIL HANDLER] ✓ Email sent")
+        print("[EMAIL HANDLER] ✓ Email sent")
 
         # Trigger next task in chain if exists
         if task_id:
@@ -207,7 +207,7 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
             lambda: download_property_images(property_id, image_urls)
         )
 
-        print(f"[IMAGE HANDLER] ✓ Images downloaded")
+        print("[IMAGE HANDLER] ✓ Images downloaded")
 
         # Trigger next task in chain if exists
         if task_id:

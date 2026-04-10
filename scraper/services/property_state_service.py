@@ -1,7 +1,7 @@
 """
 Property State Service - Wraps PropertyStateManager with clean interface
 """
-from typing import List, Tuple, Dict, Optional
+from typing import List, Tuple, Dict
 from db.property_state_v2 import PropertyStateManager
 from scraper.utils_pom.hash_utils import compute_scrape_hash
 

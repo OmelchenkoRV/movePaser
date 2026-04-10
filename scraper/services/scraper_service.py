@@ -167,7 +167,7 @@ class ScraperService:
 
         # Atomic claim
         if not await self.state_service.claim_property(property_id):
-            print(f"  [SKIP] Already being scraped")
+            print("  [SKIP] Already being scraped")
             return {"skipped": True}
 
         try:
@@ -208,7 +208,7 @@ class ScraperService:
         Returns:
             Result dictionary
         """
-        print(f"  [REMOVED] Property has been removed - saving tracking record")
+        print("  [REMOVED] Property has been removed - saving tracking record")
 
         data = {
             'property_id': property_id,
@@ -220,12 +220,12 @@ class ScraperService:
         success, _ = await self.db.insert_property(data)
 
         if success:
-            print(f"  [OK] Removed property record saved")
+            print("  [OK] Removed property record saved")
             await self.scrapes_service.record_removed(property_id)
             await self.state_service.mark_completed_removed(property_id)
             return {"inserted": True}
         else:
-            print(f"  [ERROR] Failed to save removed property")
+            print("  [ERROR] Failed to save removed property")
             await self.state_service.mark_failed(property_id, "Save failed")
             return {"errors": True}
 
@@ -248,7 +248,7 @@ class ScraperService:
         Returns:
             Result dictionary
         """
-        print(f"  [NO CHANGE] Skipping full scrape")
+        print("  [NO CHANGE] Skipping full scrape")
 
         await self.scrapes_service.record_no_change(property_id, price, status)
         await self.state_service.mark_completed(property_id, new_hash)
@@ -276,7 +276,7 @@ class ScraperService:
         Returns:
             Result dictionary
         """
-        print(f"  [CHANGED] Saving to database")
+        print("  [CHANGED] Saving to database")
 
         success, db_status = await self.db.insert_property(data)
 
@@ -286,10 +286,10 @@ class ScraperService:
             await self.state_service.mark_completed(property_id, new_hash)
 
             if db_status == 'inserted':
-                print(f"  [OK] New snapshot saved")
+                print("  [OK] New snapshot saved")
                 return {"inserted": True}
             else:
-                print(f"  [SKIP] No DB changes")
+                print("  [SKIP] No DB changes")
                 return {"skipped": True}
         else:
             await self.scrapes_service.record_failure(
@@ -299,7 +299,7 @@ class ScraperService:
                 "Database save failed"
             )
             await self.state_service.mark_failed(property_id, "Save failed")
-            print(f"  [ERROR] Database save failed")
+            print("  [ERROR] Database save failed")
             return {"errors": True}
 
     async def _handle_error(self, property_id: str, error: str) -> Dict:

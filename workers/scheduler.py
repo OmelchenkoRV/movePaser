@@ -7,7 +7,6 @@ Supports task chains (sequential execution).
 import asyncio
 import asyncpg
 import logging
-from datetime import datetime
 from typing import Optional
 from db.config import DB_CONFIG
 
@@ -145,7 +144,7 @@ class TaskScheduler:
             if next_task_type == 'geocoding':
                 # Create a placeholder task chain entry for geocoding -> email
                 # This will be resolved when geocoding task is enqueued
-                logger.info(f"[SCHEDULER] Note: Geocoding will trigger email notification upon completion")
+                logger.info("[SCHEDULER] Note: Geocoding will trigger email notification upon completion")
 
         # Send NOTIFY to wake up workers
         await conn.execute(f"NOTIFY task_{task_type}, '{task_id}'")
@@ -225,7 +224,7 @@ async def handle_task_completion(task_id: int):
 
             # Special handling for email task - add default payload if needed
             if next_task_type == 'email' and not next_task_payload_dict.get('minutes'):
-                logger.info(f"[CHAIN] Adding default 'minutes' parameter to email task")
+                logger.info("[CHAIN] Adding default 'minutes' parameter to email task")
                 await conn.execute("""
                     UPDATE task_queue
                     SET task_payload = jsonb_set(task_payload, '{minutes}', '1440')
@@ -234,7 +233,7 @@ async def handle_task_completion(task_id: int):
 
             # Special chain extension: If next task is geocoding (from scraper), add email as next step
             if next_task_type == 'geocoding':
-                logger.info(f"[CHAIN] Extending chain: geocoding -> email")
+                logger.info("[CHAIN] Extending chain: geocoding -> email")
                 await conn.execute("""
                     INSERT INTO task_chains (
                         parent_task_id, next_task_type, next_task_payload,
@@ -242,7 +241,7 @@ async def handle_task_completion(task_id: int):
                     )
                     VALUES ($1, 'email', '{"minutes": 1440}', $2, $3)
                 """, next_task_id, priority, max_retries)
-                logger.info(f"[CHAIN] Full chain: scraper -> geocoding -> email")
+                logger.info("[CHAIN] Full chain: scraper -> geocoding -> email")
 
         # Delete the chain records (they've been processed)
         await conn.execute("DELETE FROM task_chains WHERE parent_task_id = $1", task_id)
