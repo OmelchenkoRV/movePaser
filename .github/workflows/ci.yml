@@ -42,11 +42,20 @@ jobs:
           pip install -r requirements.txt
           pip install -r requirements-test.txt
 
-      - name: Install Playwright browsers
+      # Step 1: Linting (must pass)
+      - name: Run linting
         run: |
-          playwright install chromium
-          playwright install-deps chromium
+          echo "## Step 1: Linting"
+          flake8 scraper/ workers/ db/ --count --select=E9,F63,F7,F82 --show-source --statistics
+          flake8 scraper/ workers/ db/ --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
 
+      # Step 2: Unit Tests (must pass - no DB or browser needed)
+      - name: Run unit tests
+        run: |
+          echo "## Step 2: Unit Tests (Fast)"
+          pytest tests/unit/ -m unit -v --cov=scraper --cov=workers --cov-report=term-missing --cov-report=xml --tb=short
+
+      # Step 3: Initialize test database (only if unit tests passed)
       - name: Initialize test database
         env:
           DB_HOST: localhost
@@ -55,28 +64,17 @@ jobs:
           DB_USER: postgres
           DB_PASSWORD: test_password
         run: |
+          echo "## Step 3: Initialize Test Database"
           python db/init_test_db.py
 
-      # Step 1: Linting (must pass)
-      - name: Run linting
+      # Step 4: Install Playwright browsers (only if unit tests passed)
+      - name: Install Playwright browsers
         run: |
-          echo "## Step 1: Linting"
-          flake8 scraper/ workers/ db/ --count --select=E9,F63,F7,F82 --show-source --statistics
-          flake8 scraper/ workers/ db/ --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+          echo "## Step 4: Install Playwright"
+          playwright install chromium
+          playwright install-deps chromium
 
-      # Step 2: Unit Tests (must pass)
-      - name: Run unit tests
-        env:
-          DB_HOST: localhost
-          DB_PORT: 5432
-          DB_NAME: rightmove_test
-          DB_USER: postgres
-          DB_PASSWORD: test_password
-        run: |
-          echo "## Step 2: Unit Tests"
-          pytest tests/unit/ -m unit -v --cov=scraper --cov=workers --cov-report=term-missing --cov-report=xml --tb=short
-
-      # Step 3: Integration Tests (must pass)
+      # Step 5: Integration Tests (must pass)
       - name: Run integration tests
         env:
           DB_HOST: localhost
@@ -85,10 +83,10 @@ jobs:
           DB_USER: postgres
           DB_PASSWORD: test_password
         run: |
-          echo "## Step 3: Integration Tests"
+          echo "## Step 5: Integration Tests"
           pytest tests/integration/ -m integration -v --tb=short
 
-      # Step 4: E2E Tests (optional - can fail)
+      # Step 6: E2E Tests (optional - can fail)
       - name: Run E2E tests
         env:
           DB_HOST: localhost
@@ -97,7 +95,7 @@ jobs:
           DB_USER: postgres
           DB_PASSWORD: test_password
         run: |
-          echo "## Step 4: E2E Tests"
+          echo "## Step 6: E2E Tests"
           pytest tests/e2e/ -m e2e -v --tb=short
         continue-on-error: true
 
@@ -128,7 +126,9 @@ jobs:
             echo "" >> $GITHUB_STEP_SUMMARY
             echo "Check the logs above for details on which stage failed:" >> $GITHUB_STEP_SUMMARY
             echo "1. Linting" >> $GITHUB_STEP_SUMMARY
-            echo "2. Unit Tests" >> $GITHUB_STEP_SUMMARY
-            echo "3. Integration Tests" >> $GITHUB_STEP_SUMMARY
-            echo "4. E2E Tests (optional)" >> $GITHUB_STEP_SUMMARY
+            echo "2. Unit Tests (fast)" >> $GITHUB_STEP_SUMMARY
+            echo "3. Database Initialization" >> $GITHUB_STEP_SUMMARY
+            echo "4. Playwright Installation" >> $GITHUB_STEP_SUMMARY
+            echo "5. Integration Tests" >> $GITHUB_STEP_SUMMARY
+            echo "6. E2E Tests (optional)" >> $GITHUB_STEP_SUMMARY
           fi
