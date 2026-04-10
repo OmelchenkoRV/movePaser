@@ -67,7 +67,8 @@ def format_price(price) -> str:
 def jinja_env():
     """Jinja2 environment fixture"""
     # Templates are in workers/email/templates
-    template_dir = Path(__file__).parent.parent.parent.parent / 'workers' / 'email' / 'templates'
+    # From tests/unit/workers/email/test_templates.py, go up to project root
+    template_dir = Path(__file__).parent.parent.parent.parent.parent / 'workers' / 'email' / 'templates'
 
     env = Environment(
         loader=FileSystemLoader(str(template_dir)),
