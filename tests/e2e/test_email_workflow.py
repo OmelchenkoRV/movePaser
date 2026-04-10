@@ -87,26 +87,27 @@ async def test_price_reduction_notification_workflow(db_connection):
             datetime.now() - timedelta(days=7)
         )
 
-        # Step 2: Insert new snapshot with reduced price
+        # Step 2: Insert new snapshot with reduced price (no url column)
         new_snapshot_id = await db_connection.fetchval(
             """
             INSERT INTO properties (
                 property_id, price, bedrooms, property_type_id, offer_type_id,
                 status_id, address_id, description, added_on, reduced_on, created_at
             )
-            SELECT
+            VALUES (
                 $1, $2, $3,
                 (SELECT id FROM property_types WHERE name = 'Terraced house' LIMIT 1),
                 (SELECT id FROM offer_types WHERE name = 'For sale' LIMIT 1),
                 (SELECT id FROM statuses WHERE name = 'Available' LIMIT 1),
                 $4, $5, $6, $7, $8
+            )
             RETURNING id
             """,
             property_id,
             465000,  # Reduced by £35,000
             '4',
             test_address_id,
-            'E2E test property',  # Shorter description
+            'E2E test property',
             '2026-03-01',
             '2026-04-10',
             datetime.now()
