@@ -551,11 +551,11 @@ NOTIFICATION_EMAILS=recipient@gmail.com
 ### Run Scraper Manually
 
 ```bash
-python -m scraper.run
+python -m scraper.run_v2_pom
 ```
 
 This will:
-1. Scrape all enabled URLs
+1. Scrape all enabled URLs using Page Object Model architecture
 2. Save properties to database
 3. Download images to MinIO
 4. Show statistics
@@ -744,10 +744,12 @@ Benefits:
 ```
 movePaser/
 ├── scraper/                 # Scraping logic
-│   ├── run.py              # Main scraper entry point
+│   ├── run_v2_pom.py       # Main scraper entry point (Page Object Model)
+│   ├── pages/              # Page Object Model pages
+│   ├── services/           # Service layer (state management, scraping logic)
+│   ├── utils_pom/          # Utility functions (hash, URL extraction)
 │   ├── property_parser.py  # HTML parsing and extraction
-│   ├── search_urls.py      # Search URL configuration
-│   └── debug_html/         # Cached HTML for debugging
+│   └── search_urls.py      # Search URL configuration
 │
 ├── db/                      # Database layer
 │   ├── database.py         # Connection and queries

@@ -24,6 +24,14 @@ This document chronicles the complete development history of the Rightmove Prope
 
 ---
 
+> **⚠️ IMPORTANT NOTE**: This document is a historical development log. Many references to `scraper/run.py` and `scraper/run_v2.py` are now obsolete.
+>
+> **Current Scraper Entry Point**: `scraper/run_v2_pom.py` (Page Object Model architecture)
+>
+> The scraper was refactored to use the Page Object Model pattern with a service layer. See `docs/POM_REFACTORING_COMPLETE.md` for details.
+
+---
+
 ## Phase 1: Initial Prototype
 
 **Goal**: Create basic scraper to extract property data from Rightmove
