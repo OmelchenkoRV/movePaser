@@ -8,7 +8,7 @@ import asyncpg
 import json
 import logging
 from typing import Dict, Any, Optional, List
-from datetime import datetime, timedelta
+from datetime import datetime
 from db.config import DB_CONFIG
 
 logger = logging.getLogger(__name__)
@@ -79,14 +79,15 @@ async def enqueue_task(
 
         # Insert task into queue
         # The trigger will automatically send NOTIFY when inserted
-        task_id = await conn.fetchval("""
+        task_id = await conn.fetchval(
+            """
             INSERT INTO task_queue (
                 task_type, task_payload, priority,
                 scheduled_for, max_retries, expires_at
             )
             VALUES ($1, $2, $3, COALESCE($4, now()), $5, $6)
             RETURNING id
-        """,
+            """,
             task_type,
             json.dumps(task_payload),
             priority,

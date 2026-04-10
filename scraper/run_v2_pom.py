@@ -119,7 +119,7 @@ async def process_search(scraper: ScraperService, config: dict, num: int, total:
     print("\n" + "=" * 80)
     print(f"SEARCH {num}/{total}: {description}")
     print("=" * 80)
-    print(f"[INFO] Town will be derived from property postcodes (not search URL)")
+    print("[INFO] Town will be derived from property postcodes (not search URL)")
 
     # Phase 1: Discover URLs
     discovered = await scraper.discover_urls(url)

@@ -66,7 +66,7 @@ class BasePage:
         try:
             await self.page.wait_for_selector(selector, timeout=timeout)
             return True
-        except:
+        except Exception:
             return False
 
     async def get_text(self, selector: str) -> Optional[str]:

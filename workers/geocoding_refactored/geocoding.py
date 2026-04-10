@@ -9,7 +9,6 @@ from db.config import DB_CONFIG
 from .api_client import PostcodesIOClient
 from .repositories import PlaceRepository, AddressRepository
 from .services import GeocodingService
-from .models import GeocodingStats
 
 
 async def reverse_geocode_missing_postcodes() -> dict:

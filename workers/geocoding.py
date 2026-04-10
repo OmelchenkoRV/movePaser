@@ -73,7 +73,7 @@ def reverse_geocode_single_address(address_id: int) -> bool:
 
 
 # Backward compatibility: Export constants from the refactored module
-from workers.geocoding_refactored.enums import UNITARY_TO_CEREMONIAL_COUNTY
+from workers.geocoding_refactored.enums import UNITARY_TO_CEREMONIAL_COUNTY  # noqa: E402
 
 __all__ = [
     'reverse_geocode_missing_postcodes',

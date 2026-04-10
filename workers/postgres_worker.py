@@ -8,10 +8,9 @@ import asyncpg
 import asyncio
 import uuid
 import json
-import os
 import signal
 from datetime import datetime
-from typing import Dict, Callable, Optional, Any
+from typing import Dict, Callable, Optional
 from db.config import DB_CONFIG
 
 
@@ -142,15 +141,18 @@ class PostgresWorker:
                 """, task_id)
 
                 # Record in processed_events for audit trail
-                await conn.execute("""
+                await conn.execute(
+                    """
                     INSERT INTO processed_events (
                         event_id, event_type, worker_name, event_payload,
                         processing_status, duration_ms
                     )
                     VALUES ($1, $2, $3, $4, $5, $6)
-                """, event_id, task_type, self.worker_id,
-                     json.dumps({'task_id': task_id, 'result': result}),
-                     'success', duration_ms)
+                    """,
+                    event_id, task_type, self.worker_id,
+                    json.dumps({'task_id': task_id, 'result': result}),
+                    'success', duration_ms
+                )
 
                 print(f"[{self.worker_id}] [OK] Completed task #{task_id} in {duration_ms}ms")
 
@@ -172,7 +174,10 @@ class PostgresWorker:
                     """, new_retry_count, error_msg, task_id)
 
                     status = 'failed'
-                    print(f"[{self.worker_id}] [FAIL] Task #{task_id} failed permanently ({new_retry_count}/{task['max_retries']}): {error_msg}")
+                    print(
+                        f"[{self.worker_id}] [FAIL] Task #{task_id} failed permanently "
+                        f"({new_retry_count}/{task['max_retries']}): {error_msg}"
+                    )
                 else:
                     # Retry - reset to pending with exponential backoff
                     backoff_minutes = 5 * (2 ** (new_retry_count - 1))  # 5, 10, 20 minutes
@@ -187,18 +192,24 @@ class PostgresWorker:
                     """, new_retry_count, task_id)
 
                     status = 'partial'
-                    print(f"[{self.worker_id}] [RETRY] Task #{task_id} will retry in {backoff_minutes}min ({new_retry_count}/{task['max_retries']})")
+                    print(
+                        f"[{self.worker_id}] [RETRY] Task #{task_id} will retry in "
+                        f"{backoff_minutes}min ({new_retry_count}/{task['max_retries']})"
+                    )
 
                 # Record failure in processed_events
-                await conn.execute("""
+                await conn.execute(
+                    """
                     INSERT INTO processed_events (
                         event_id, event_type, worker_name, event_payload,
                         processing_status, duration_ms, error_message
                     )
                     VALUES ($1, $2, $3, $4, $5, $6, $7)
-                """, event_id, task_type, self.worker_id,
-                     json.dumps({'task_id': task_id}),
-                     status, duration_ms, error_msg)
+                    """,
+                    event_id, task_type, self.worker_id,
+                    json.dumps({'task_id': task_id}),
+                    status, duration_ms, error_msg
+                )
 
     async def _poll_all_pending_tasks(self):
         """Poll for pending tasks of all types (backup for missed notifications)"""

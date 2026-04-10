@@ -10,7 +10,6 @@ Public API:
 import asyncio
 import asyncpg
 from typing import Dict
-from datetime import datetime
 
 from db.config import DB_CONFIG
 from workers.email_config import (
@@ -71,7 +70,7 @@ def send_new_snapshots_notification(minutes: int = 60) -> Dict[str, any]:
         print(f"[EMAIL] ✓ Sent {stats.emails_sent} emails to {stats.total_recipients} recipients")
         print(f"[EMAIL] ✓ Total snapshots sent: {stats.total_snapshots_sent}")
     else:
-        print(f"[EMAIL] No emails sent (no new snapshots or recipients)")
+        print("[EMAIL] No emails sent (no new snapshots or recipients)")
 
     return result
 

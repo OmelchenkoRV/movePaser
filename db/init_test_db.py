@@ -16,8 +16,8 @@ from pathlib import Path
 # Add project root to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from db.database import DatabaseConnector
-from db.config import DB_CONFIG
+from db.database import DatabaseConnector  # noqa: E402
+from db.config import DB_CONFIG  # noqa: E402
 
 
 async def run_sql_file(conn: asyncpg.Connection, file_path: Path, description: str):
@@ -26,7 +26,7 @@ async def run_sql_file(conn: asyncpg.Connection, file_path: Path, description: s
     try:
         sql = file_path.read_text(encoding='utf-8')
         await conn.execute(sql)
-        print(f"    ✓ Success")
+        print("    ✓ Success")
     except Exception as e:
         print(f"    ❌ Failed: {e}")
         raise

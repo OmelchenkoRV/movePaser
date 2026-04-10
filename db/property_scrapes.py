@@ -8,7 +8,7 @@ import asyncpg
 import hashlib
 import json
 from typing import Optional, List, Dict
-from datetime import datetime, timedelta
+from datetime import datetime
 
 
 class PropertyScrapesManager:

@@ -522,7 +522,12 @@ class DatabaseConnector:
                 ON counties(name)
             """)
 
-            print("[OK] Database schema initialized (snapshot mode with hierarchical places including postcodes, normalized towns, offer types, property types, statuses, counties, coordinates, property_state tracking, property_scrapes history, processed_events deduplication, users authentication, and sent_notifications tracking)")
+            print(
+                "[OK] Database schema initialized (snapshot mode with hierarchical places "
+                "including postcodes, normalized towns, offer types, property types, statuses, "
+                "counties, coordinates, property_state tracking, property_scrapes history, "
+                "processed_events deduplication, users authentication, and sent_notifications tracking)"
+            )
 
     async def get_or_create_town(self, town_name: str) -> int:
         """Get town ID, creating it if it doesn't exist"""
@@ -948,9 +953,9 @@ class DatabaseConnector:
         for snapshot in existing_snapshots:
             # Compare critical fields
             if (snapshot.get('price') == new_data.get('price') and
-                snapshot.get('offer_type_id') == new_data.get('offer_type_id') and
-                snapshot.get('status_id') == new_data.get('status_id') and
-                snapshot.get('reduced_on') == new_data.get('reduced_on')):
+                    snapshot.get('offer_type_id') == new_data.get('offer_type_id') and
+                    snapshot.get('status_id') == new_data.get('status_id') and
+                    snapshot.get('reduced_on') == new_data.get('reduced_on')):
 
                 # Found identical snapshot - no need to insert duplicate
                 print(f"[SKIP] {property_id} - identical snapshot already exists (created earlier)")
@@ -1062,11 +1067,11 @@ class DatabaseConnector:
             town_for_hierarchy = derived_town_name or town_name
 
             # Get or create county
-            county_id = await self.get_or_create_county(county)
+            await self.get_or_create_county(county)
 
             # Create hierarchical places (county -> town -> locality -> postcode)
             # This creates all levels and returns the most specific (postcode if provided)
-            most_specific_place_id = await self.get_or_create_hierarchical_place(
+            await self.get_or_create_hierarchical_place(
                 county=county,
                 town=town_for_hierarchy,
                 locality=locality,
@@ -1091,7 +1096,8 @@ class DatabaseConnector:
 
             # Insert new snapshot
             async with self.pool.acquire() as conn:
-                await conn.execute("""
+                await conn.execute(
+                    """
                     INSERT INTO properties (
                         id, property_id, offer_type_id, property_type_id, status_id,
                         address_id, price,
@@ -1099,7 +1105,7 @@ class DatabaseConnector:
                         bedrooms, bathrooms, description,
                         added_on, reduced_on, size, tenure_id, council_tax_band
                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-                """,
+                    """,
                     str(uuid.uuid4()),
                     property_id,
                     offer_type_id,

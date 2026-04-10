@@ -4,7 +4,6 @@ Supports two-phase scraping: URL discovery → Fast recheck with hash comparison
 """
 import asyncpg
 from typing import Optional, List, Dict
-from datetime import datetime, timedelta
 
 
 class PropertyStateManager:
