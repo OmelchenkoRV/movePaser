@@ -78,19 +78,20 @@ async def test_price_reduction_notification_workflow(db_connection):
         if not status_id:
             pytest.skip("Status 'Available' not found in test database")
 
-        # Step 1: Insert property with old price (without url column)
+        # Step 1: Insert property with old price
         old_snapshot_id = await db_connection.fetchval(
             """
             INSERT INTO properties (
-                property_id, price, bedrooms, property_type_id, offer_type_id,
+                property_id, url, price, bedrooms, property_type_id, offer_type_id,
                 status_id, address_id, description, added_on, created_at
             )
             VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
             )
             RETURNING id
             """,
             property_id,
+            f"https://www.rightmove.co.uk/properties/{property_id}",
             500000,
             '4',
             property_type_id,
@@ -102,19 +103,20 @@ async def test_price_reduction_notification_workflow(db_connection):
             datetime.now() - timedelta(days=7)
         )
 
-        # Step 2: Insert new snapshot with reduced price (no url column)
+        # Step 2: Insert new snapshot with reduced price
         new_snapshot_id = await db_connection.fetchval(
             """
             INSERT INTO properties (
-                property_id, price, bedrooms, property_type_id, offer_type_id,
+                property_id, url, price, bedrooms, property_type_id, offer_type_id,
                 status_id, address_id, description, added_on, reduced_on, created_at
             )
             VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
             )
             RETURNING id
             """,
             property_id,
+            f"https://www.rightmove.co.uk/properties/{property_id}",
             465000,  # Reduced by £35,000
             '4',
             property_type_id,
