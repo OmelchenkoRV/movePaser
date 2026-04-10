@@ -75,7 +75,7 @@ async def test_price_reduction_notification_workflow(db_connection):
                 (SELECT id FROM property_types WHERE name = 'Terraced house' LIMIT 1),
                 (SELECT id FROM offer_types WHERE name = 'For sale' LIMIT 1),
                 (SELECT id FROM statuses WHERE name = 'Available' LIMIT 1),
-                $4, $5, $6, $7
+                $4, $5, $6, $7, $8
             RETURNING id
             """,
             property_id,
