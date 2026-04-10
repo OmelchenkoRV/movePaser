@@ -86,26 +86,33 @@ async def test_price_reduction_notification_workflow(db_connection):
     property_id = "e2e_test_price_notification_456"
 
     try:
-        # Step 1: Insert property with old price
+        # Get first available address for test
+        test_address_id = await db_connection.fetchval(
+            "SELECT id FROM addresses LIMIT 1"
+        )
+
+        if not test_address_id:
+            pytest.skip("No addresses available for test")
+
+        # Step 1: Insert property with old price (without url column)
         old_snapshot_id = await db_connection.fetchval(
             """
             INSERT INTO properties (
                 property_id, price, bedrooms, property_type_id, offer_type_id,
-                status_id, address_id, url, description, added_on, created_at
+                status_id, address_id, description, added_on, created_at
             )
             SELECT
                 $1, $2, $3,
                 (SELECT id FROM property_types WHERE name = 'Terraced house' LIMIT 1),
                 (SELECT id FROM offer_types WHERE name = 'For sale' LIMIT 1),
                 (SELECT id FROM statuses WHERE name = 'Available' LIMIT 1),
-                (SELECT id FROM addresses LIMIT 1),
                 $4, $5, $6, $7
             RETURNING id
             """,
             property_id,
             500000,
             '4',
-            f'https://www.rightmove.co.uk/properties/{property_id}',
+            test_address_id,
             'E2E test property for price reduction',
             '2026-03-01',
             datetime.now() - timedelta(days=7)
@@ -116,21 +123,20 @@ async def test_price_reduction_notification_workflow(db_connection):
             """
             INSERT INTO properties (
                 property_id, price, bedrooms, property_type_id, offer_type_id,
-                status_id, address_id, url, description, added_on, reduced_on, created_at
+                status_id, address_id, description, added_on, reduced_on, created_at
             )
             SELECT
                 $1, $2, $3,
                 (SELECT id FROM property_types WHERE name = 'Terraced house' LIMIT 1),
                 (SELECT id FROM offer_types WHERE name = 'For sale' LIMIT 1),
                 (SELECT id FROM statuses WHERE name = 'Available' LIMIT 1),
-                (SELECT id FROM addresses LIMIT 1),
                 $4, $5, $6, $7, $8
             RETURNING id
             """,
             property_id,
             465000,  # Reduced by £35,000
             '4',
-            f'https://www.rightmove.co.uk/properties/{property_id}',
+            test_address_id,
             'E2E test property for price reduction',
             '2026-03-01',
             '2026-04-10',
