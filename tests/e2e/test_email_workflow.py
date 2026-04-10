@@ -81,7 +81,7 @@ async def test_price_reduction_notification_workflow(db_connection):
             property_id,
             f"https://www.rightmove.co.uk/properties/{property_id}",
             500000,
-            '4',
+            4,
             test_address_id,
             'E2E test property',  # Shorter description
             '2026-03-01',
@@ -106,7 +106,7 @@ async def test_price_reduction_notification_workflow(db_connection):
             property_id,
             465000,  # Reduced by £35,000
             f"https://www.rightmove.co.uk/properties/{property_id}",
-            '4',
+            4,
             test_address_id,
             'E2E test property',  # Shorter description
             '2026-03-01',
