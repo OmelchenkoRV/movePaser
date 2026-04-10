@@ -2,14 +2,86 @@ name: CI - Tests & Linting
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [main, develop]
   pull_request:
-    branches: [ main, develop ]
+    branches: [main, develop]
 
 jobs:
-  test:
-    name: Run Tests
-    runs-on: ubuntu-22.04  # Use 22.04 to match Dockerfile and avoid libasound2t64 issues
+
+  lint:
+    name: Linting
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v4
+        with:
+          python-version: '3.12.x'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install flake8
+
+      - name: Run linting
+        run: |
+          echo "## Linting (critical checks)"
+          flake8 scraper/ workers/ db/ \
+            --count \
+            --select=E9,F63,F7,F82 \
+            --show-source \
+            --statistics
+          echo "## Linting (warnings only)"
+          flake8 scraper/ workers/ db/ \
+            --count \
+            --exit-zero \
+            --max-complexity=15 \
+            --max-line-length=127 \
+            --statistics
+
+  unit:
+    name: Unit Tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v4
+        with:
+          python-version: '3.12.x'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install -r requirements-test.txt
+
+      - name: Run unit tests
+        run: |
+          echo "## Unit Tests"
+          pytest tests/unit/ -m unit -v \
+            --cov=scraper --cov=workers \
+            --cov-report=term-missing \
+            --cov-report=xml \
+            --tb=short
+
+      - name: Upload coverage
+        uses: codecov/codecov-action@v3
+        with:
+          file: ./coverage.xml
+          flags: unit
+        continue-on-error: true
+
+
+  integration:
+    name: Integration Tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    needs: unit
 
     services:
       postgres:
@@ -26,109 +98,130 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+    env:
+      DB_HOST: localhost
+      DB_PORT: 5432
+      DB_NAME: rightmove_test
+      DB_USER: postgres
+      DB_PASSWORD: test_password
 
-      - name: Set up Python
-        uses: actions/setup-python@v4
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v4
         with:
-          python-version: '3.11'
+          python-version: '3.12.x'
           cache: 'pip'
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install -r requirements-test.txt
 
-      # Step 1: Linting (must pass)
-      - name: Run linting
+      - name: Wait for Postgres
         run: |
-          echo "## Step 1: Linting"
-          flake8 scraper/ workers/ db/ --count --select=E9,F63,F7,F82 --show-source --statistics
-          flake8 scraper/ workers/ db/ --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+          for i in {1..15}; do
+            pg_isready -h localhost -p 5432 && break
+            echo "Waiting for postgres..."
+            sleep 2
+          done
 
-      # Step 2: Unit Tests (must pass - no DB or browser needed)
-      - name: Run unit tests
+      - name: Initialise test database
         run: |
-          echo "## Step 2: Unit Tests (Fast)"
-          pytest tests/unit/ -m unit -v --cov=scraper --cov=workers --cov-report=term-missing --cov-report=xml --tb=short
-
-      # Step 3: Initialize test database (only if unit tests passed)
-      - name: Initialize test database
-        env:
-          DB_HOST: localhost
-          DB_PORT: 5432
-          DB_NAME: rightmove_test
-          DB_USER: postgres
-          DB_PASSWORD: test_password
-        run: |
-          echo "## Step 3: Initialize Test Database"
+          echo "## Init DB"
           python db/init_test_db.py
+          # OR (recommended later):
+          # alembic upgrade head
 
-      # Step 4: Install Playwright browsers (only if unit tests passed)
-      - name: Install Playwright browsers
+      - name: Install Playwright
         run: |
-          echo "## Step 4: Install Playwright"
           playwright install chromium
           playwright install-deps chromium
 
-      # Step 5: Integration Tests (must pass)
       - name: Run integration tests
-        env:
-          DB_HOST: localhost
-          DB_PORT: 5432
-          DB_NAME: rightmove_test
-          DB_USER: postgres
-          DB_PASSWORD: test_password
         run: |
-          echo "## Step 5: Integration Tests"
+          echo "## Integration Tests"
           pytest tests/integration/ -m integration -v --tb=short
 
-      # Step 6: E2E Tests (optional - can fail)
-      - name: Run E2E tests
+
+  e2e:
+    name: E2E Tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    needs: integration
+    continue-on-error: true
+
+    services:
+      postgres:
+        image: postgres:15
         env:
-          DB_HOST: localhost
-          DB_PORT: 5432
-          DB_NAME: rightmove_test
-          DB_USER: postgres
-          DB_PASSWORD: test_password
-        run: |
-          echo "## Step 6: E2E Tests"
-          pytest tests/e2e/ -m e2e -v --tb=short
-        continue-on-error: true
+          POSTGRES_DB: rightmove_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
 
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v3
+    env:
+      DB_HOST: localhost
+      DB_PORT: 5432
+      DB_NAME: rightmove_test
+      DB_USER: postgres
+      DB_PASSWORD: test_password
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v4
         with:
-          file: ./coverage.xml
-          flags: unittests
-          name: codecov-umbrella
-        continue-on-error: true
+          python-version: '3.12.x'
+          cache: 'pip'
 
-      - name: Test summary
-        if: always()
+      - name: Install dependencies
         run: |
-          if [ "${{ job.status }}" == "success" ]; then
-            echo "## ✅ CI Check Complete" >> $GITHUB_STEP_SUMMARY
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "### Test Results by Category" >> $GITHUB_STEP_SUMMARY
-            echo "- ✅ **Linting**: Passed" >> $GITHUB_STEP_SUMMARY
-            echo "- ✅ **Unit Tests**: Passed (~118 tests)" >> $GITHUB_STEP_SUMMARY
-            echo "- ✅ **Integration Tests**: Passed (~20 tests)" >> $GITHUB_STEP_SUMMARY
-            echo "- ⚠️  **E2E Tests**: Optional (may be skipped)" >> $GITHUB_STEP_SUMMARY
-            echo "- ✅ **Coverage Report**: Generated" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "## ❌ CI Check Failed" >> $GITHUB_STEP_SUMMARY
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "**Status**: Failed" >> $GITHUB_STEP_SUMMARY
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "Check the logs above for details on which stage failed:" >> $GITHUB_STEP_SUMMARY
-            echo "1. Linting" >> $GITHUB_STEP_SUMMARY
-            echo "2. Unit Tests (fast)" >> $GITHUB_STEP_SUMMARY
-            echo "3. Database Initialization" >> $GITHUB_STEP_SUMMARY
-            echo "4. Playwright Installation" >> $GITHUB_STEP_SUMMARY
-            echo "5. Integration Tests" >> $GITHUB_STEP_SUMMARY
-            echo "6. E2E Tests (optional)" >> $GITHUB_STEP_SUMMARY
-          fi
+          pip install -r requirements.txt
+          pip install -r requirements-test.txt
+
+      - name: Wait for Postgres
+        run: |
+          for i in {1..15}; do
+            pg_isready -h localhost -p 5432 && break
+            echo "Waiting for postgres..."
+            sleep 2
+          done
+
+      - name: Initialise test database
+        run: |
+          python db/init_test_db.py
+
+      - name: Install Playwright
+        run: |
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Run E2E tests
+        run: |
+          echo "## E2E Tests"
+          pytest tests/e2e/ -m e2e -v --tb=short
+
+
+  summary:
+    name: Test Summary
+    runs-on: ubuntu-22.04
+    if: always()
+    needs: [lint, unit, integration, e2e]
+
+    steps:
+      - name: Summary
+        run: |
+          echo "## CI Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          echo "- Lint: ${{ needs.lint.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Unit: ${{ needs.unit.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Integration: ${{ needs.integration.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- E2E (optional): ${{ needs.e2e.result }}" >> $GITHUB_STEP_SUMMARY

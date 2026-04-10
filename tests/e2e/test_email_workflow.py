@@ -82,20 +82,21 @@ async def test_price_reduction_notification_workflow(db_connection):
         old_snapshot_id = await db_connection.fetchval(
             """
             INSERT INTO properties (
-                property_id, price, bedrooms, property_type_id, offer_type_id,
+                property_id, url, price, bedrooms, property_type_id, offer_type_id,
                 status_id, address_id, description, added_on, created_at
             )
-            VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
-            )
+            SELECT
+                $1, $2, $3,
+                (SELECT id FROM property_types WHERE name = 'Terraced house' LIMIT 1),
+                (SELECT id FROM offer_types WHERE name = 'For sale' LIMIT 1),
+                (SELECT id FROM statuses WHERE name = 'Available' LIMIT 1),
+                $4, $5, $6, $7, $8
             RETURNING id
             """,
             property_id,
+            f"https://www.rightmove.co.uk/properties/{property_id}",
             500000,
-            '4',
-            property_type_id,
-            offer_type_id,
-            status_id,
+            4,
             test_address_id,
             'E2E test property',
             '2026-03-01',
@@ -106,7 +107,7 @@ async def test_price_reduction_notification_workflow(db_connection):
         new_snapshot_id = await db_connection.fetchval(
             """
             INSERT INTO properties (
-                property_id, price, bedrooms, property_type_id, offer_type_id,
+                property_id, url, price, bedrooms, property_type_id, offer_type_id,
                 status_id, address_id, description, added_on, reduced_on, created_at
             )
             VALUES (
@@ -116,10 +117,8 @@ async def test_price_reduction_notification_workflow(db_connection):
             """,
             property_id,
             465000,  # Reduced by £35,000
-            '4',
-            property_type_id,
-            offer_type_id,
-            status_id,
+            f"https://www.rightmove.co.uk/properties/{property_id}",
+            4,
             test_address_id,
             'E2E test property',
             '2026-03-01',
