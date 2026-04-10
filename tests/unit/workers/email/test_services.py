@@ -108,7 +108,7 @@ def test_template_filters():
     templates = TemplateService()
 
     # Test format_price
-    assert templates._format_price(450000) == '+£450,000'
+    assert templates._format_price(450000) == '£450,000'
     assert templates._format_price(-30000) == '-£30,000'
     assert templates._format_price(None) == 'Price not available'
 
