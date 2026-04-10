@@ -74,8 +74,6 @@ class TemplateService:
 
         if price < 0:
             return f"-£{abs(price):,}"
-        elif price > 0:
-            return f"+£{price:,}"
         else:
             return f"£{price:,}"
 
