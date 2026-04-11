@@ -57,8 +57,6 @@ def format_price(price) -> str:
         return "Price not available"
     if price < 0:
         return f"-£{abs(price):,}"
-    elif price > 0:
-        return f"+£{price:,}"
     else:
         return f"£{price:,}"
 
@@ -216,7 +214,7 @@ def test_multiple_properties_email(jinja_env):
 def test_template_filters():
     """Test custom Jinja2 filters"""
     # Test format_price
-    assert format_price(450000) == '+£450,000'
+    assert format_price(450000) == '£450,000'
     assert format_price(-30000) == '-£30,000'
     assert format_price(None) == 'Price not available'
     assert format_price(0) == '£0'
