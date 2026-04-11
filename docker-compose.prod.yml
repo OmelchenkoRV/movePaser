@@ -72,7 +72,7 @@ services:
       - LOKI_API_KEY=${LOKI_API_KEY}
     networks:
       - rightmove_network
-    command: -config.file=/etc/promtail/config.yml
+    command: -config.file=/etc/promtail/config.yml -config.expand-env=true
     depends_on:
       - postgres_worker
 
