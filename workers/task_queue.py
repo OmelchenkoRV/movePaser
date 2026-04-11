@@ -370,7 +370,7 @@ async def trigger_geocoding(priority: int = 0) -> int:
     """
     Trigger geocoding task
 
-    Replaces: from workers.geocoding import reverse_geocode_missing_postcodes;
+    Replaces: from workers.geocoding_run import reverse_geocode_missing_postcodes;
               reverse_geocode_missing_postcodes.delay()
 
     Args:

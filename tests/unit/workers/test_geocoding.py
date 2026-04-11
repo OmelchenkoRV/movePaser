@@ -1,18 +1,15 @@
 """
-Unit tests for workers/geocoding.py
+Unit tests for workers/geocoding_run.py
 
-The module is a thin compatibility shim that delegates to the refactored
-geocoding package via asyncio.run().  All underlying async functions are
-patched so no network or database access occurs.
+The module is a thin sync wrapper that delegates to the async geocoding
+package (workers.geocoding.*) via asyncio.run().
+All underlying async functions are patched – no network or DB access occurs.
 """
 import asyncio
 import pytest
-from unittest.mock import patch, MagicMock, AsyncMock
+from unittest.mock import AsyncMock, patch
 
-from workers.geocoding import (
-    reverse_geocode_missing_postcodes,
-    reverse_geocode_single_address,
-)
+import workers.geocoding_run as geocoding_run
 
 pytestmark = pytest.mark.unit
 
@@ -22,7 +19,10 @@ pytestmark = pytest.mark.unit
 # ---------------------------------------------------------------------------
 
 class TestReverseGeocodeMissingPostcodes:
-    def test_returns_stats_dict_on_success(self):
+    def test_function_is_callable(self):
+        assert callable(geocoding_run.reverse_geocode_missing_postcodes)
+
+    def test_returns_result_from_underlying_async_function(self):
         expected = {
             "total_processed": 5,
             "successfully_geocoded": 4,
@@ -31,64 +31,52 @@ class TestReverseGeocodeMissingPostcodes:
             "duplicates_merged": 0,
             "success_rate": 80.0,
         }
-        with patch(
-            "workers.geocoding._async_reverse_geocode",
-            new_callable=AsyncMock,
-            return_value=expected,
+        with patch.object(
+            geocoding_run, "_async_reverse_geocode",
+            new_callable=AsyncMock, return_value=expected,
         ):
-            result = reverse_geocode_missing_postcodes()
+            result = geocoding_run.reverse_geocode_missing_postcodes()
 
-        assert result["total_processed"] == 5
-        assert result["successfully_geocoded"] == 4
+        assert result == expected
 
-    def test_returns_result_from_underlying_async_function(self):
-        sentinel = {"success_rate": 100.0}
-        with patch(
-            "workers.geocoding._async_reverse_geocode",
-            new_callable=AsyncMock,
-            return_value=sentinel,
+    def test_returns_dict_on_success(self):
+        with patch.object(
+            geocoding_run, "_async_reverse_geocode",
+            new_callable=AsyncMock, return_value={"success_rate": 100.0},
         ):
-            result = reverse_geocode_missing_postcodes()
+            result = geocoding_run.reverse_geocode_missing_postcodes()
 
-        assert result is sentinel
+        assert isinstance(result, dict)
 
     def test_non_event_loop_runtime_error_propagates(self):
-        """RuntimeErrors not related to event-loop conflicts must re-raise."""
-        def boom():
-            raise RuntimeError("something totally different")
-
-        with patch("asyncio.run", side_effect=RuntimeError("something totally different")):
-            with pytest.raises(RuntimeError, match="something totally different"):
-                reverse_geocode_missing_postcodes()
+        with patch("asyncio.run", side_effect=RuntimeError("something unrelated")):
+            with pytest.raises(RuntimeError, match="something unrelated"):
+                geocoding_run.reverse_geocode_missing_postcodes()
 
     def test_event_loop_conflict_handled_with_nest_asyncio(self):
-        """When 'event loop is already running' RuntimeError is raised, nest_asyncio is applied."""
         expected = {"total_processed": 0}
-
         call_count = [0]
 
         def fake_asyncio_run(coro):
             call_count[0] += 1
             if call_count[0] == 1:
                 raise RuntimeError("This event loop is already running")
-            # Second call succeeds
             loop = asyncio.new_event_loop()
             try:
                 return loop.run_until_complete(coro)
             finally:
                 loop.close()
 
-        import workers.geocoding as geo_mod
-
-        mock_stats = {"total_processed": 0}
-
-        with patch.object(geo_mod, "_async_reverse_geocode", new_callable=AsyncMock, return_value=mock_stats):
+        with patch.object(
+            geocoding_run, "_async_reverse_geocode",
+            new_callable=AsyncMock, return_value=expected,
+        ):
             with patch("asyncio.run", side_effect=fake_asyncio_run):
                 with patch("nest_asyncio.apply") as mock_apply:
-                    result = geo_mod.reverse_geocode_missing_postcodes()
+                    result = geocoding_run.reverse_geocode_missing_postcodes()
 
         mock_apply.assert_called_once()
-        assert result == mock_stats
+        assert result == expected
 
 
 # ---------------------------------------------------------------------------
@@ -96,47 +84,45 @@ class TestReverseGeocodeMissingPostcodes:
 # ---------------------------------------------------------------------------
 
 class TestReverseGeocodeSingleAddress:
+    def test_function_is_callable(self):
+        assert callable(geocoding_run.reverse_geocode_single_address)
+
     def test_returns_true_on_success(self):
-        with patch(
-            "workers.geocoding._async_reverse_geocode_single",
-            new_callable=AsyncMock,
-            return_value=True,
+        with patch.object(
+            geocoding_run, "_async_reverse_geocode_single",
+            new_callable=AsyncMock, return_value=True,
         ):
-            result = reverse_geocode_single_address(42)
+            result = geocoding_run.reverse_geocode_single_address(42)
 
         assert result is True
 
-    def test_returns_false_when_geocoding_fails(self):
-        with patch(
-            "workers.geocoding._async_reverse_geocode_single",
-            new_callable=AsyncMock,
-            return_value=False,
+    def test_returns_false_on_failure(self):
+        with patch.object(
+            geocoding_run, "_async_reverse_geocode_single",
+            new_callable=AsyncMock, return_value=False,
         ):
-            result = reverse_geocode_single_address(99)
+            result = geocoding_run.reverse_geocode_single_address(99)
 
         assert result is False
 
-    def test_address_id_passed_to_underlying_function(self):
-        with patch(
-            "workers.geocoding._async_reverse_geocode_single",
-            new_callable=AsyncMock,
-            return_value=True,
+    def test_address_id_forwarded_to_async_function(self):
+        with patch.object(
+            geocoding_run, "_async_reverse_geocode_single",
+            new_callable=AsyncMock, return_value=True,
         ) as mock_fn:
-            reverse_geocode_single_address(123)
+            geocoding_run.reverse_geocode_single_address(123)
 
         mock_fn.assert_awaited_once_with(123)
 
     def test_non_event_loop_runtime_error_propagates(self):
         with patch("asyncio.run", side_effect=RuntimeError("other error")):
             with pytest.raises(RuntimeError, match="other error"):
-                reverse_geocode_single_address(1)
+                geocoding_run.reverse_geocode_single_address(1)
 
     def test_event_loop_conflict_handled_with_nest_asyncio(self):
-        import workers.geocoding as geo_mod
-
         call_count = [0]
 
-        def fake_asyncio_run(coro):
+        def fake_run(coro):
             call_count[0] += 1
             if call_count[0] == 1:
                 raise RuntimeError("This event loop is already running")
@@ -146,10 +132,13 @@ class TestReverseGeocodeSingleAddress:
             finally:
                 loop.close()
 
-        with patch.object(geo_mod, "_async_reverse_geocode_single", new_callable=AsyncMock, return_value=True):
-            with patch("asyncio.run", side_effect=fake_asyncio_run):
+        with patch.object(
+            geocoding_run, "_async_reverse_geocode_single",
+            new_callable=AsyncMock, return_value=True,
+        ):
+            with patch("asyncio.run", side_effect=fake_run):
                 with patch("nest_asyncio.apply") as mock_apply:
-                    result = geo_mod.reverse_geocode_single_address(5)
+                    result = geocoding_run.reverse_geocode_single_address(5)
 
         mock_apply.assert_called_once()
         assert result is True
@@ -161,14 +150,11 @@ class TestReverseGeocodeSingleAddress:
 
 class TestModuleExports:
     def test_reverse_geocode_missing_postcodes_exported(self):
-        from workers.geocoding import reverse_geocode_missing_postcodes as fn
-        assert callable(fn)
+        assert callable(geocoding_run.reverse_geocode_missing_postcodes)
 
     def test_reverse_geocode_single_address_exported(self):
-        from workers.geocoding import reverse_geocode_single_address as fn
-        assert callable(fn)
+        assert callable(geocoding_run.reverse_geocode_single_address)
 
     def test_unitary_to_ceremonial_county_exported(self):
-        from workers.geocoding import UNITARY_TO_CEREMONIAL_COUNTY
-        assert isinstance(UNITARY_TO_CEREMONIAL_COUNTY, dict)
-        assert len(UNITARY_TO_CEREMONIAL_COUNTY) > 0
+        assert isinstance(geocoding_run.UNITARY_TO_CEREMONIAL_COUNTY, dict)
+        assert len(geocoding_run.UNITARY_TO_CEREMONIAL_COUNTY) > 0

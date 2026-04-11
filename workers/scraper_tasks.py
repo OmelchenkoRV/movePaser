@@ -3,7 +3,7 @@ Scraper worker tasks - Run Rightmove scraper with automatic geocoding
 """
 import asyncio
 from workers.celery_app import app
-from workers.geocoding import reverse_geocode_missing_postcodes
+from workers.geocoding_run import reverse_geocode_missing_postcodes
 
 
 @app.task(name='workers.scraper_tasks.run_scraper', bind=True)
