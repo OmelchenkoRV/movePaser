@@ -96,7 +96,7 @@ async def geocoding_handler(payload: Dict[str, Any], task_id: Optional[int] = No
 
     try:
         # Import refactored geocoding function (already async, no wrapper needed!)
-        from workers.geocoding_refactored import reverse_geocode_missing_postcodes
+        from workers.geocoding import reverse_geocode_missing_postcodes
 
         # Call the async function directly
         result = await reverse_geocode_missing_postcodes()

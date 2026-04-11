@@ -13,7 +13,7 @@ This maintains backward compatibility with existing code that imports from
 workers.geocoding while using the new modular architecture internally.
 """
 import asyncio
-from workers.geocoding_refactored.geocoding import (
+from workers.geocoding.geocoding import (
     reverse_geocode_missing_postcodes as _async_reverse_geocode,
     reverse_geocode_single_address as _async_reverse_geocode_single,
 )
@@ -73,7 +73,7 @@ def reverse_geocode_single_address(address_id: int) -> bool:
 
 
 # Backward compatibility: Export constants from the refactored module
-from workers.geocoding_refactored.enums import UNITARY_TO_CEREMONIAL_COUNTY  # noqa: E402
+from workers.geocoding.enums import UNITARY_TO_CEREMONIAL_COUNTY  # noqa: E402
 
 __all__ = [
     'reverse_geocode_missing_postcodes',
