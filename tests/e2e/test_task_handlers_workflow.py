@@ -95,6 +95,31 @@ async def _get_task(conn, task_id: int) -> dict | None:
 
 
 # ---------------------------------------------------------------------------
+# Schema availability skip
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(scope="session")
+async def _task_queue_available():
+    """Return True if the task_queue table exists in the connected DB."""
+    try:
+        conn = await asyncpg.connect(**DB_CONFIG)
+        exists = await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname='public' AND tablename='task_queue')"
+        )
+        await conn.close()
+        return exists
+    except Exception:
+        return False
+
+
+@pytest.fixture(autouse=True)
+async def _require_task_queue(request, _task_queue_available):
+    """Skip any test that uses db_conn when task_queue is absent."""
+    if "db_conn" in request.fixturenames and not _task_queue_available:
+        pytest.skip("task_queue table not present — run DB migrations first")
+
+
+# ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
 
@@ -240,7 +265,7 @@ class TestEmailTaskLifecycle:
         await _claim(db_conn, task_id)
 
         with patch("workers.email.tasks.SMTPProvider"), \
-             patch("workers.email.tasks.send_new_snapshots_notification",
+             patch("workers.email.send_new_snapshots_notification",
                    return_value={"recipients": 0}):
             handler = TASK_HANDLERS["email"]
             result = await handler({"minutes": 1440}, task_id=task_id)
