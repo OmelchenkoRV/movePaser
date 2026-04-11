@@ -1,0 +1,385 @@
+"""
+Unit tests for workers/task_handlers.py
+
+All external dependencies are patched — no DB, no network, no filesystem.
+
+Key invariants verified here (the class of bug that caused the production failure):
+  - Every handler is a coroutine function (async def), so the worker can await it
+  - geocoding_handler imports workers.geocoding.geocoding.reverse_geocode_missing_postcodes
+    which IS async — not the sync wrapper in geocoding_run which calls asyncio.run()
+  - No handler ever calls asyncio.run() itself (that would explode inside the worker loop)
+"""
+import asyncio
+import inspect
+import pytest
+from unittest.mock import AsyncMock, MagicMock, patch, call
+
+from workers.task_handlers import (
+    scraper_handler,
+    geocoding_handler,
+    email_handler,
+    image_handler,
+    TASK_HANDLERS,
+)
+
+pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _geocoding_stats(**overrides):
+    base = {
+        "total_processed": 10,
+        "successfully_geocoded": 8,
+        "api_failures": 1,
+        "database_errors": 1,
+        "duplicates_merged": 0,
+        "success_rate": 80.0,
+    }
+    base.update(overrides)
+    return base
+
+
+# ---------------------------------------------------------------------------
+# Sync / async boundary guards
+# These are the tests that would have caught the production bug.
+# ---------------------------------------------------------------------------
+
+class TestHandlerSignatures:
+    """Verify every handler is a proper coroutine so the worker can await it."""
+
+    def test_scraper_handler_is_coroutine(self):
+        assert inspect.iscoroutinefunction(scraper_handler)
+
+    def test_geocoding_handler_is_coroutine(self):
+        assert inspect.iscoroutinefunction(geocoding_handler)
+
+    def test_email_handler_is_coroutine(self):
+        assert inspect.iscoroutinefunction(email_handler)
+
+    def test_image_handler_is_coroutine(self):
+        assert inspect.iscoroutinefunction(image_handler)
+
+    def test_all_task_handlers_dict_values_are_coroutines(self):
+        for name, fn in TASK_HANDLERS.items():
+            assert inspect.iscoroutinefunction(fn), (
+                f"TASK_HANDLERS['{name}'] is not a coroutine — "
+                "the worker cannot await it"
+            )
+
+
+class TestGeocodingImportContract:
+    """
+    Verify that geocoding_handler uses the *async* geocoding function,
+    not the sync asyncio.run() wrapper in geocoding_run.
+
+    This is the exact contract that was violated in production.
+    """
+
+    def test_geocoding_function_used_by_handler_is_async(self):
+        from workers.geocoding.geocoding import reverse_geocode_missing_postcodes
+        assert asyncio.iscoroutinefunction(reverse_geocode_missing_postcodes), (
+            "workers.geocoding.geocoding.reverse_geocode_missing_postcodes must be async — "
+            "geocoding_handler awaits it inside the worker event loop"
+        )
+
+    def test_geocoding_run_wrapper_is_sync(self):
+        from workers.geocoding_run import reverse_geocode_missing_postcodes as sync_wrapper
+        assert not asyncio.iscoroutinefunction(sync_wrapper), (
+            "workers.geocoding_run.reverse_geocode_missing_postcodes must be sync — "
+            "it is a CLI/Celery wrapper that calls asyncio.run() internally"
+        )
+
+    def test_geocoding_handler_does_not_import_from_geocoding_run(self):
+        """
+        Ensure geocoding_handler's module does not call asyncio.run().
+        A handler running inside the worker event loop must never do so.
+        """
+        import ast, inspect, workers.task_handlers as mod
+        source = inspect.getsource(mod)
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                # asyncio.run(...)
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "run"
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "asyncio"
+                ):
+                    pytest.fail(
+                        "task_handlers.py contains asyncio.run() — "
+                        "this will raise RuntimeError inside the worker event loop"
+                    )
+
+
+# ---------------------------------------------------------------------------
+# TASK_HANDLERS registry
+# ---------------------------------------------------------------------------
+
+class TestTaskHandlersRegistry:
+    def test_all_expected_keys_present(self):
+        assert set(TASK_HANDLERS.keys()) == {"scraper", "geocoding", "email", "image"}
+
+    def test_scraper_key_points_to_scraper_handler(self):
+        assert TASK_HANDLERS["scraper"] is scraper_handler
+
+    def test_geocoding_key_points_to_geocoding_handler(self):
+        assert TASK_HANDLERS["geocoding"] is geocoding_handler
+
+    def test_email_key_points_to_email_handler(self):
+        assert TASK_HANDLERS["email"] is email_handler
+
+    def test_image_key_points_to_image_handler(self):
+        assert TASK_HANDLERS["image"] is image_handler
+
+
+# ---------------------------------------------------------------------------
+# scraper_handler
+# ---------------------------------------------------------------------------
+
+class TestScraperHandler:
+    async def test_returns_success_status(self):
+        with patch("workers.task_handlers.scraper_handler.__module__"):
+            pass
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock), \
+             patch("workers.task_queue.enqueue_task", new_callable=AsyncMock, return_value=99):
+            result = await scraper_handler({"auto_trigger_geocoding": True})
+        assert result["status"] == "success"
+
+    async def test_auto_triggers_geocoding_when_flag_set(self):
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock), \
+             patch("workers.task_queue.enqueue_task", new_callable=AsyncMock, return_value=7) as mock_enqueue:
+            result = await scraper_handler({"auto_trigger_geocoding": True})
+
+        mock_enqueue.assert_awaited_once_with("geocoding", {"auto_trigger_email": True})
+        assert result["geocoding_task_id"] == 7
+
+    async def test_no_geocoding_trigger_when_flag_false_and_no_task_id(self):
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock), \
+             patch("workers.task_queue.enqueue_task", new_callable=AsyncMock) as mock_enqueue:
+            # auto_trigger_geocoding=False AND task_id=None → no enqueue
+            result = await scraper_handler({"auto_trigger_geocoding": False})
+
+        mock_enqueue.assert_not_awaited()
+        assert result["status"] == "success"
+
+    async def test_calls_task_chain_completion_when_task_id_given(self):
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock), \
+             patch("workers.scheduler.handle_task_completion", new_callable=AsyncMock) as mock_chain:
+            await scraper_handler({"auto_trigger_geocoding": False}, task_id=42)
+
+        mock_chain.assert_awaited_once_with(42)
+
+    async def test_propagates_scraper_exception(self):
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock,
+                   side_effect=RuntimeError("browser crashed")):
+            with pytest.raises(RuntimeError, match="browser crashed"):
+                await scraper_handler({})
+
+    async def test_default_payload_triggers_geocoding_without_task_id(self):
+        """When no task_id is given, auto_trigger defaults to True."""
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock), \
+             patch("workers.task_queue.enqueue_task", new_callable=AsyncMock, return_value=1) as mock_enqueue:
+            await scraper_handler({})
+
+        mock_enqueue.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# geocoding_handler
+# ---------------------------------------------------------------------------
+
+class TestGeocodingHandler:
+    async def test_returns_success_status(self):
+        stats = _geocoding_stats()
+        with patch("workers.geocoding.geocoding.reverse_geocode_missing_postcodes",
+                   new_callable=AsyncMock, return_value=stats):
+            result = await geocoding_handler({})
+
+        assert result["status"] == "success"
+
+    async def test_returns_full_stats_dict(self):
+        stats = _geocoding_stats()
+        with patch("workers.geocoding.geocoding.reverse_geocode_missing_postcodes",
+                   new_callable=AsyncMock, return_value=stats):
+            result = await geocoding_handler({})
+
+        for key in ("total_processed", "successfully_geocoded", "api_failures",
+                    "database_errors", "duplicates_merged", "success_rate"):
+            assert key in result
+
+    async def test_auto_triggers_email_when_flag_set(self):
+        stats = _geocoding_stats()
+        with patch("workers.geocoding.geocoding.reverse_geocode_missing_postcodes",
+                   new_callable=AsyncMock, return_value=stats), \
+             patch("workers.task_queue.enqueue_task",
+                   new_callable=AsyncMock, return_value=55) as mock_enqueue:
+            result = await geocoding_handler({"auto_trigger_email": True})
+
+        mock_enqueue.assert_awaited_once_with("email", {"minutes": 1440}, priority=5)
+        assert result["email_task_id"] == 55
+
+    async def test_no_email_trigger_when_flag_false(self):
+        stats = _geocoding_stats()
+        with patch("workers.geocoding.geocoding.reverse_geocode_missing_postcodes",
+                   new_callable=AsyncMock, return_value=stats), \
+             patch("workers.task_queue.enqueue_task",
+                   new_callable=AsyncMock) as mock_enqueue:
+            await geocoding_handler({"auto_trigger_email": False})
+
+        mock_enqueue.assert_not_awaited()
+
+    async def test_calls_task_chain_completion_when_task_id_given(self):
+        stats = _geocoding_stats()
+        with patch("workers.geocoding.geocoding.reverse_geocode_missing_postcodes",
+                   new_callable=AsyncMock, return_value=stats), \
+             patch("workers.scheduler.handle_task_completion",
+                   new_callable=AsyncMock) as mock_chain:
+            await geocoding_handler({"auto_trigger_email": False}, task_id=10)
+
+        mock_chain.assert_awaited_once_with(10)
+
+    async def test_propagates_geocoding_exception(self):
+        with patch("workers.geocoding.geocoding.reverse_geocode_missing_postcodes",
+                   new_callable=AsyncMock, side_effect=ConnectionError("db down")):
+            with pytest.raises(ConnectionError, match="db down"):
+                await geocoding_handler({})
+
+    async def test_default_payload_triggers_email_without_task_id(self):
+        """When no task_id, auto_trigger_email defaults to True."""
+        stats = _geocoding_stats()
+        with patch("workers.geocoding.geocoding.reverse_geocode_missing_postcodes",
+                   new_callable=AsyncMock, return_value=stats), \
+             patch("workers.task_queue.enqueue_task",
+                   new_callable=AsyncMock, return_value=1) as mock_enqueue:
+            await geocoding_handler({})
+
+        mock_enqueue.assert_awaited_once()
+
+    async def test_does_not_trigger_email_when_part_of_chain(self):
+        """task_id present + no explicit auto_trigger_email → no email enqueue."""
+        stats = _geocoding_stats()
+        with patch("workers.geocoding.geocoding.reverse_geocode_missing_postcodes",
+                   new_callable=AsyncMock, return_value=stats), \
+             patch("workers.task_queue.enqueue_task",
+                   new_callable=AsyncMock) as mock_enqueue, \
+             patch("workers.scheduler.handle_task_completion",
+                   new_callable=AsyncMock):
+            await geocoding_handler({}, task_id=5)
+
+        mock_enqueue.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# email_handler
+# ---------------------------------------------------------------------------
+
+class TestEmailHandler:
+    async def test_returns_success_status(self):
+        with patch("workers.email.send_new_snapshots_notification",
+                   return_value={"recipients": 3}):
+            result = await email_handler({"minutes": 60})
+
+        assert result["status"] == "success"
+
+    async def test_returns_recipients_count(self):
+        with patch("workers.email.send_new_snapshots_notification",
+                   return_value={"recipients": 5}):
+            result = await email_handler({"minutes": 60})
+
+        assert result["recipients"] == 5
+
+    async def test_default_minutes_is_1440(self):
+        with patch("workers.email.send_new_snapshots_notification",
+                   return_value={}) as mock_send:
+            await email_handler({})
+
+        # minutes=1440 is passed to send_new_snapshots_notification
+        args, kwargs = mock_send.call_args
+        assert kwargs.get("minutes") == 1440 or (args and args[0] == 1440)
+
+    async def test_custom_minutes_forwarded(self):
+        with patch("workers.email.send_new_snapshots_notification",
+                   return_value={}) as mock_send:
+            await email_handler({"minutes": 360})
+
+        _, kwargs = mock_send.call_args
+        assert kwargs.get("minutes") == 360
+
+    async def test_recipients_zero_when_result_not_dict(self):
+        with patch("workers.email.send_new_snapshots_notification", return_value=None):
+            result = await email_handler({})
+
+        assert result["recipients"] == 0
+
+    async def test_calls_task_chain_completion_when_task_id_given(self):
+        with patch("workers.email.send_new_snapshots_notification", return_value={}), \
+             patch("workers.scheduler.handle_task_completion",
+                   new_callable=AsyncMock) as mock_chain:
+            await email_handler({}, task_id=20)
+
+        mock_chain.assert_awaited_once_with(20)
+
+    async def test_propagates_email_exception(self):
+        with patch("workers.email.send_new_snapshots_notification",
+                   side_effect=RuntimeError("smtp failed")):
+            with pytest.raises(RuntimeError, match="smtp failed"):
+                await email_handler({})
+
+
+# ---------------------------------------------------------------------------
+# image_handler
+# ---------------------------------------------------------------------------
+
+class TestImageHandler:
+    async def test_returns_success_status(self):
+        with patch("workers.image_tasks.download_property_images",
+                   return_value={"images_saved": 3}):
+            result = await image_handler({"property_id": "abc", "image_urls": ["u1", "u2"]})
+
+        assert result["status"] == "success"
+
+    async def test_returns_property_id(self):
+        with patch("workers.image_tasks.download_property_images",
+                   return_value={"images_saved": 2}):
+            result = await image_handler({"property_id": "prop_42", "image_urls": []})
+
+        assert result["property_id"] == "prop_42"
+
+    async def test_returns_images_saved_count(self):
+        with patch("workers.image_tasks.download_property_images",
+                   return_value={"images_saved": 7}):
+            result = await image_handler({"property_id": "x", "image_urls": ["a"] * 7})
+
+        assert result["images_saved"] == 7
+
+    async def test_images_saved_zero_when_result_not_dict(self):
+        with patch("workers.image_tasks.download_property_images", return_value=None):
+            result = await image_handler({"property_id": "x", "image_urls": []})
+
+        assert result["images_saved"] == 0
+
+    async def test_calls_task_chain_completion_when_task_id_given(self):
+        with patch("workers.image_tasks.download_property_images", return_value={}), \
+             patch("workers.scheduler.handle_task_completion",
+                   new_callable=AsyncMock) as mock_chain:
+            await image_handler({"property_id": "x", "image_urls": []}, task_id=99)
+
+        mock_chain.assert_awaited_once_with(99)
+
+    async def test_propagates_image_download_exception(self):
+        with patch("workers.image_tasks.download_property_images",
+                   side_effect=IOError("minio unreachable")):
+            with pytest.raises(IOError, match="minio unreachable"):
+                await image_handler({"property_id": "x", "image_urls": ["u"]})
+
+    async def test_empty_image_urls_handled(self):
+        with patch("workers.image_tasks.download_property_images",
+                   return_value={"images_saved": 0}):
+            result = await image_handler({"property_id": "x", "image_urls": []})
+
+        assert result["status"] == "success"
+        assert result["images_saved"] == 0
