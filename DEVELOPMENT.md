@@ -4440,9 +4440,10 @@ async def geocoding_handler(...):
         reverse_geocode_missing_postcodes
     )
 
+
 # AFTER: Direct async call
 async def geocoding_handler(...):
-    from workers.geocoding_refactored import reverse_geocode_missing_postcodes
+    from workers.geocoding import reverse_geocode_missing_postcodes
     result = await reverse_geocode_missing_postcodes()
 ```
 

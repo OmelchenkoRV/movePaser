@@ -5,16 +5,16 @@ Tests models, enums, API client, repositories, and services
 import pytest
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
-from workers.geocoding_refactored.enums import PlaceType, UNITARY_TO_CEREMONIAL_COUNTY
-from workers.geocoding_refactored.models import (
+from workers.geocoding.enums import PlaceType, UNITARY_TO_CEREMONIAL_COUNTY
+from workers.geocoding.models import (
     GeocodingResult,
     AddressToGeocode,
     PlaceHierarchy,
     GeocodingStats
 )
-from workers.geocoding_refactored.api_client import PostcodesIOClient
-from workers.geocoding_refactored.repositories import PlaceRepository, AddressRepository
-from workers.geocoding_refactored.services import GeocodingService
+from workers.geocoding.api_client import PostcodesIOClient
+from workers.geocoding.repositories import PlaceRepository, AddressRepository
+from workers.geocoding.services import GeocodingService
 
 pytestmark = pytest.mark.unit
 
