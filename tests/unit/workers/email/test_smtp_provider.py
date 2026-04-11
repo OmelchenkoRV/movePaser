@@ -1,0 +1,179 @@
+"""
+Unit tests for workers/email/smtp_provider.py
+
+All actual SMTP network calls are patched out.
+"""
+import smtplib
+import pytest
+from unittest.mock import MagicMock, patch
+from workers.email.smtp_provider import SMTPProvider
+from workers.email.models import EmailResult
+
+pytestmark = pytest.mark.unit
+
+
+def _provider(**kwargs):
+    defaults = dict(
+        host="smtp.ionos.co.uk",
+        port=587,
+        username="user@example.com",
+        password="secret",
+        use_tls=True,
+        from_email="user@example.com",
+        from_name="Test Alerts",
+    )
+    defaults.update(kwargs)
+    return SMTPProvider(**defaults)
+
+
+# ---------------------------------------------------------------------------
+# Initialisation
+# ---------------------------------------------------------------------------
+
+class TestSMTPProviderInit:
+    def test_attributes_stored(self):
+        p = _provider()
+        assert p.host == "smtp.ionos.co.uk"
+        assert p.port == 587
+        assert p.username == "user@example.com"
+        assert p.from_name == "Test Alerts"
+
+    def test_from_email_defaults_to_username(self):
+        p = _provider(from_email=None, username="u@example.com")
+        assert p.from_email == "u@example.com"
+
+    def test_provider_detected_ionos(self):
+        p = _provider(host="smtp.ionos.co.uk")
+        assert p.provider == "Ionos"
+
+    def test_provider_detected_gmail(self):
+        p = _provider(host="smtp.gmail.com")
+        assert p.provider == "Gmail"
+
+    def test_provider_detected_outlook(self):
+        p = _provider(host="smtp.outlook.com")
+        assert p.provider == "Outlook"
+
+    def test_provider_detected_office365(self):
+        p = _provider(host="smtp.office365.com")
+        assert p.provider == "Outlook"
+
+    def test_provider_detected_yahoo(self):
+        p = _provider(host="smtp.mail.yahoo.com")
+        assert p.provider == "Yahoo"
+
+    def test_unknown_provider_defaults_to_smtp(self):
+        p = _provider(host="mail.custom-domain.net")
+        assert p.provider == "SMTP"
+
+
+# ---------------------------------------------------------------------------
+# send – success path
+# ---------------------------------------------------------------------------
+
+class TestSMTPSend:
+    def _mock_server(self):
+        server = MagicMock()
+        server.starttls = MagicMock()
+        server.login = MagicMock()
+        server.sendmail = MagicMock()
+        server.quit = MagicMock()
+        return server
+
+    def test_returns_success_result(self):
+        server = self._mock_server()
+        with patch("smtplib.SMTP", return_value=server):
+            p = _provider()
+            result = p.send(["to@example.com"], "Test Subject", "<p>body</p>")
+        assert result.success is True
+        assert result.recipients == 1
+
+    def test_uses_tls_when_enabled(self):
+        server = self._mock_server()
+        with patch("smtplib.SMTP", return_value=server):
+            _provider(use_tls=True).send(["a@b.com"], "sub", "html")
+        server.starttls.assert_called_once()
+
+    def test_skips_tls_when_disabled(self):
+        server = self._mock_server()
+        with patch("smtplib.SMTP", return_value=server):
+            _provider(use_tls=False).send(["a@b.com"], "sub", "html")
+        server.starttls.assert_not_called()
+
+    def test_sendmail_called_with_correct_recipients(self):
+        server = self._mock_server()
+        with patch("smtplib.SMTP", return_value=server):
+            p = _provider()
+            p.send(["a@b.com", "c@d.com"], "sub", "html")
+        args = server.sendmail.call_args
+        assert "a@b.com" in args[0][1]
+        assert "c@d.com" in args[0][1]
+
+    def test_no_recipients_returns_failure(self):
+        p = _provider()
+        result = p.send([], "sub", "html")
+        assert result.success is False
+        assert result.error_message is not None
+
+    def test_result_service_field_is_smtp(self):
+        server = self._mock_server()
+        with patch("smtplib.SMTP", return_value=server):
+            result = _provider().send(["a@b.com"], "sub", "html")
+        assert result.service == "smtp"
+
+    def test_result_provider_field_lowercase(self):
+        server = self._mock_server()
+        with patch("smtplib.SMTP", return_value=server):
+            result = _provider(host="smtp.ionos.co.uk").send(["a@b.com"], "sub", "html")
+        assert result.provider == "ionos"
+
+
+# ---------------------------------------------------------------------------
+# send – error paths
+# ---------------------------------------------------------------------------
+
+class TestSMTPSendErrors:
+    def test_auth_error_returns_failure(self):
+        with patch("smtplib.SMTP") as mock_smtp_cls:
+            mock_smtp_cls.return_value.starttls = MagicMock()
+            mock_smtp_cls.return_value.login = MagicMock(
+                side_effect=smtplib.SMTPAuthenticationError(535, b"auth failed")
+            )
+            result = _provider().send(["a@b.com"], "sub", "html")
+        assert result.success is False
+        assert "Authentication" in result.error_message
+
+    def test_generic_exception_returns_failure(self):
+        with patch("smtplib.SMTP", side_effect=ConnectionRefusedError("refused")):
+            result = _provider().send(["a@b.com"], "sub", "html")
+        assert result.success is False
+        assert result.error_message is not None
+
+    def test_error_result_has_zero_recipients(self):
+        with patch("smtplib.SMTP", side_effect=Exception("boom")):
+            result = _provider().send(["a@b.com"], "sub", "html")
+        assert result.recipients == 0
+
+
+# ---------------------------------------------------------------------------
+# _print_auth_help – smoke test (just ensure no exceptions)
+# ---------------------------------------------------------------------------
+
+class TestPrintAuthHelp:
+    def test_gmail_help_no_exception(self, capsys):
+        _provider(host="smtp.gmail.com")._print_auth_help()
+        assert "Gmail" in capsys.readouterr().out
+
+    def test_outlook_help_no_exception(self, capsys):
+        _provider(host="smtp.outlook.com")._print_auth_help()
+        assert "Outlook" in capsys.readouterr().out
+
+    def test_ionos_help_no_exception(self, capsys):
+        _provider(host="smtp.ionos.co.uk")._print_auth_help()
+        assert "Ionos" in capsys.readouterr().out
+
+    def test_unknown_provider_no_output(self, capsys):
+        _provider(host="mail.custom.net")._print_auth_help()
+        # No specific help printed for unknown providers
+        out = capsys.readouterr().out
+        assert out == ""
