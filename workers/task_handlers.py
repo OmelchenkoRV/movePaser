@@ -95,10 +95,14 @@ async def geocoding_handler(payload: Dict[str, Any], task_id: Optional[int] = No
     print("[GEOCODING HANDLER] Starting reverse geocoding...")
 
     try:
-        # Import refactored geocoding function (already async, no wrapper needed!)
-        from workers.geocoding_run import reverse_geocode_missing_postcodes
+        # Import the underlying async function directly.
+        # geocoding_run.reverse_geocode_missing_postcodes is a sync wrapper that
+        # calls asyncio.run() internally - that raises
+        # "asyncio.run() cannot be called from a running event loop" when invoked
+        # from inside the PostgreSQL worker event loop.
+        # Calling the async function from workers.geocoding directly avoids this.
+        from workers.geocoding.geocoding import reverse_geocode_missing_postcodes
 
-        # Call the async function directly
         result = await reverse_geocode_missing_postcodes()
 
         print(
