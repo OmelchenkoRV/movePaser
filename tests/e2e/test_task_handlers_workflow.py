@@ -17,6 +17,8 @@ runs a task, so a regression here means something would break in production.
 
 Markers: e2e, requires_db
 """
+import sys
+import types
 import json
 import pytest
 import asyncpg
@@ -24,6 +26,25 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from db.config import DB_CONFIG
+
+# ---------------------------------------------------------------------------
+# Stub workers.minio_config before TASK_HANDLERS (and image_tasks) is imported.
+# workers/minio_config.py raises ValueError at module level if env vars are
+# absent; workers/image_tasks.py imports it at the top, so the raise fires
+# during collection before any patch() can run.
+# ---------------------------------------------------------------------------
+if "workers.minio_config" not in sys.modules:
+    _minio_stub = types.ModuleType("workers.minio_config")
+    _minio_stub.MINIO_BUCKET = "test-bucket"
+    _minio_stub.MINIO_ENDPOINT = "localhost:9000"
+    _minio_stub.MINIO_ACCESS_KEY = "test-key"
+    _minio_stub.MINIO_SECRET_KEY = "test-secret"
+    _minio_stub.MINIO_SECURE = False
+    _minio_stub.get_minio_client = MagicMock(return_value=MagicMock())
+    _minio_stub.ensure_bucket_exists = MagicMock()
+    _minio_stub.get_object_url = MagicMock(return_value="http://localhost:9000/test-bucket/obj")
+    sys.modules["workers.minio_config"] = _minio_stub
+
 from workers.task_handlers import TASK_HANDLERS
 
 pytestmark = [pytest.mark.e2e, pytest.mark.asyncio, pytest.mark.requires_db]
