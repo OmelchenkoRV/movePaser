@@ -107,6 +107,13 @@ jobs:
           TZ=Europe/London
           SCRAPER_HEADLESS=true
           SCRAPER_DEBUG_HTML=false
+
+          # Grafana Cloud Loki
+          LOKI_URL=${{ secrets.LOKI_URL }}
+          LOKI_USER_ID=${{ secrets.LOKI_USER_ID }}
+          LOKI_API_KEY=${{ secrets.LOKI_API_KEY }}
+          LOG_FORMAT=json
+          LOG_LEVEL=INFO
           ENVEOF
 
             # Secure permissions

@@ -35,6 +35,10 @@ services:
       SCRAPER_HEADLESS: ${SCRAPER_HEADLESS:-true}
       SCRAPER_DEBUG_HTML: ${SCRAPER_DEBUG_HTML:-false}
 
+      # Logging
+      LOG_FORMAT: json
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
     # Production uses host network to access PostgreSQL on localhost
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -54,6 +58,23 @@ services:
     # Use Docker volume in production (not bind mount)
     volumes:
       - minio_data:/data
+
+  promtail:
+    image: grafana/promtail:2.9.0
+    container_name: rightmove_promtail
+    restart: always
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./promtail-config.yml:/etc/promtail/config.yml:ro
+    environment:
+      - LOKI_URL=${LOKI_URL}
+      - LOKI_USER_ID=${LOKI_USER_ID}
+      - LOKI_API_KEY=${LOKI_API_KEY}
+    networks:
+      - rightmove_network
+    command: -config.file=/etc/promtail/config.yml
+    depends_on:
+      - postgres_worker
 
 volumes:
   minio_data:
