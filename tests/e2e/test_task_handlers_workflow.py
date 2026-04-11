@@ -20,6 +20,7 @@ Markers: e2e, requires_db
 import json
 import pytest
 import asyncpg
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from db.config import DB_CONFIG
@@ -31,6 +32,27 @@ pytestmark = [pytest.mark.e2e, pytest.mark.asyncio, pytest.mark.requires_db]
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def _real_stats(**overrides):
+    """
+    Return a SimpleNamespace that mimics GeocodingStats.
+    Using SimpleNamespace instead of MagicMock so that format specifiers
+    like :.1f work on numeric attributes (geocoding.py formats success_rate
+    before calling to_dict()).
+    """
+    attrs = dict(
+        total_processed=0,
+        successfully_geocoded=0,
+        api_failures=0,
+        database_errors=0,
+        duplicates_merged=0,
+        success_rate=100.0,
+    )
+    attrs.update(overrides)
+    ns = SimpleNamespace(**attrs)
+    ns.to_dict = lambda: {k: v for k, v in attrs.items()}
+    return ns
+
 
 async def _enqueue(conn, task_type: str, payload: dict) -> int:
     """Insert a task directly and return its ID (bypass dedup for tests)."""
@@ -55,12 +77,14 @@ async def _claim(conn, task_id: int, worker_id: str = "e2e_test_worker") -> bool
 
 
 async def _mark_complete(conn, task_id: int, result: dict):
+    # task_queue has no 'result' column — only status is updated here.
+    # The handler result dict is returned to the caller (worker) and used
+    # for logging/chaining, but not persisted in the queue row itself.
     await conn.execute("""
         UPDATE task_queue
-        SET status = 'completed',
-            result = $2::jsonb
+        SET status = 'completed'
         WHERE id = $1
-    """, task_id, json.dumps(result))
+    """, task_id)
 
 
 async def _get_task(conn, task_id: int) -> dict | None:
@@ -117,15 +141,10 @@ class TestGeocodingTaskLifecycle:
         assert claimed, "Task should be claimable from pending state"
 
         # 3. Run handler (mock HTTP, let DB run real)
-        mock_stats = MagicMock()
-        mock_stats.to_dict.return_value = {
-            "total_processed": 0, "successfully_geocoded": 0,
-            "api_failures": 0, "database_errors": 0,
-            "duplicates_merged": 0, "success_rate": 100.0,
-        }
-
+        # Use _real_stats() (SimpleNamespace with real floats) instead of
+        # MagicMock so that geocoding.py's f"{stats.success_rate:.1f}" works.
         with patch("workers.geocoding.services.GeocodingService.process_batch",
-                   new_callable=AsyncMock, return_value=mock_stats):
+                   new_callable=AsyncMock, return_value=_real_stats()):
             handler = TASK_HANDLERS["geocoding"]
             result = await handler({"auto_trigger_email": False}, task_id=task_id)
 
@@ -245,14 +264,8 @@ class TestNoEventLoopConflict:
     """
 
     async def test_geocoding_handler_does_not_conflict_with_running_loop(self):
-        mock_stats = MagicMock()
-        mock_stats.to_dict.return_value = {
-            "total_processed": 0, "successfully_geocoded": 0,
-            "api_failures": 0, "database_errors": 0,
-            "duplicates_merged": 0, "success_rate": 100.0,
-        }
         with patch("workers.geocoding.services.GeocodingService.process_batch",
-                   new_callable=AsyncMock, return_value=mock_stats):
+                   new_callable=AsyncMock, return_value=_real_stats()):
             # Must not raise "asyncio.run() cannot be called from a running event loop"
             result = await TASK_HANDLERS["geocoding"]({"auto_trigger_email": False})
 

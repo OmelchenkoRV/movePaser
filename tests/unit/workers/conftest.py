@@ -67,11 +67,14 @@ if "workers.minio_config" not in sys.modules:
 # that even if a test's own patch is applied too late, no real connection fires.
 # ---------------------------------------------------------------------------
 
-@pytest.fixture(autouse=True, scope="session")
+@pytest.fixture(autouse=True, scope="package")
 def _stub_asyncpg_for_worker_units():
     """
-    Patch asyncpg.connect globally for the entire workers unit test session.
-    Tests that need specific return values can override with their own patch.
+    Patch asyncpg.connect for the workers unit test package only.
+
+    scope="package" limits the patch to tests collected from this directory
+    (tests/unit/workers/), so it does not leak into integration or e2e tests
+    that need a real asyncpg connection.
     """
     mock_conn = AsyncMock()
     mock_conn.fetchval = AsyncMock(return_value=None)
