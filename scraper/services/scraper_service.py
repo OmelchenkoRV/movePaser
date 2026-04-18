@@ -196,7 +196,12 @@ class ScraperService:
             return await self._handle_changed_property(property_id, data, price, status, new_hash)
 
         except Exception as e:
-            return await self._handle_error(property_id, str(e))
+            error_msg = str(e)
+            # Playwright page/browser crashes cannot be recovered on the same page
+            # instance – re-raise so the caller can restart the browser
+            if any(phrase in error_msg for phrase in ("Page crashed", "Target crashed", "Target closed", "Browser closed")):
+                raise
+            return await self._handle_error(property_id, error_msg)
 
     async def _handle_removed_property(self, property_id: str) -> Dict:
         """

@@ -794,16 +794,18 @@ class DatabaseConnector:
         if town:
             town_id = await self.get_or_create_place(town, 'town', parent_id=county_id)
 
-        # Create locality if provided (parent is town)
-        if locality:
-            locality_id = await self.get_or_create_place(locality, 'locality', parent_id=town_id)
+        # Create locality if provided (requires a parent: town or county)
+        parent_for_locality = town_id or county_id
+        if locality and parent_for_locality:
+            locality_id = await self.get_or_create_place(locality, 'locality', parent_id=parent_for_locality)
 
-        # Create postcode if provided (parent is locality or town)
+        # Create postcode if provided (requires a parent: locality, town, or county)
         if postcode:
             # Normalize postcode
             postcode = postcode.strip().upper()
-            parent_for_postcode = locality_id or town_id
-            postcode_id = await self.get_or_create_place(postcode, 'postcode', parent_id=parent_for_postcode)
+            parent_for_postcode = locality_id or town_id or county_id
+            if parent_for_postcode:
+                postcode_id = await self.get_or_create_place(postcode, 'postcode', parent_id=parent_for_postcode)
 
         # Return most specific place_id (postcode > locality > town > county)
         return postcode_id or locality_id or town_id or county_id
