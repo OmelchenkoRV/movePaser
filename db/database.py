@@ -790,8 +790,8 @@ class DatabaseConnector:
         if county:
             county_id = await self.get_or_create_place(county, 'county', parent_id=None)
 
-        # Create town if provided (parent is county)
-        if town:
+        # Create town if provided (requires a parent: county)
+        if town and county_id:
             town_id = await self.get_or_create_place(town, 'town', parent_id=county_id)
 
         # Create locality if provided (requires a parent: town or county)
