@@ -111,10 +111,15 @@ class TestScraperService:
         mock_property_state_service
     ):
         """Test URL discovery respects max_pages limit"""
-        # Always return properties (infinite pages)
-        mock_search_results_page.get_property_links = AsyncMock(
-            return_value=[('123', 'url')]
-        )
+        # Return a unique property ID each call so deduplication never stops the loop early
+        call_count = 0
+
+        async def unique_properties():
+            nonlocal call_count
+            call_count += 1
+            return [(str(call_count * 100), f'url{call_count}')]
+
+        mock_search_results_page.get_property_links = AsyncMock(side_effect=unique_properties)
 
         mock_property_state_service.manager.insert_discovered_urls_batch = AsyncMock(
             return_value=1
