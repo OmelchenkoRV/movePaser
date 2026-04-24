@@ -63,6 +63,7 @@ class PostgresWorker:
         try:
             while self.running:
                 await asyncio.sleep(60)  # Periodic health check
+                await self._recover_stuck_claimed_tasks()  # Reset tasks claimed too long ago
                 await self._poll_all_pending_tasks()  # Backup polling for missed notifications
         except asyncio.CancelledError:
             print(f"[{self.worker_id}] Worker cancelled")
@@ -210,6 +211,29 @@ class PostgresWorker:
                     json.dumps({'task_id': task_id}),
                     status, duration_ms, error_msg
                 )
+
+    async def _recover_stuck_claimed_tasks(self, timeout_minutes: int = 120):
+        """
+        Reset tasks that have been claimed but not completed within timeout.
+
+        A scraper run should never take more than 2 hours. If a task is still
+        claimed after that, the worker process that claimed it has died silently
+        (OOM kill, container restart, etc.) and the task must be returned to
+        pending so it can be retried.
+        """
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(f"""
+                UPDATE task_queue
+                SET status        = 'pending',
+                    claimed_by    = NULL,
+                    claimed_at    = NULL,
+                    scheduled_for = now()
+                WHERE status = 'claimed'
+                  AND claimed_at < now() - interval '{timeout_minutes} minutes'
+            """)
+            recovered = int(result.split()[-1]) if result else 0
+            if recovered:
+                print(f"[{self.worker_id}] [WATCHDOG] Reset {recovered} stuck claimed task(s) (>{timeout_minutes}min)")
 
     async def _poll_all_pending_tasks(self):
         """Poll for pending tasks of all types (backup for missed notifications)"""

@@ -63,6 +63,7 @@ class ScraperService:
         print("=" * 60)
 
         all_properties = []
+        seen_ids: set = set()
 
         for page_num in range(max_pages):
             print(f"  [Page {page_num + 1}] Scraping search results (index={page_num * page_size})")
@@ -80,13 +81,15 @@ class ScraperService:
                 print(f"  [Page {page_num + 1}] No properties found. Ending pagination.")
                 break
 
-            before_count = len(all_properties)
-            all_properties.extend(properties)
-            after_count = len(all_properties)
+            # Only count properties whose ID we haven't seen before
+            new_properties = [(pid, url) for pid, url in properties if pid not in seen_ids]
+            for pid, url in new_properties:
+                seen_ids.add(pid)
+                all_properties.append((pid, url))
 
-            print(f"  [Page {page_num + 1}] New properties found: {after_count - before_count}")
+            print(f"  [Page {page_num + 1}] New properties found: {len(new_properties)}")
 
-            if after_count == before_count:
+            if not new_properties:
                 print(f"  [Page {page_num + 1}] No new properties. Pagination complete.")
                 break
 
