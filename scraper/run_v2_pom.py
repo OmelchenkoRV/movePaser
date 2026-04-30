@@ -56,18 +56,28 @@ async def main():
         browser = await p.chromium.launch(headless=True)
         page = await browser.new_page()
 
-        def _make_scraper(pg):
-            search_page = SearchResultsPage(pg)
-            detail_page = PropertyDetailPage(pg)
+        async def restart_browser():
+            """Restart the browser and return fresh page objects."""
+            nonlocal browser, page
+            try:
+                await browser.close()
+            except Exception:
+                pass
+            browser = await p.chromium.launch(headless=True)
+            page = await browser.new_page()
+            return SearchResultsPage(page), PropertyDetailPage(page)
+
+        def _make_scraper():
             return ScraperService(
-                search_page=search_page,
-                detail_page=detail_page,
+                search_page=SearchResultsPage(page),
+                detail_page=PropertyDetailPage(page),
                 db=db,
                 state_service=state_service,
-                scrapes_service=scrapes_service
+                scrapes_service=scrapes_service,
+                on_browser_crash=restart_browser
             )
 
-        scraper = _make_scraper(page)
+        scraper = _make_scraper()
 
         # Process each search URL
         all_results = []
@@ -76,29 +86,9 @@ async def main():
                 result = await process_search(scraper, config, i, len(search_configs))
                 all_results.append(result)
             except Exception as e:
-                error_msg = str(e)
-                if any(phrase in error_msg for phrase in ("Page crashed", "Target crashed", "Target closed", "Browser closed")):
-                    print(f"[CRASH] Browser crash detected during search {i}: {e}")
-                    print("[CRASH] Restarting browser and continuing...")
-                    try:
-                        await browser.close()
-                    except Exception:
-                        pass
-                    browser = await p.chromium.launch(headless=True)
-                    page = await browser.new_page()
-                    scraper = _make_scraper(page)
-                    # Retry the same search with the fresh browser
-                    try:
-                        result = await process_search(scraper, config, i, len(search_configs))
-                        all_results.append(result)
-                    except Exception as retry_e:
-                        print(f"[ERROR] Search {i} failed after browser restart: {retry_e}")
-                        import traceback
-                        traceback.print_exc()
-                else:
-                    print(f"[ERROR] Search {i} failed: {e}")
-                    import traceback
-                    traceback.print_exc()
+                print(f"[ERROR] Search {i} failed: {e}")
+                import traceback
+                traceback.print_exc()
 
         await browser.close()
 

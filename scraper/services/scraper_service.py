@@ -2,13 +2,15 @@
 Scraper Service - Business logic for scraping workflow
 Orchestrates page objects and managers
 """
-from typing import Dict, List, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 from scraper.pages.search_results_page import SearchResultsPage
 from scraper.pages.property_detail_page import PropertyDetailPage
 from scraper.services.property_state_service import PropertyStateService
 from scraper.services.property_scrapes_service import PropertyScrapesService
 from scraper.utils_pom.hash_utils import compute_scrape_hash
 from db.database import DatabaseConnector
+
+CRASH_PHRASES = ("Page crashed", "Target crashed", "Target closed", "Browser closed")
 
 
 class ScraperService:
@@ -23,7 +25,8 @@ class ScraperService:
         detail_page: PropertyDetailPage,
         db: DatabaseConnector,
         state_service: PropertyStateService,
-        scrapes_service: PropertyScrapesService
+        scrapes_service: PropertyScrapesService,
+        on_browser_crash: Optional[Callable] = None
     ):
         """
         Initialize scraper service
@@ -34,12 +37,17 @@ class ScraperService:
             db: Database connector
             state_service: Property state service
             scrapes_service: Property scrapes service
+            on_browser_crash: Async callable that restarts the browser and returns
+                              new (search_page, detail_page) objects. When provided,
+                              browser crashes are recovered inside smart_scrape so
+                              the remaining properties in the batch continue processing.
         """
         self.search_page = search_page
         self.detail_page = detail_page
         self.db = db
         self.state_service = state_service
         self.scrapes_service = scrapes_service
+        self.on_browser_crash = on_browser_crash
 
     async def discover_urls(
         self,
@@ -141,7 +149,20 @@ class ScraperService:
         }
 
         for i, prop in enumerate(properties, 1):
-            result = await self._scrape_property(i, len(properties), prop)
+            try:
+                result = await self._scrape_property(i, len(properties), prop)
+            except Exception as e:
+                if any(phrase in str(e) for phrase in CRASH_PHRASES) and self.on_browser_crash:
+                    print(f"[CRASH] Browser crash on property {prop['property_id']}, restarting browser...")
+                    try:
+                        self.search_page, self.detail_page = await self.on_browser_crash()
+                        print("[CRASH] Browser restarted, continuing with next property")
+                    except Exception as restart_e:
+                        print(f"[CRASH] Browser restart failed: {restart_e}")
+                        break
+                    result = {"errors": True}
+                else:
+                    raise
 
             # Update stats
             for key in ["inserted", "skipped", "errors", "no_change"]:
@@ -201,8 +222,10 @@ class ScraperService:
         except Exception as e:
             error_msg = str(e)
             # Playwright page/browser crashes cannot be recovered on the same page
-            # instance – re-raise so the caller can restart the browser
+            # instance – mark this property as failed first so it is not retried
+            # on the next run, then re-raise so the caller can restart the browser
             if any(phrase in error_msg for phrase in ("Page crashed", "Target crashed", "Target closed", "Browser closed")):
+                await self.state_service.mark_failed(property_id, error_msg)
                 raise
             return await self._handle_error(property_id, error_msg)
 
