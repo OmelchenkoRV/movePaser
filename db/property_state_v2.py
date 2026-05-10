@@ -36,7 +36,10 @@ class PropertyStateManager:
             result = await conn.execute("""
                 INSERT INTO property_state (property_id, url, scrape_status)
                 VALUES ($1, $2, 'idle')
-                ON CONFLICT (property_id) DO NOTHING
+                ON CONFLICT (property_id) DO UPDATE
+                    SET scrape_status = 'idle',
+                        url = EXCLUDED.url
+                    WHERE property_state.scrape_status = 'completed'
             """, property_id, url)
 
             # Parse result like "INSERT 0 1" or "INSERT 0 0"
@@ -66,7 +69,10 @@ class PropertyStateManager:
                 result = await conn.execute("""
                     INSERT INTO property_state (property_id, url, scrape_status)
                     VALUES ($1, $2, 'idle')
-                    ON CONFLICT (property_id) DO NOTHING
+                    ON CONFLICT (property_id) DO UPDATE
+                        SET scrape_status = 'idle',
+                            url = EXCLUDED.url
+                        WHERE property_state.scrape_status = 'completed'
                 """, property_id, url)
                 if result.split()[-1] == '1':
                     inserted += 1

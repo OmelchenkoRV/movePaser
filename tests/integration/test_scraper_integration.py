@@ -88,3 +88,58 @@ async def test_property_state_tracking(db_connection):
             property_id
         )
         await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_rediscovering_completed_property_resets_to_idle(db_connection):
+    """Re-discovering a completed property during Phase 1 must reset it to idle.
+
+    Regression test for the bug where ON CONFLICT DO NOTHING caused completed
+    properties to never be re-scraped, missing price changes like reductions.
+    """
+    from asyncpg import create_pool
+    from db.config import DB_CONFIG
+
+    pool = await create_pool(**DB_CONFIG)
+    property_state_service = PropertyStateService(pool)
+    property_id = "integration_test_rediscover_completed"
+    url = f"https://www.rightmove.co.uk/properties/{property_id}"
+
+    try:
+        # Clean slate
+        await db_connection.execute(
+            "DELETE FROM property_state WHERE property_id = $1", property_id
+        )
+
+        # Simulate first scrape: insert, claim, complete
+        await property_state_service.insert_discovered_urls([(property_id, url)])
+        await property_state_service.claim_property(property_id)
+        await property_state_service.mark_completed(property_id, scrape_hash="abc123")
+
+        state = await db_connection.fetchrow(
+            "SELECT scrape_status FROM property_state WHERE property_id = $1", property_id
+        )
+        assert state["scrape_status"] == "completed"
+
+        # Simulate next scrape run: Phase 1 re-discovers the same property
+        await property_state_service.insert_discovered_urls([(property_id, url)])
+
+        state = await db_connection.fetchrow(
+            "SELECT scrape_status, scrape_hash FROM property_state WHERE property_id = $1",
+            property_id
+        )
+        # Must be reset to idle so Phase 2 picks it up again
+        assert state["scrape_status"] == "idle", (
+            "completed property should be reset to idle when re-discovered"
+        )
+
+        # Must appear in the recheck list now
+        to_check = await property_state_service.get_properties_to_check(limit=1000)
+        ids = [p["property_id"] for p in to_check]
+        assert property_id in ids, "re-discovered property must appear in the recheck list"
+
+    finally:
+        await db_connection.execute(
+            "DELETE FROM property_state WHERE property_id = $1", property_id
+        )
+        await pool.close()
