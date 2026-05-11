@@ -40,6 +40,7 @@ class PropertyStateManager:
                     SET scrape_status = 'idle',
                         url = EXCLUDED.url
                     WHERE property_state.scrape_status = 'completed'
+                      AND property_state.last_checked_at < now() - interval '24 hours'
             """, property_id, url)
 
             # Parse result like "INSERT 0 1" or "INSERT 0 0"
@@ -73,6 +74,7 @@ class PropertyStateManager:
                         SET scrape_status = 'idle',
                             url = EXCLUDED.url
                         WHERE property_state.scrape_status = 'completed'
+                          AND property_state.last_checked_at < now() - interval '24 hours'
                 """, property_id, url)
                 if result.split()[-1] == '1':
                     inserted += 1

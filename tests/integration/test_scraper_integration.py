@@ -92,10 +92,13 @@ async def test_property_state_tracking(db_connection):
 
 @pytest.mark.asyncio
 async def test_rediscovering_completed_property_resets_to_idle(db_connection):
-    """Re-discovering a completed property during Phase 1 must reset it to idle.
+    """Re-discovering a stale completed property resets it to idle.
 
     Regression test for the bug where ON CONFLICT DO NOTHING caused completed
     properties to never be re-scraped, missing price changes like reductions.
+
+    Properties are only reset if last_checked_at is older than 24 hours,
+    so the test backdates that timestamp to simulate a stale property.
     """
     from asyncpg import create_pool
     from db.config import DB_CONFIG
@@ -116,6 +119,13 @@ async def test_rediscovering_completed_property_resets_to_idle(db_connection):
         await property_state_service.claim_property(property_id)
         await property_state_service.mark_completed(property_id, scrape_hash="abc123")
 
+        # Backdate last_checked_at to simulate a property scraped >24 hours ago
+        await db_connection.execute("""
+            UPDATE property_state
+            SET last_checked_at = now() - interval '25 hours'
+            WHERE property_id = $1
+        """, property_id)
+
         state = await db_connection.fetchrow(
             "SELECT scrape_status FROM property_state WHERE property_id = $1", property_id
         )
@@ -125,18 +135,67 @@ async def test_rediscovering_completed_property_resets_to_idle(db_connection):
         await property_state_service.insert_discovered_urls([(property_id, url)])
 
         state = await db_connection.fetchrow(
-            "SELECT scrape_status, scrape_hash FROM property_state WHERE property_id = $1",
+            "SELECT scrape_status FROM property_state WHERE property_id = $1",
             property_id
         )
-        # Must be reset to idle so Phase 2 picks it up again
+        # Stale completed property must be reset to idle
         assert state["scrape_status"] == "idle", (
-            "completed property should be reset to idle when re-discovered"
+            "completed property older than 24h should be reset to idle when re-discovered"
         )
 
         # Must appear in the recheck list now
         to_check = await property_state_service.get_properties_to_check(limit=1000)
         ids = [p["property_id"] for p in to_check]
-        assert property_id in ids, "re-discovered property must appear in the recheck list"
+        assert property_id in ids, "re-discovered stale property must appear in the recheck list"
+
+    finally:
+        await db_connection.execute(
+            "DELETE FROM property_state WHERE property_id = $1", property_id
+        )
+        await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_recently_completed_property_not_reset_on_rediscovery(db_connection):
+    """A completed property checked within 24 hours must NOT be reset to idle.
+
+    Ensures the 24-hour threshold prevents completed properties from being
+    immediately re-queued on every discovery run, which would flood the idle pool.
+    """
+    from asyncpg import create_pool
+    from db.config import DB_CONFIG
+
+    pool = await create_pool(**DB_CONFIG)
+    property_state_service = PropertyStateService(pool)
+    property_id = "integration_test_recent_completed"
+    url = f"https://www.rightmove.co.uk/properties/{property_id}"
+
+    try:
+        # Clean slate
+        await db_connection.execute(
+            "DELETE FROM property_state WHERE property_id = $1", property_id
+        )
+
+        # Simulate a property scraped just now
+        await property_state_service.insert_discovered_urls([(property_id, url)])
+        await property_state_service.claim_property(property_id)
+        await property_state_service.mark_completed(property_id, scrape_hash="abc123")
+
+        # last_checked_at is now() — within the 24-hour window
+        state = await db_connection.fetchrow(
+            "SELECT scrape_status FROM property_state WHERE property_id = $1", property_id
+        )
+        assert state["scrape_status"] == "completed"
+
+        # Re-discover — should NOT reset because it was checked recently
+        await property_state_service.insert_discovered_urls([(property_id, url)])
+
+        state = await db_connection.fetchrow(
+            "SELECT scrape_status FROM property_state WHERE property_id = $1", property_id
+        )
+        assert state["scrape_status"] == "completed", (
+            "recently completed property should stay completed when re-discovered"
+        )
 
     finally:
         await db_connection.execute(
