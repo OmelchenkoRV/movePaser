@@ -15,20 +15,17 @@
 {% set new_count = snapshots|selectattr('change_type.value', 'equalto', 'new')|list|length %}
 {% set price_count = snapshots|selectattr('change_type.value', 'equalto', 'price_change')|list|length %}
 {% set status_count = snapshots|selectattr('change_type.value', 'equalto', 'status_change')|list|length %}
+{% set other_count = snapshots|selectattr('change_type.value', 'equalto', 'other_change')|list|length %}
 
-{% if new_count > 0 or price_count > 0 or status_count > 0 %}
+{% if new_count > 0 or price_count > 0 or status_count > 0 or other_count > 0 %}
 <div style="background-color: #e9f5ff; border-left: 4px solid #0066cc; padding: 12px; margin: 15px 0; border-radius: 4px;">
     <p style="margin: 0; font-size: 14px;">
         <strong>Summary:</strong>
-        {% if new_count > 0 %}{{ new_count }} new{% endif %}
-        {% if price_count > 0 %}
-            {% if new_count > 0 %}, {% endif %}
-            {{ price_count }} price change{{ 's' if price_count != 1 else '' }}
-        {% endif %}
-        {% if status_count > 0 %}
-            {% if new_count > 0 or price_count > 0 %}, {% endif %}
-            {{ status_count }} status update{{ 's' if status_count != 1 else '' }}
-        {% endif %}
+        {% set ns = namespace(prev=false) %}
+        {% if new_count > 0 %}{{ new_count }} new{% set ns.prev = true %}{% endif %}
+        {% if price_count > 0 %}{% if ns.prev %}, {% endif %}{{ price_count }} price change{{ 's' if price_count != 1 else '' }}{% set ns.prev = true %}{% endif %}
+        {% if status_count > 0 %}{% if ns.prev %}, {% endif %}{{ status_count }} status update{{ 's' if status_count != 1 else '' }}{% set ns.prev = true %}{% endif %}
+        {% if other_count > 0 %}{% if ns.prev %}, {% endif %}{{ other_count }} other update{{ 's' if other_count != 1 else '' }}{% endif %}
     </p>
 </div>
 {% endif %}
