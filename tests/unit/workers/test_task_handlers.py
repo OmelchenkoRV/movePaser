@@ -140,17 +140,36 @@ class TestTaskHandlersRegistry:
 # scraper_handler
 # ---------------------------------------------------------------------------
 
+def _scrape_stats(**overrides):
+    base = {
+        "inserted": 5,
+        "skipped": 1,
+        "errors": 0,
+        "no_change": 14,
+        "total_checked": 20,
+    }
+    base.update(overrides)
+    return base
+
+
 class TestScraperHandler:
     async def test_returns_success_status(self):
-        with patch("workers.task_handlers.scraper_handler.__module__"):
-            pass
-        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock), \
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock, return_value=_scrape_stats()), \
              patch("workers.task_queue.enqueue_task", new_callable=AsyncMock, return_value=99):
             result = await scraper_handler({"auto_trigger_geocoding": True})
         assert result["status"] == "success"
 
+    async def test_result_includes_scrape_stats(self):
+        stats = _scrape_stats(inserted=3, no_change=17)
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock, return_value=stats), \
+             patch("workers.task_queue.enqueue_task", new_callable=AsyncMock, return_value=99):
+            result = await scraper_handler({"auto_trigger_geocoding": True})
+        assert result["inserted"] == 3
+        assert result["no_change"] == 17
+        assert result["total_checked"] == 20
+
     async def test_auto_triggers_geocoding_when_flag_set(self):
-        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock), \
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock, return_value=_scrape_stats()), \
              patch("workers.task_queue.enqueue_task", new_callable=AsyncMock, return_value=7) as mock_enqueue:
             result = await scraper_handler({"auto_trigger_geocoding": True})
 
@@ -158,16 +177,15 @@ class TestScraperHandler:
         assert result["geocoding_task_id"] == 7
 
     async def test_no_geocoding_trigger_when_flag_false_and_no_task_id(self):
-        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock), \
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock, return_value=_scrape_stats()), \
              patch("workers.task_queue.enqueue_task", new_callable=AsyncMock) as mock_enqueue:
-            # auto_trigger_geocoding=False AND task_id=None → no enqueue
             result = await scraper_handler({"auto_trigger_geocoding": False})
 
         mock_enqueue.assert_not_awaited()
         assert result["status"] == "success"
 
     async def test_calls_task_chain_completion_when_task_id_given(self):
-        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock), \
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock, return_value=_scrape_stats()), \
              patch("workers.scheduler.handle_task_completion", new_callable=AsyncMock) as mock_chain:
             await scraper_handler({"auto_trigger_geocoding": False}, task_id=42)
 
@@ -181,11 +199,18 @@ class TestScraperHandler:
 
     async def test_default_payload_triggers_geocoding_without_task_id(self):
         """When no task_id is given, auto_trigger defaults to True."""
-        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock), \
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock, return_value=_scrape_stats()), \
              patch("workers.task_queue.enqueue_task", new_callable=AsyncMock, return_value=1) as mock_enqueue:
             await scraper_handler({})
 
         mock_enqueue.assert_awaited_once()
+
+    async def test_handles_none_scrape_stats_gracefully(self):
+        """main() returning None (e.g. early return on no search URLs) must not crash."""
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock, return_value=None), \
+             patch("workers.task_queue.enqueue_task", new_callable=AsyncMock, return_value=1):
+            result = await scraper_handler({"auto_trigger_geocoding": True})
+        assert result["status"] == "success"
 
 
 # ---------------------------------------------------------------------------
