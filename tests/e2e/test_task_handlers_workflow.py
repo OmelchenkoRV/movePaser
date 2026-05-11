@@ -262,7 +262,7 @@ class TestScraperTaskLifecycle:
         task_id = await _enqueue(db_conn, "scraper", {})
         cleanup_tasks.append(task_id)
 
-        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock), \
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock, return_value={}), \
              patch("workers.task_queue.enqueue_task",
                    new_callable=AsyncMock, return_value=999):
             # This test itself runs inside an event loop (asyncio_mode=auto).
@@ -318,7 +318,7 @@ class TestNoEventLoopConflict:
         assert result["status"] == "success"
 
     async def test_scraper_handler_does_not_conflict_with_running_loop(self):
-        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock), \
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock, return_value={}), \
              patch("workers.task_queue.enqueue_task",
                    new_callable=AsyncMock, return_value=1):
             result = await TASK_HANDLERS["scraper"]({"auto_trigger_geocoding": True})
