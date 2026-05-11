@@ -18,8 +18,13 @@ from db.config import DB_CONFIG
 import asyncpg
 
 
-async def main():
-    """Main entry point - Page Object Model style"""
+async def main(max_properties: int = None):
+    """Main entry point - Page Object Model style
+
+    Args:
+        max_properties: Maximum properties to scrape per run (None = unlimited).
+                        Use this to cap memory usage when running in constrained environments.
+    """
 
     # Get enabled search URLs
     search_configs = get_enabled_urls()
@@ -79,18 +84,26 @@ async def main():
 
         scraper = _make_scraper()
 
-        # Process each search URL
-        all_results = []
+        # Phase 1: Discover URLs from all search URLs first
+        total_discovered = 0
         for i, config in enumerate(search_configs, 1):
             try:
-                result = await process_search(scraper, config, i, len(search_configs))
-                all_results.append(result)
+                discovered = await scraper.discover_urls(config["url"])
+                total_discovered += len(discovered)
+                print(f"[PHASE 1] Search {i}/{len(search_configs)}: {len(discovered)} properties discovered")
             except Exception as e:
-                print(f"[ERROR] Search {i} failed: {e}")
+                print(f"[ERROR] Discovery for search {i} failed: {e}")
                 import traceback
                 traceback.print_exc()
 
+        print(f"\n[PHASE 1] Total discovered across all searches: {total_discovered}")
+
+        # Phase 2: Smart scrape once against the full idle pool
+        scrape_stats = await scraper.smart_scrape(max_properties=max_properties)
+
         await browser.close()
+
+    all_results = [scrape_stats]
 
     # Print summary
     print_summary(all_results, len(search_configs), state_service)
@@ -110,47 +123,6 @@ async def main():
     await db.disconnect()
 
 
-async def process_search(scraper: ScraperService, config: dict, num: int, total: int) -> dict:
-    """
-    Process single search URL
-
-    Args:
-        scraper: Scraper service instance
-        config: Search configuration
-        num: Current search number
-        total: Total number of searches
-
-    Returns:
-        Statistics dictionary
-    """
-    url = config["url"]
-    description = config.get("description", "No description")
-
-    print("\n" + "=" * 80)
-    print(f"SEARCH {num}/{total}: {description}")
-    print("=" * 80)
-    print("[INFO] Town will be derived from property postcodes (not search URL)")
-
-    # Phase 1: Discover URLs
-    discovered = await scraper.discover_urls(url)
-
-    # Phase 2: Smart scraping
-    stats = await scraper.smart_scrape()
-
-    # Print search summary
-    print("\n" + "-" * 80)
-    print(f"SEARCH {num} COMPLETE: {description}")
-    print("-" * 80)
-    print(f"  • Properties discovered: {len(discovered)}")
-    print(f"  • Properties checked: {stats['total_checked']}")
-    print(f"  • No changes (hash match): {stats['no_change']}")
-    print(f"  • New snapshots: {stats['inserted']}")
-    print(f"  • Skipped (DB): {stats['skipped']}")
-    print(f"  • Errors: {stats['errors']}")
-    print("-" * 80)
-
-    return stats
-
 
 def print_summary(results: list, total_searches: int, state_service: PropertyStateService):
     """
@@ -158,25 +130,21 @@ def print_summary(results: list, total_searches: int, state_service: PropertySta
 
     Args:
         results: List of result dictionaries
-        total_searches: Total number of searches
+        total_searches: Total number of searches processed in Phase 1
         state_service: Property state service for stats
     """
     print("\n" + "=" * 80)
     print("SCRAPING COMPLETE - OVERALL SUMMARY")
     print("=" * 80)
 
-    total_checked = sum(r.get('total_checked', 0) for r in results)
-    total_no_change = sum(r.get('no_change', 0) for r in results)
-    total_inserted = sum(r.get('inserted', 0) for r in results)
-    total_skipped = sum(r.get('skipped', 0) for r in results)
-    total_errors = sum(r.get('errors', 0) for r in results)
+    stats = results[0] if results else {}
 
-    print(f"Searches processed: {len(results)}/{total_searches}")
-    print(f"Properties checked: {total_checked}")
-    print(f"No changes (skipped): {total_no_change}")
-    print(f"New snapshots: {total_inserted}")
-    print(f"Skipped (DB): {total_skipped}")
-    print(f"Errors: {total_errors}")
+    print(f"Search URLs processed (Phase 1): {total_searches}")
+    print(f"Properties checked: {stats.get('total_checked', 0)}")
+    print(f"No changes (hash match): {stats.get('no_change', 0)}")
+    print(f"New snapshots: {stats.get('inserted', 0)}")
+    print(f"Skipped (DB): {stats.get('skipped', 0)}")
+    print(f"Errors: {stats.get('errors', 0)}")
     print("=" * 80)
 
 

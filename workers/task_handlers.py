@@ -35,8 +35,14 @@ async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None
         # Import here to avoid circular dependencies
         from scraper.run_v2_pom import main as scraper_main
 
+        # Optional per-run property cap to prevent OOM kills in memory-constrained
+        # environments. Set 'max_properties' in the task payload to limit how many
+        # properties are scraped per invocation (e.g. 50). The remainder will be
+        # picked up on the next run via the normal retry/recheck mechanism.
+        max_properties = payload.get('max_properties')
+
         # Run the POM scraper (crash-safe with hash-based change detection)
-        await scraper_main()
+        await scraper_main(max_properties=max_properties)
 
         print("[SCRAPER HANDLER] ✓ Scraping completed successfully")
 
