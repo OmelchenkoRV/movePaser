@@ -103,10 +103,8 @@ async def main(max_properties: int = None):
 
         await browser.close()
 
-    all_results = [scrape_stats]
-
     # Print summary
-    print_summary(all_results, len(search_configs), state_service)
+    print_summary([scrape_stats], len(search_configs), state_service)
 
     # Get property state statistics
     stats = await state_service.get_stats()
@@ -121,6 +119,8 @@ async def main(max_properties: int = None):
     # Cleanup
     await pool.close()
     await db.disconnect()
+
+    return scrape_stats
 
 
 
