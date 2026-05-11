@@ -42,7 +42,7 @@ async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None
         max_properties = payload.get('max_properties')
 
         # Run the POM scraper (crash-safe with hash-based change detection)
-        await scraper_main(max_properties=max_properties)
+        scrape_stats = await scraper_main(max_properties=max_properties)
 
         print("[SCRAPER HANDLER] ✓ Scraping completed successfully")
 
@@ -57,7 +57,8 @@ async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None
             return {
                 'status': 'success',
                 'message': 'Scraping completed, geocoding queued',
-                'geocoding_task_id': geocoding_task_id
+                'geocoding_task_id': geocoding_task_id,
+                **(scrape_stats or {})
             }
         else:
             # Part of task chain - trigger next task via scheduler
@@ -67,7 +68,8 @@ async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None
 
             return {
                 'status': 'success',
-                'message': 'Scraping completed'
+                'message': 'Scraping completed',
+                **(scrape_stats or {})
             }
 
     except Exception as e:
