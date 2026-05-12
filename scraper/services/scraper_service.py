@@ -19,6 +19,8 @@ class ScraperService:
     Implements two-phase scraping strategy using Page Objects
     """
 
+    PAGE_RECYCLE_INTERVAL = 10  # close and reopen the page every N properties
+
     def __init__(
         self,
         search_page: SearchResultsPage,
@@ -26,7 +28,8 @@ class ScraperService:
         db: DatabaseConnector,
         state_service: PropertyStateService,
         scrapes_service: PropertyScrapesService,
-        on_browser_crash: Optional[Callable] = None
+        on_browser_crash: Optional[Callable] = None,
+        on_page_recycle: Optional[Callable] = None
     ):
         """
         Initialize scraper service
@@ -41,6 +44,10 @@ class ScraperService:
                               new (search_page, detail_page) objects. When provided,
                               browser crashes are recovered inside smart_scrape so
                               the remaining properties in the batch continue processing.
+            on_page_recycle: Async callable that closes and reopens the page and
+                             returns new (search_page, detail_page) objects. Called
+                             every PAGE_RECYCLE_INTERVAL properties to release
+                             accumulated JS heap and event listeners.
         """
         self.search_page = search_page
         self.detail_page = detail_page
@@ -48,6 +55,7 @@ class ScraperService:
         self.state_service = state_service
         self.scrapes_service = scrapes_service
         self.on_browser_crash = on_browser_crash
+        self.on_page_recycle = on_page_recycle
 
     async def discover_urls(
         self,
@@ -149,6 +157,15 @@ class ScraperService:
         }
 
         for i, prop in enumerate(properties, 1):
+            # Recycle the page every PAGE_RECYCLE_INTERVAL properties to release
+            # accumulated JS heap and event listeners before they cause an OOM.
+            if i > 1 and (i - 1) % self.PAGE_RECYCLE_INTERVAL == 0 and self.on_page_recycle:
+                try:
+                    self.search_page, self.detail_page = await self.on_page_recycle()
+                    print(f"[MEM] Page recycled after {i - 1} properties")
+                except Exception as recycle_e:
+                    print(f"[MEM] Page recycle failed: {recycle_e}")
+
             try:
                 result = await self._scrape_property(i, len(properties), prop)
             except Exception as e:
