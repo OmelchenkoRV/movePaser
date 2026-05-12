@@ -57,8 +57,17 @@ async def main(max_properties: int = None):
     print("[OK] Services initialized")
 
     # Initialize browser and page objects
+    BROWSER_ARGS = [
+        "--disable-dev-shm-usage",   # use /tmp instead of /dev/shm — critical in Docker
+        "--disable-gpu",             # no GPU needed in headless mode
+        "--no-sandbox",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-default-apps",
+    ]
+
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
+        browser = await p.chromium.launch(headless=True, args=BROWSER_ARGS)
         page = await browser.new_page()
 
         async def restart_browser():
@@ -68,7 +77,17 @@ async def main(max_properties: int = None):
                 await browser.close()
             except Exception:
                 pass
-            browser = await p.chromium.launch(headless=True)
+            browser = await p.chromium.launch(headless=True, args=BROWSER_ARGS)
+            page = await browser.new_page()
+            return SearchResultsPage(page), PropertyDetailPage(page)
+
+        async def recycle_page():
+            """Close and reopen the page to release accumulated memory."""
+            nonlocal page
+            try:
+                await page.close()
+            except Exception:
+                pass
             page = await browser.new_page()
             return SearchResultsPage(page), PropertyDetailPage(page)
 
@@ -79,7 +98,8 @@ async def main(max_properties: int = None):
                 db=db,
                 state_service=state_service,
                 scrapes_service=scrapes_service,
-                on_browser_crash=restart_browser
+                on_browser_crash=restart_browser,
+                on_page_recycle=recycle_page
             )
 
         scraper = _make_scraper()
