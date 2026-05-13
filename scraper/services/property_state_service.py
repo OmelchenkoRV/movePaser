@@ -33,6 +33,18 @@ class PropertyStateService:
         """
         return await self.manager.insert_discovered_urls_batch(urls)
 
+    async def insert_discovered_urls_with_hash(self, cards: List[Tuple[str, str, str]]) -> dict:
+        """
+        Insert/update discovered URLs using hash-based change detection.
+
+        Args:
+            cards: List of (property_id, url, scrape_hash) tuples
+
+        Returns:
+            Dict with counts: inserted, reset, skipped
+        """
+        return await self.manager.insert_discovered_urls_batch_with_hash(cards)
+
     async def get_properties_to_check(self, limit: int = 1000) -> List[Dict]:
         """
         Get properties that need rechecking

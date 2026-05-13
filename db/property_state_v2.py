@@ -81,6 +81,71 @@ class PropertyStateManager:
 
             return inserted
 
+    async def insert_discovered_urls_batch_with_hash(
+        self,
+        cards: List[tuple]
+    ) -> dict:
+        """
+        Batch insert/update discovered URLs using hash-based change detection.
+
+        Replaces the 24h time-based cooldown with content-based comparison:
+        - New property → insert as idle
+        - Existing, hash changed → reset to idle (needs re-scrape)
+        - Existing, hash same → leave as completed (skip)
+
+        Args:
+            cards: List of (property_id, url, scrape_hash) tuples
+
+        Returns:
+            Dict with counts: inserted (new), reset (hash changed), skipped (no change)
+        """
+        if not cards:
+            return {'inserted': 0, 'reset': 0, 'skipped': 0}
+
+        inserted = 0
+        reset = 0
+        skipped = 0
+
+        async with self.pool.acquire() as conn:
+            for property_id, url, scrape_hash in cards:
+                # Check existing state
+                existing = await conn.fetchrow("""
+                    SELECT scrape_status, scrape_hash
+                    FROM property_state
+                    WHERE property_id = $1
+                """, property_id)
+
+                if not existing:
+                    # New property - insert as idle
+                    await conn.execute("""
+                        INSERT INTO property_state (property_id, url, scrape_status, scrape_hash)
+                        VALUES ($1, $2, 'idle', $3)
+                        ON CONFLICT (property_id) DO NOTHING
+                    """, property_id, url, scrape_hash)
+                    inserted += 1
+
+                elif existing['scrape_status'] == 'completed':
+                    if existing['scrape_hash'] != scrape_hash:
+                        # Hash changed - reset to idle for re-scrape
+                        await conn.execute("""
+                            UPDATE property_state
+                            SET scrape_status = 'idle',
+                                url = $2,
+                                scrape_hash = $3,
+                                retry_count = 0,
+                                last_error = NULL
+                            WHERE property_id = $1
+                        """, property_id, url, scrape_hash)
+                        reset += 1
+                    else:
+                        # Hash unchanged - skip
+                        skipped += 1
+                # idle/failed/pending - leave as-is, already queued
+                else:
+                    skipped += 1
+
+        return {'inserted': inserted, 'reset': reset, 'skipped': skipped}
+
     # ========================================================================
     # PHASE 2: Crash-Safe Scraping Lifecycle
     # ========================================================================

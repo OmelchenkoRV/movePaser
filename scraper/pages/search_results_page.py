@@ -1,7 +1,7 @@
 """
 Search Results Page - Encapsulates search result listing page structure
 """
-from typing import List, Tuple
+from typing import List, Tuple, Optional
 from scraper.pages.base_page import BasePage
 from scraper.utils_pom.url_utils import extract_property_id
 
@@ -15,6 +15,10 @@ class SearchResultsPage(BasePage):
     # Selectors (centralized)
     PROPERTY_CARD_WRAPPER = '.propertyCard-wrapper, .propertyCard'
     PROPERTY_LINKS = 'a[href^="/properties/"]'
+    CARD_WRAPPER = 'div.WJG_W7faYk84nW-6sCBVi'
+    CARD_PRICE = '._1gfnqJ3Vtd1z40MlC0MzXu span'
+    CARD_STATUS = 'span.ksc_lozenge'
+    CARD_LINK = 'a[href*="/properties/"]'
 
     def __init__(self, page):
         """
@@ -84,3 +88,52 @@ class SearchResultsPage(BasePage):
                 properties.append((property_id, full_url))
 
         return properties
+
+    async def get_property_cards(self) -> List[Tuple[str, str, Optional[int], Optional[str]]]:
+        """
+        Extract property cards with price and status for hash-based change detection.
+
+        Returns:
+            List of tuples: (property_id, url, price, status)
+            price is an integer (pence stripped) or None if not found
+            status is a string (e.g. 'SOLD STC') or None for normal listings
+        """
+        wrappers = await self.query_selector_all(self.CARD_WRAPPER)
+
+        cards = []
+        for wrapper in wrappers:
+            # Extract link and property ID
+            link_el = await wrapper.query_selector(self.CARD_LINK)
+            if not link_el:
+                continue
+            href = await link_el.get_attribute('href')
+            if not href or '/properties/' not in href:
+                continue
+            match = __import__('re').search(r'/properties/(\d+)', href)
+            if not match:
+                continue
+            property_id = match.group(1)
+            full_url = 'https://www.rightmove.co.uk' + href.split('#')[0].split('?')[0]
+
+            # Extract price
+            price = None
+            price_el = await wrapper.query_selector(self.CARD_PRICE)
+            if price_el:
+                price_text = await price_el.inner_text()
+                if price_text:
+                    try:
+                        price = int(price_text.replace('£', '').replace(',', '').strip())
+                    except ValueError:
+                        pass
+
+            # Extract status (only present for SOLD STC, UNDER OFFER, etc.)
+            status = None
+            status_el = await wrapper.query_selector(self.CARD_STATUS)
+            if status_el:
+                status_text = await status_el.inner_text()
+                if status_text and status_text.strip():
+                    status = status_text.strip()
+
+            cards.append((property_id, full_url, price, status))
+
+        return cards
