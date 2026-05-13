@@ -930,55 +930,49 @@ class DatabaseConnector:
 
     async def has_changes(self, property_id: str, new_data: Dict) -> bool:
         """
-        Check if the new data differs from ALL existing snapshots
+        Check if the new data differs from the latest snapshot.
 
-        Returns True only if the new data is different from all existing snapshots.
-        This prevents saving duplicate snapshots that differ only in creation date.
+        Returns True if changed vs latest (should insert new snapshot).
+        Returns False if identical to latest (skip insertion).
 
         Tracks changes in critical fields: price, offer_type_id, status_id, reduced_on
+
+        Note: Compares against the latest snapshot only, not all historical snapshots.
+        This means a property that returns to a previous price/status will still
+        generate a new snapshot and trigger a notification.
         """
         async with self.pool.acquire() as conn:
-            # Get ALL existing snapshots for this property (not just latest)
-            existing_snapshots = await conn.fetch("""
-                SELECT property_id, price, status_id, offer_type_id, reduced_on
+            latest = await conn.fetchrow("""
+                SELECT price, status_id, offer_type_id, reduced_on
                 FROM properties
                 WHERE property_id = $1
-                ORDER BY created_at ASC
+                ORDER BY created_at DESC
+                LIMIT 1
             """, property_id)
 
-        if not existing_snapshots:
+        if not latest:
             # No previous snapshot, this is a new property
             return True
 
-        # Check if any existing snapshot has identical data
-        # If we find an identical snapshot, return False (no changes needed)
-        for snapshot in existing_snapshots:
-            # Compare critical fields
-            if (snapshot.get('price') == new_data.get('price') and
-                    snapshot.get('offer_type_id') == new_data.get('offer_type_id') and
-                    snapshot.get('status_id') == new_data.get('status_id') and
-                    snapshot.get('reduced_on') == new_data.get('reduced_on')):
-
-                # Found identical snapshot - no need to insert duplicate
-                print(f"[SKIP] {property_id} - identical snapshot already exists (created earlier)")
-                return False
-
-        # No identical snapshot found - data has changed
-        # Get latest snapshot to show what changed
-        latest = existing_snapshots[-1]  # Last one (most recent)
+        if (latest['price'] == new_data.get('price') and
+                latest['offer_type_id'] == new_data.get('offer_type_id') and
+                latest['status_id'] == new_data.get('status_id') and
+                latest['reduced_on'] == new_data.get('reduced_on')):
+            print(f"[SKIP] {property_id} - identical to latest snapshot")
+            return False
 
         # Log what changed
-        if latest.get('price') != new_data.get('price'):
-            print(f"[CHANGE] {property_id} - price: £{latest.get('price')} -> £{new_data.get('price')}")
+        if latest['price'] != new_data.get('price'):
+            print(f"[CHANGE] {property_id} - price: £{latest['price']} -> £{new_data.get('price')}")
 
-        if latest.get('offer_type_id') != new_data.get('offer_type_id'):
-            print(f"[CHANGE] {property_id} - offer_type_id: {latest.get('offer_type_id')} -> {new_data.get('offer_type_id')}")
+        if latest['offer_type_id'] != new_data.get('offer_type_id'):
+            print(f"[CHANGE] {property_id} - offer_type_id: {latest['offer_type_id']} -> {new_data.get('offer_type_id')}")
 
-        if latest.get('status_id') != new_data.get('status_id'):
-            print(f"[CHANGE] {property_id} - status_id: {latest.get('status_id')} -> {new_data.get('status_id')}")
+        if latest['status_id'] != new_data.get('status_id'):
+            print(f"[CHANGE] {property_id} - status_id: {latest['status_id']} -> {new_data.get('status_id')}")
 
-        if latest.get('reduced_on') != new_data.get('reduced_on'):
-            print(f"[CHANGE] {property_id} - reduced_on: {latest.get('reduced_on')} -> {new_data.get('reduced_on')}")
+        if latest['reduced_on'] != new_data.get('reduced_on'):
+            print(f"[CHANGE] {property_id} - reduced_on: {latest['reduced_on']} -> {new_data.get('reduced_on')}")
 
         return True
 
