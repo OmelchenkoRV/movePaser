@@ -38,14 +38,15 @@ class TestScraperService:
         sample_property_urls
     ):
         """Test URL discovery with single page"""
-        # Mock search page returns properties on first call, empty on second
-        mock_search_results_page.get_property_links = AsyncMock(
-            side_effect=[sample_property_urls, []]
+        # Convert (id, url) fixtures to (id, url, price, status) card tuples
+        sample_cards = [(pid, url, 300000, None) for pid, url in sample_property_urls]
+
+        mock_search_results_page.get_property_cards = AsyncMock(
+            side_effect=[sample_cards, []]
         )
 
-        # Mock state service
-        mock_property_state_service.manager.insert_discovered_urls_batch = AsyncMock(
-            return_value=len(sample_property_urls)
+        mock_property_state_service.manager.insert_discovered_urls_batch_with_hash = AsyncMock(
+            return_value={'inserted': len(sample_cards), 'reset': 0, 'skipped': 0}
         )
 
         result = await scraper_service.discover_urls("https://test.url")
@@ -61,30 +62,29 @@ class TestScraperService:
     ):
         """Test URL discovery with multiple pages"""
         # Page 1: 3 properties
-        page1_urls = [
-            ('111', 'url1'),
-            ('222', 'url2'),
-            ('333', 'url3')
+        page1_cards = [
+            ('111', 'url1', 100000, None),
+            ('222', 'url2', 200000, None),
+            ('333', 'url3', 300000, 'SOLD STC'),
         ]
 
         # Page 2: 2 properties
-        page2_urls = [
-            ('444', 'url4'),
-            ('555', 'url5')
+        page2_cards = [
+            ('444', 'url4', 400000, None),
+            ('555', 'url5', 500000, 'UNDER OFFER'),
         ]
 
         # Page 3: empty (stop)
-        mock_search_results_page.get_property_links = AsyncMock(
-            side_effect=[page1_urls, page2_urls, []]
+        mock_search_results_page.get_property_cards = AsyncMock(
+            side_effect=[page1_cards, page2_cards, []]
         )
 
-        mock_property_state_service.manager.insert_discovered_urls_batch = AsyncMock(
-            return_value=5
+        mock_property_state_service.manager.insert_discovered_urls_batch_with_hash = AsyncMock(
+            return_value={'inserted': 5, 'reset': 0, 'skipped': 0}
         )
 
         result = await scraper_service.discover_urls("https://test.url")
 
-        # Should get all 5 properties
         assert len(result) == 5
         assert mock_search_results_page.load_search_page.call_count == 3
 
@@ -95,9 +95,9 @@ class TestScraperService:
         mock_property_state_service
     ):
         """Test URL discovery when no properties found"""
-        mock_search_results_page.get_property_links = AsyncMock(return_value=[])
-        mock_property_state_service.manager.insert_discovered_urls_batch = AsyncMock(
-            return_value=0
+        mock_search_results_page.get_property_cards = AsyncMock(return_value=[])
+        mock_property_state_service.manager.insert_discovered_urls_batch_with_hash = AsyncMock(
+            return_value={'inserted': 0, 'reset': 0, 'skipped': 0}
         )
 
         result = await scraper_service.discover_urls("https://test.url")
@@ -111,18 +111,18 @@ class TestScraperService:
         mock_property_state_service
     ):
         """Test URL discovery respects max_pages limit"""
-        # Return a unique property ID each call so deduplication never stops the loop early
+        # Return a unique property card each call so deduplication never stops the loop early
         call_count = 0
 
-        async def unique_properties():
+        async def unique_cards():
             nonlocal call_count
             call_count += 1
-            return [(str(call_count * 100), f'url{call_count}')]
+            return [(str(call_count * 100), f'url{call_count}', call_count * 10000, None)]
 
-        mock_search_results_page.get_property_links = AsyncMock(side_effect=unique_properties)
+        mock_search_results_page.get_property_cards = AsyncMock(side_effect=unique_cards)
 
-        mock_property_state_service.manager.insert_discovered_urls_batch = AsyncMock(
-            return_value=1
+        mock_property_state_service.manager.insert_discovered_urls_batch_with_hash = AsyncMock(
+            return_value={'inserted': 1, 'reset': 0, 'skipped': 0}
         )
 
         result = await scraper_service.discover_urls(

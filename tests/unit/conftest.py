@@ -187,6 +187,7 @@ def mock_search_results_page(mock_page):
     page.load_search_page = AsyncMock()
     page.has_property_cards = AsyncMock(return_value=True)
     page.get_property_links = AsyncMock(return_value=[])
+    page.get_property_cards = AsyncMock(return_value=[])
     return page
 
 
@@ -214,6 +215,9 @@ def mock_property_state_service(mock_asyncpg_pool, monkeypatch):
 
     # Mock the manager methods
     service.manager.insert_discovered_urls_batch = AsyncMock(return_value=10)
+    service.manager.insert_discovered_urls_batch_with_hash = AsyncMock(
+        return_value={'inserted': 10, 'reset': 0, 'skipped': 0}
+    )
     service.manager.get_properties_to_recheck = AsyncMock(return_value=[])
     service.manager.claim_property = AsyncMock(return_value=True)
     service.manager.mark_completed = AsyncMock()
