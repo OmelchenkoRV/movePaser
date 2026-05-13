@@ -248,18 +248,40 @@ async def extract_property_details(page, url):  # noqa: C901
     data["full_address"] = full_address
     data["address_parts"] = parse_address(full_address)
 
-    # 7. Coordinates from PAGE_MODEL JSON
+    # 7. Coordinates from __PAGE_MODEL JSON
     async def get_coordinates():
-        """Extract latitude and longitude from window.PAGE_MODEL JavaScript object"""
+        """Extract latitude and longitude from window.__PAGE_MODEL packed data structure"""
         try:
-            # Extract coordinates from the PAGE_MODEL JavaScript object
             coords_script = """
             () => {
+                // New packed format: window.__PAGE_MODEL.data is a JSON array where
+                // data[226] is the location schema {"latitude": 227, "longitude": 228, ...}
+                // and the values sit at the indices the schema points to.
+                if (window.__PAGE_MODEL && window.__PAGE_MODEL.data) {
+                    try {
+                        const data = JSON.parse(window.__PAGE_MODEL.data);
+                        // Find the location schema entry - it's the object that has a "latitude" key
+                        // pointing to another index. Scan for it rather than hardcoding index 226.
+                        for (let i = 0; i < data.length; i++) {
+                            const entry = data[i];
+                            if (entry && typeof entry === 'object' && !Array.isArray(entry)
+                                    && typeof entry.latitude === 'number'
+                                    && typeof entry.longitude === 'number') {
+                                const lat = data[entry.latitude];
+                                const lng = data[entry.longitude];
+                                if (typeof lat === 'number' && typeof lng === 'number') {
+                                    return { latitude: lat, longitude: lng };
+                                }
+                            }
+                        }
+                    } catch (e) {}
+                }
+                // Legacy fallback: old PAGE_MODEL structure
                 if (window.PAGE_MODEL && window.PAGE_MODEL.propertyData && window.PAGE_MODEL.propertyData.location) {
-                    return {
-                        latitude: window.PAGE_MODEL.propertyData.location.latitude,
-                        longitude: window.PAGE_MODEL.propertyData.location.longitude
-                    };
+                    const loc = window.PAGE_MODEL.propertyData.location;
+                    if (typeof loc.latitude === 'number' && typeof loc.longitude === 'number') {
+                        return { latitude: loc.latitude, longitude: loc.longitude };
+                    }
                 }
                 return null;
             }
@@ -267,7 +289,7 @@ async def extract_property_details(page, url):  # noqa: C901
 
             coords = await page.evaluate(coords_script)
 
-            if coords and coords.get('latitude') and coords.get('longitude'):
+            if coords and coords.get('latitude') is not None and coords.get('longitude') is not None:
                 latitude = float(coords['latitude'])
                 longitude = float(coords['longitude'])
                 print(f"[DEBUG] Coordinates found: {latitude}, {longitude}")
@@ -276,7 +298,7 @@ async def extract_property_details(page, url):  # noqa: C901
                     "longitude": longitude
                 }
             else:
-                print("[DEBUG] Coordinates not found in PAGE_MODEL.propertyData.location")
+                print("[DEBUG] Coordinates not found in __PAGE_MODEL or PAGE_MODEL")
                 return {"latitude": None, "longitude": None}
 
         except Exception as e:
