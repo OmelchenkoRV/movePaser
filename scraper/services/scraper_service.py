@@ -7,7 +7,7 @@ from scraper.pages.search_results_page import SearchResultsPage
 from scraper.pages.property_detail_page import PropertyDetailPage
 from scraper.services.property_state_service import PropertyStateService
 from scraper.services.property_scrapes_service import PropertyScrapesService
-from scraper.utils_pom.hash_utils import compute_scrape_hash
+from scraper.utils_pom.hash_utils import compute_scrape_hash, compute_scrape_hash_from_card
 from db.database import DatabaseConnector
 
 CRASH_PHRASES = ("Page crashed", "Target crashed", "Target closed", "Browser closed")
@@ -64,8 +64,11 @@ class ScraperService:
         max_pages: int = 50
     ) -> List[Tuple[str, str]]:
         """
-        Phase 1: URL Discovery
-        Collect property URLs from search pages
+        Phase 1: URL Discovery with hash-based change detection.
+
+        Extracts price and status from each search result card and computes a
+        hash. Only properties whose hash has changed (or are new) are reset to
+        idle — avoiding pointless re-scrapes of unchanged properties.
 
         Args:
             base_url: Search URL
@@ -73,12 +76,12 @@ class ScraperService:
             max_pages: Maximum pages to scrape
 
         Returns:
-            List of (property_id, url) tuples
+            List of (property_id, url) tuples for all discovered properties
         """
-        print("\n[PHASE 1] URL DISCOVERY")
+        print("\n[PHASE 1] URL DISCOVERY (hash-based change detection)")
         print("=" * 60)
 
-        all_properties = []
+        all_cards = []  # (property_id, url, scrape_hash)
         seen_ids: set = set()
 
         for page_num in range(max_pages):
@@ -86,38 +89,39 @@ class ScraperService:
 
             await self.search_page.load_search_page(base_url, page_num, page_size)
 
-            # Check if page has results
             if not await self.search_page.has_property_cards():
                 print(f"  [Page {page_num + 1}] Warning: No property cards found")
 
-            # Get property links
-            properties = await self.search_page.get_property_links()
+            # Get cards with price + status for hash computation
+            cards = await self.search_page.get_property_cards()
 
-            if not properties:
+            if not cards:
                 print(f"  [Page {page_num + 1}] No properties found. Ending pagination.")
                 break
 
-            # Only count properties whose ID we haven't seen before
-            new_properties = [(pid, url) for pid, url in properties if pid not in seen_ids]
-            for pid, url in new_properties:
-                seen_ids.add(pid)
-                all_properties.append((pid, url))
+            new_cards = []
+            for property_id, url, price, status in cards:
+                if property_id not in seen_ids:
+                    seen_ids.add(property_id)
+                    scrape_hash = compute_scrape_hash_from_card(price, status)
+                    new_cards.append((property_id, url, scrape_hash))
 
-            print(f"  [Page {page_num + 1}] New properties found: {len(new_properties)}")
+            all_cards.extend(new_cards)
+            print(f"  [Page {page_num + 1}] New properties found: {len(new_cards)}")
 
-            if not new_properties:
+            if not new_cards:
                 print(f"  [Page {page_num + 1}] No new properties. Pagination complete.")
                 break
 
-        # Save discovered URLs
-        print(f"\n[PHASE 1] Discovered {len(all_properties)} properties")
+        print(f"\n[PHASE 1] Discovered {len(all_cards)} properties")
         print("[PHASE 1] Inserting into property_state...")
 
-        inserted = await self.state_service.insert_discovered_urls(all_properties)
-        print(f"[PHASE 1] Inserted {inserted} new properties")
-        print(f"[PHASE 1] Skipped {len(all_properties) - inserted} existing properties")
+        stats = await self.state_service.insert_discovered_urls_with_hash(all_cards)
+        print(f"[PHASE 1] Inserted {stats['inserted']} new properties")
+        print(f"[PHASE 1] Reset {stats['reset']} changed properties to idle")
+        print(f"[PHASE 1] Skipped {stats['skipped']} unchanged properties")
 
-        return all_properties
+        return [(pid, url) for pid, url, _ in all_cards]
 
     async def smart_scrape(self, max_properties: int = None) -> Dict:
         """
