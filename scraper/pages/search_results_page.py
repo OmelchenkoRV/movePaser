@@ -15,9 +15,9 @@ class SearchResultsPage(BasePage):
     # Selectors (centralized)
     PROPERTY_CARD_WRAPPER = '.propertyCard-wrapper, .propertyCard'
     PROPERTY_LINKS = 'a[href^="/properties/"]'
-    CARD_WRAPPER = 'div.WJG_W7faYk84nW-6sCBVi'
-    CARD_PRICE = '._1gfnqJ3Vtd1z40MlC0MzXu span'
-    CARD_STATUS = 'span.ksc_lozenge'
+    CARD_WRAPPER = '[class*="PropertyCard_propertyCardContainerWrapper"]'
+    CARD_PRICE = '[class*="PropertyPrice_price__"]'
+    CARD_STATUS = 'span[class*="Lozenge_tagContainer"]'
     CARD_LINK = 'a[href*="/properties/"]'
 
     def __init__(self, page):
@@ -61,7 +61,7 @@ class SearchResultsPage(BasePage):
         Returns:
             True if property cards found, False otherwise
         """
-        return await self.is_visible(self.PROPERTY_CARD_WRAPPER, timeout=5000)
+        return await self.is_visible(self.CARD_WRAPPER, timeout=5000)
 
     async def get_property_links(self) -> List[Tuple[str, str]]:
         """
