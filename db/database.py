@@ -1154,6 +1154,11 @@ class DatabaseConnector:
                 display_address=full_address
             )
 
+            # Backfill coordinates on older snapshots that are missing them
+            # (handles rows created before coordinate extraction was working)
+            if coordinates.get("latitude") is not None:
+                await self._backfill_coordinates(property_id, coordinates)
+
             # Insert new snapshot
             async with self.pool.acquire() as conn:
                 await conn.execute(
