@@ -880,7 +880,7 @@ class DatabaseConnector:
             return None
 
         async with self.pool.acquire() as conn:
-            # Try to get existing address by display_address first (if provided)
+            # 1. Exact match by display_address
             if display_address:
                 address_id = await conn.fetchval(
                     """SELECT id FROM addresses
@@ -890,7 +890,7 @@ class DatabaseConnector:
                 if address_id:
                     return address_id
 
-            # If not found by display_address, try by (building, place_id)
+            # 2. Exact match by (building, place_id)
             address_id = await conn.fetchval(
                 """SELECT id FROM addresses
                    WHERE building IS NOT DISTINCT FROM $1
@@ -898,11 +898,28 @@ class DatabaseConnector:
                 building,
                 place_id
             )
-
             if address_id:
                 return address_id
 
-            # Create new address
+            # 3. If incoming place_id is null (truncated address from Rightmove),
+            #    prefer an existing row for the same building that has a place_id —
+            #    but ONLY when there is exactly one such canonical row to avoid
+            #    cross-town mismatches (e.g. "Reading Road" in Woodley vs Wokingham).
+            if place_id is None and building:
+                address_id = await conn.fetchval(
+                    """SELECT id FROM addresses
+                       WHERE building = $1
+                         AND place_id IS NOT NULL
+                         AND (
+                             SELECT COUNT(*) FROM addresses
+                             WHERE building = $1 AND place_id IS NOT NULL
+                         ) = 1""",
+                    building
+                )
+                if address_id:
+                    return address_id
+
+            # 4. Create new address
             address_id = await conn.fetchval(
                 """INSERT INTO addresses (building, place_id, display_address)
                    VALUES ($1, $2, $3) RETURNING id""",
@@ -954,9 +971,20 @@ class DatabaseConnector:
             # No previous snapshot, this is a new property
             return True
 
+        # For nullable lookup fields (offer_type_id, status_id), treat an incoming
+        # null as "failed to extract" rather than a genuine change — only flag as
+        # changed when the new value is non-null and differs from the stored value.
+        new_offer_type_id = new_data.get('offer_type_id')
+        new_status_id = new_data.get('status_id')
+
+        offer_type_changed = (new_offer_type_id is not None
+                              and new_offer_type_id != latest['offer_type_id'])
+        status_changed = (new_status_id is not None
+                          and new_status_id != latest['status_id'])
+
         if (latest['price'] == new_data.get('price') and
-                latest['offer_type_id'] == new_data.get('offer_type_id') and
-                latest['status_id'] == new_data.get('status_id') and
+                not offer_type_changed and
+                not status_changed and
                 latest['reduced_on'] == new_data.get('reduced_on')):
             print(f"[SKIP] {property_id} - identical to latest snapshot")
             return False
@@ -965,11 +993,11 @@ class DatabaseConnector:
         if latest['price'] != new_data.get('price'):
             print(f"[CHANGE] {property_id} - price: £{latest['price']} -> £{new_data.get('price')}")
 
-        if latest['offer_type_id'] != new_data.get('offer_type_id'):
-            print(f"[CHANGE] {property_id} - offer_type_id: {latest['offer_type_id']} -> {new_data.get('offer_type_id')}")
+        if offer_type_changed:
+            print(f"[CHANGE] {property_id} - offer_type_id: {latest['offer_type_id']} -> {new_offer_type_id}")
 
-        if latest['status_id'] != new_data.get('status_id'):
-            print(f"[CHANGE] {property_id} - status_id: {latest['status_id']} -> {new_data.get('status_id')}")
+        if status_changed:
+            print(f"[CHANGE] {property_id} - status_id: {latest['status_id']} -> {new_status_id}")
 
         if latest['reduced_on'] != new_data.get('reduced_on'):
             print(f"[CHANGE] {property_id} - reduced_on: {latest['reduced_on']} -> {new_data.get('reduced_on')}")
