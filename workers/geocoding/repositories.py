@@ -324,6 +324,55 @@ class AddressRepository:
         rows_updated = int(result.split()[-1])
         return rows_updated > 0
 
+    async def find_canonical_address_by_coordinates(
+        self,
+        latitude: float,
+        longitude: float,
+        exclude_id: int
+    ) -> Optional[dict]:
+        """
+        Find a canonical (already geocoded) address at the same coordinates.
+
+        Used after geocoding a stub to detect duplicates that differ only in
+        building name text (e.g. "Durham Road" vs "Durham Road, Stevenage").
+        Coordinate equality is a stronger signal than string matching.
+
+        Only returns a result when exactly one other geocoded address exists at
+        those coordinates, to avoid ambiguous merges.
+
+        Args:
+            latitude: Property latitude
+            longitude: Property longitude
+            exclude_id: The stub address ID being geocoded (excluded from results)
+
+        Returns:
+            Address record to merge into, or None
+        """
+        return await self.conn.fetchrow(
+            """
+            SELECT a.id, a.display_address
+            FROM addresses a
+            JOIN properties p ON p.address_id = a.id
+            WHERE p.latitude = $1
+              AND p.longitude = $2
+              AND a.place_id IS NOT NULL
+              AND a.id != $3
+              AND (
+                  SELECT COUNT(DISTINCT a2.id)
+                  FROM addresses a2
+                  JOIN properties p2 ON p2.address_id = a2.id
+                  WHERE p2.latitude = $1
+                    AND p2.longitude = $2
+                    AND a2.place_id IS NOT NULL
+                    AND a2.id != $3
+              ) = 1
+            LIMIT 1
+            """,
+            latitude,
+            longitude,
+            exclude_id
+        )
+
     async def find_existing_address(
         self,
         building: str,

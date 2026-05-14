@@ -104,6 +104,20 @@ class GeocodingService:
                     f"[SERVICE] Geocoded address {address.id} → "
                     f"place {place_id} (depth={hierarchy.depth})"
                 )
+                # Check for coordinate-based duplicate: another geocoded address
+                # exists at the same coordinates but with a different building string
+                # (e.g. truncated Rightmove address vs full canonical row)
+                lat, lon = address.coordinates
+                canonical = await self.address_repo.find_canonical_address_by_coordinates(
+                    lat, lon, address.id
+                )
+                if canonical:
+                    print(
+                        f"[SERVICE] Coordinate duplicate detected for address "
+                        f"{address.id}, merging..."
+                    )
+                    await self._handle_duplicate(address, place_id,
+                                                 canonical_id=canonical['id'])
                 return True
             else:
                 print(
@@ -113,7 +127,7 @@ class GeocodingService:
                 return False
 
         except asyncpg.UniqueViolationError:
-            # Duplicate (building, place_id) - merge it
+            # Duplicate (building, place_id) exact match - merge it
             print(
                 f"[SERVICE] Duplicate detected for address {address.id}, merging..."
             )
@@ -272,42 +286,46 @@ class GeocodingService:
     async def _handle_duplicate(
         self,
         duplicate_address: AddressToGeocode,
-        place_id: int
+        place_id: int,
+        canonical_id: Optional[int] = None
     ) -> None:
         """
-        Handle duplicate address (building, place_id) conflict
+        Handle a duplicate address by merging it into the canonical row.
 
-        Steps:
-            1. Find existing address with same building and place_id
-            2. Merge duplicate into existing (reassign properties)
-            3. Delete duplicate
+        Two code paths:
+        - canonical_id provided: coordinate-based duplicate (building strings
+          differ but same lat/lon) — target is already known, skip lookup.
+        - canonical_id not provided: exact (building, place_id) UniqueViolation
+          — find the target via find_existing_address().
 
         Args:
-            duplicate_address: Address that caused the conflict
-            place_id: Place ID that caused uniqueness violation
+            duplicate_address: Address stub to remove
+            place_id: Place ID assigned to the stub
+            canonical_id: Known target address ID (coordinate-based path)
         """
-        # Find existing address
-        existing = await self.address_repo.find_existing_address(
-            building=duplicate_address.building or "",
-            place_id=place_id
-        )
-
-        if not existing:
-            print(
-                f"[SERVICE] Could not find existing address for duplicate "
-                f"{duplicate_address.id} (race condition?)"
+        if canonical_id is not None:
+            target_id = canonical_id
+        else:
+            existing = await self.address_repo.find_existing_address(
+                building=duplicate_address.building or "",
+                place_id=place_id
             )
-            return
+            if not existing:
+                print(
+                    f"[SERVICE] Could not find existing address for duplicate "
+                    f"{duplicate_address.id} (race condition?)"
+                )
+                return
+            target_id = existing['id']
 
-        # Merge duplicate into existing
         properties_moved = await self.address_repo.merge_duplicate_address(
             duplicate_id=duplicate_address.id,
-            target_id=existing['id']
+            target_id=target_id
         )
 
         print(
             f"[SERVICE] Merged duplicate address {duplicate_address.id} → "
-            f"{existing['id']} ({properties_moved} properties moved)"
+            f"{target_id} ({properties_moved} properties moved)"
         )
 
 
