@@ -976,6 +976,37 @@ class DatabaseConnector:
 
         return True
 
+    async def _backfill_coordinates(self, property_id: str, coordinates: dict):
+        """
+        Update latitude/longitude on the latest snapshot if currently NULL.
+
+        Called when has_changes() returns False (no snapshot inserted) but the
+        freshly scraped data has coordinates that the stored snapshot is missing.
+        This heals gaps caused by coordinate extraction outages without creating
+        duplicate snapshots.
+
+        Args:
+            property_id: Rightmove property ID
+            coordinates: Dict with 'latitude' and 'longitude' keys
+        """
+        async with self.pool.acquire() as conn:
+            updated = await conn.fetchval("""
+                UPDATE properties
+                SET latitude  = $1,
+                    longitude = $2
+                WHERE id = (
+                    SELECT id FROM properties
+                    WHERE property_id = $3
+                      AND latitude IS NULL
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                )
+                RETURNING id
+            """, coordinates["latitude"], coordinates["longitude"], property_id)
+
+        if updated:
+            print(f"[COORDS] Backfilled coordinates for {property_id}")
+
     async def insert_property(self, data: Dict, town_name: Optional[str] = None) -> tuple[bool, str]:
         """
         Insert a new property snapshot if data has changed
@@ -1018,6 +1049,11 @@ class DatabaseConnector:
 
             # Check if data has changed from latest snapshot
             if not await self.has_changes(property_id, data):
+                # Backfill coordinates on the latest snapshot if they were missing
+                # (handles properties scraped before coordinate extraction was fixed)
+                coordinates = data.get("coordinates", {})
+                if coordinates.get("latitude") is not None:
+                    await self._backfill_coordinates(property_id, coordinates)
                 print(f"[SKIP] No changes for {property_id}")
                 return (True, 'skipped')
 
