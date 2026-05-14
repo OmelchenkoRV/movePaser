@@ -25,8 +25,18 @@ BADGE_STYLES = {
         'color': 'white',
         'text': 'NEW'
     },
-    'price_reduced': {
+    'sold_stc': {
         'background': '#dc3545',
+        'color': 'white',
+        'text': 'SOLD STC'
+    },
+    'under_offer': {
+        'background': '#fd7e14',
+        'color': 'white',
+        'text': 'UNDER OFFER'
+    },
+    'price_reduced': {
+        'background': '#6f42c1',
         'color': 'white',
         'text': 'PRICE REDUCED'
     },
@@ -39,6 +49,11 @@ BADGE_STYLES = {
         'background': '#17a2b8',
         'color': 'white',
         'text': 'STATUS CHANGE'
+    },
+    'back_to_market': {
+        'background': '#28a745',
+        'color': 'white',
+        'text': 'BACK TO MARKET'
     },
     'updated': {
         'background': '#6c757d',

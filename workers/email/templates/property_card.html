@@ -2,30 +2,57 @@
 <div style="border: 1px solid #ddd; padding: 15px; margin-bottom: 20px; border-radius: 5px;
             display: table; width: 100%; background-color: #fafafa;">
 
-    {# Change badge (NEW, PRICE REDUCED, etc.) #}
+    {# Change badges — multiple can appear together (e.g. PRICE REDUCED + SOLD STC) #}
     {% if snapshot.change_type %}
-    <div style="margin-bottom: 10px;">
+    <div style="margin-bottom: 10px; display: flex; flex-wrap: wrap; gap: 6px;">
+
+        {# --- NEW or sold/under-offer status for first snapshot --- #}
         {% if snapshot.change_type.value == 'new' %}
-            <span style="background: #28a745; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">NEW</span>
-        {% elif snapshot.change_type.value == 'price_change' %}
-            {% if snapshot.price and snapshot.previous_price %}
-                {% if snapshot.price < snapshot.previous_price %}
-                    <span style="background: #dc3545; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">
-                        PRICE REDUCED (was {{ snapshot.previous_price|format_price }})
-                    </span>
-                {% else %}
-                    <span style="background: #ffc107; color: black; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">
-                        PRICE INCREASED (was {{ snapshot.previous_price|format_price }})
-                    </span>
-                {% endif %}
+            {% if snapshot.is_sold_stc %}
+                <span style="background: #dc3545; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">SOLD STC</span>
+            {% elif snapshot.is_under_offer %}
+                <span style="background: #fd7e14; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">UNDER OFFER</span>
+            {% else %}
+                <span style="background: #28a745; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">NEW</span>
             {% endif %}
+
+        {# --- Price change — always show price badge --- #}
+        {% elif snapshot.change_type.value == 'price_change' %}
+            {% if snapshot.is_price_reduced %}
+                <span style="background: #6f42c1; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">
+                    PRICE REDUCED (was {{ snapshot.previous_price|format_price }})
+                </span>
+            {% elif snapshot.is_price_increased %}
+                <span style="background: #ffc107; color: black; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">
+                    PRICE INCREASED (was {{ snapshot.previous_price|format_price }})
+                </span>
+            {% endif %}
+            {# Also show sold/under-offer badge if status warrants it #}
+            {% if snapshot.is_sold_stc %}
+                <span style="background: #dc3545; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">SOLD STC</span>
+            {% elif snapshot.is_under_offer %}
+                <span style="background: #fd7e14; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">UNDER OFFER</span>
+            {% endif %}
+
+        {# --- Status change --- #}
         {% elif snapshot.change_type.value == 'status_change' %}
-            <span style="background: #17a2b8; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">
-                STATUS: {{ snapshot.status }} (was {{ snapshot.previous_status }})
-            </span>
+            {% if snapshot.is_back_to_market %}
+                <span style="background: #28a745; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">BACK TO MARKET</span>
+            {% elif snapshot.is_sold_stc %}
+                <span style="background: #dc3545; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">SOLD STC</span>
+            {% elif snapshot.is_under_offer %}
+                <span style="background: #fd7e14; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">UNDER OFFER</span>
+            {% else %}
+                <span style="background: #17a2b8; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">
+                    STATUS: {{ snapshot.status }} (was {{ snapshot.previous_status }})
+                </span>
+            {% endif %}
+
+        {# --- Default: other_change --- #}
         {% else %}
             <span style="background: #6c757d; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">UPDATED</span>
         {% endif %}
+
     </div>
     {% endif %}
 

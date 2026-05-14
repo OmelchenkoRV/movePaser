@@ -60,6 +60,28 @@ class PropertySnapshot:
                 and self.price is not None
                 and self.price > self.previous_price)
 
+    @property
+    def is_sold_stc(self) -> bool:
+        """Check if property is Sold STC"""
+        return self.status is not None and 'SOLD' in self.status.upper()
+
+    @property
+    def is_under_offer(self) -> bool:
+        """Check if property is Under Offer"""
+        return self.status is not None and 'UNDER OFFER' in self.status.upper()
+
+    @property
+    def is_back_to_market(self) -> bool:
+        """Check if property returned to market from a sold/under-offer state"""
+        return (
+            self.change_type == ChangeType.STATUS_CHANGE
+            and self.previous_status is not None
+            and ('SOLD' in self.previous_status.upper()
+                 or 'UNDER OFFER' in self.previous_status.upper())
+            and not self.is_sold_stc
+            and not self.is_under_offer
+        )
+
 
 @dataclass
 class EmailRecipient:
