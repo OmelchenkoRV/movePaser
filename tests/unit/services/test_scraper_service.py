@@ -172,6 +172,7 @@ class TestScraperService:
         mock_property_detail_page,
         mock_property_state_service,
         mock_property_scrapes_service,
+        mock_database,
         sample_property_data
     ):
         """Test scraping property with no changes"""
@@ -191,6 +192,9 @@ class TestScraperService:
         mock_property_detail_page.extract_details = AsyncMock(
             return_value=sample_property_data
         )
+
+        # Property already has a snapshot in DB (so hash match = genuine no-change)
+        mock_database.get_property_latest = AsyncMock(return_value={'property_id': '123456789'})
 
         # Mock hash computation to match stored hash
         with patch('scraper.services.scraper_service.compute_scrape_hash', return_value='abc123'):

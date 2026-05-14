@@ -234,7 +234,10 @@ class ScraperService:
             print(f"  Hash: old={stored_hash}, new={new_hash}")
 
             # Check if changed
-            if new_hash == stored_hash:
+            # Even if hash matches, force insert if property has never been saved
+            # (Phase 1 sets the hash from the card; Phase 2 must still create the first snapshot)
+            has_snapshot = await self.db.get_property_latest(property_id) is not None
+            if new_hash == stored_hash and has_snapshot:
                 return await self._handle_no_change(property_id, price, status, new_hash)
 
             # Changed - save to database
