@@ -1,10 +1,22 @@
 name: CI - Tests & Linting
 
 on:
-  push:
-    branches: [main, develop]
+  # PR runs test refs/pull/N/merge - i.e. the post-merge state of the base
+  # branch - so a separate push trigger would just duplicate this run.
   pull_request:
     branches: [main, develop]
+    paths-ignore: ['**.md', 'docs/**', 'graphify-out/**', '.claude/**']
+  # E2E is slow, so it runs nightly instead of per-change (see the e2e job).
+  schedule:
+    - cron: '17 2 * * *'
+  # Manual trigger for an on-demand full run (including E2E).
+  workflow_dispatch:
+
+# Cancel an in-progress run when a new commit is pushed to the same ref,
+# so rapid pushes don't stack up billable Actions minutes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
 
@@ -149,6 +161,9 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     needs: integration
+    # E2E is slow and non-blocking; run on the nightly schedule or a manual
+    # dispatch only, not on every PR commit, to conserve Actions minutes.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     continue-on-error: true
 
     services:
