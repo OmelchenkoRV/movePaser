@@ -1,30 +1,38 @@
 name: Deploy to Production
 
 on:
-  workflow_run:
-    workflows: ["CI - Tests & Linting"]
-    types:
-      - completed
-    branches: [ main ]
+  # Deploy on merge to main. The deploy is self-gated: the test job below
+  # must pass before the deploy job runs - no dependency on the CI workflow.
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**', 'graphify-out/**', '.claude/**']
   workflow_dispatch:
 
 jobs:
-  check-tests:
-    name: Verify Tests Passed
+  test:
+    name: Unit Tests
     runs-on: ubuntu-22.04
-    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+    timeout-minutes: 15
     steps:
-      - name: Check CI status
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v4
+        with:
+          python-version: '3.12.x'
+          cache: 'pip'
+
+      - name: Install dependencies
         run: |
-          if [ "${{ github.event.workflow_run.conclusion }}" == "success" ] || [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
-            echo "✅ Tests passed, proceeding with deployment"
-          else
-            echo "❌ Tests failed, blocking deployment"
-            exit 1
-          fi
+          pip install -r requirements.txt
+          pip install -r requirements-test.txt
+
+      - name: Run unit tests
+        run: |
+          echo "## Unit Tests (deploy gate)"
+          pytest tests/unit/ -m unit --tb=short
 
   deploy:
-    needs: check-tests
+    needs: test
     name: Deploy to IONOS VPS
     runs-on: ubuntu-22.04  # Use 22.04 for consistency
     environment: production
@@ -220,7 +228,7 @@ jobs:
           echo "- Environment: Production" >> $GITHUB_STEP_SUMMARY
           echo "- Commit: ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
           echo "- Deployed by: ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
-          echo "- Tests: All passed (73 unit tests)" >> $GITHUB_STEP_SUMMARY
+          echo "- Tests: Unit suite passed" >> $GITHUB_STEP_SUMMARY
           echo "- Quality Gate: Passed" >> $GITHUB_STEP_SUMMARY
           echo "- Database Migrations: Applied" >> $GITHUB_STEP_SUMMARY
 
