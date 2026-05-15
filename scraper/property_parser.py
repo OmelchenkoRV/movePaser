@@ -164,11 +164,40 @@ async def extract_property_details(page, url):  # noqa: C901
         "property_id": url.split("/properties/")[1].split("/")[0],
         "timestamp": datetime.utcnow(),  # Keep as datetime object, not string
         "removed": False,  # Property has data (even if off market)
-        "status": "OFF THE MARKET" if is_off_market else None  # Set status if off the market
+        "status": "OFF THE MARKET" if is_off_market else None,  # Set status if off the market
+        "status_extraction_failed": False
     }
 
     if is_off_market:
         print(f"[OFF THE MARKET] Property {data['property_id']} is off the market but has details - will continue monitoring")
+
+    # Status badge (SOLD STC / UNDER OFFER / RESERVED ...) rendered as a lozenge.
+    # Only checked for on-market listings - off-market status is already known.
+    async def get_status_badge():
+        """
+        Extract the status badge text from the detail page lozenge.
+
+        Returns (status, extraction_failed):
+          (text, False)  badge present
+          (None, False)  no badge - genuine active listing
+          (None, True)   could not determine - extraction error
+
+        The failed flag lets has_changes() tell a genuine "no badge" apart from
+        a failed scrape, so a badge being removed is detected as a real change.
+        """
+        try:
+            badge_el = await page.query_selector('span.ksc_lozenge')
+            if badge_el:
+                text = await badge_el.inner_text()
+                if text and text.strip():
+                    return text.strip().upper(), False
+            return None, False
+        except Exception as e:
+            print(f"[WARNING] Failed to extract status badge: {e}")
+            return None, True
+
+    if not is_off_market:
+        data["status"], data["status_extraction_failed"] = await get_status_badge()
 
     async def get_text(selectors_list):
         """Try multiple selectors and return the first match"""

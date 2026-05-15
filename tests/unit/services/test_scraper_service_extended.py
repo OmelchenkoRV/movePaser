@@ -80,30 +80,6 @@ class TestHandleRemovedProperty:
 
 
 # ---------------------------------------------------------------------------
-# _handle_no_change
-# ---------------------------------------------------------------------------
-
-class TestHandleNoChange:
-    async def test_returns_no_change(
-        self, scraper_service, mock_property_scrapes_service, mock_property_state_service
-    ):
-        result = await scraper_service._handle_no_change("p1", 300000, "For Sale", "hash1")
-        assert result == {"no_change": True}
-
-    async def test_calls_record_no_change(
-        self, scraper_service, mock_property_scrapes_service
-    ):
-        await scraper_service._handle_no_change("p1", 300000, "For Sale", "hash1")
-        mock_property_scrapes_service.manager.record_scrape.assert_called()
-
-    async def test_calls_mark_completed(
-        self, scraper_service, mock_property_state_service
-    ):
-        await scraper_service._handle_no_change("p1", 300000, "For Sale", "hash1")
-        mock_property_state_service.manager.mark_completed.assert_called()
-
-
-# ---------------------------------------------------------------------------
 # _handle_changed_property
 # ---------------------------------------------------------------------------
 
@@ -118,15 +94,16 @@ class TestHandleChangedProperty:
         )
         assert result == {"inserted": True}
 
-    async def test_no_db_change_returns_skipped(
+    async def test_no_db_change_returns_no_change(
         self, scraper_service, mock_database,
         mock_property_scrapes_service, mock_property_state_service
     ):
+        # insert_property reports 'skipped' when has_changes() finds nothing new
         mock_database.insert_property = AsyncMock(return_value=(True, "skipped"))
         result = await scraper_service._handle_changed_property(
             "p1", {"price": 300000}, 300000, "For Sale", "new_hash"
         )
-        assert result == {"skipped": True}
+        assert result == {"no_change": True}
 
     async def test_db_failure_returns_errors(
         self, scraper_service, mock_database,

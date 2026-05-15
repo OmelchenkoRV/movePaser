@@ -971,16 +971,20 @@ class DatabaseConnector:
             # No previous snapshot, this is a new property
             return True
 
-        # For nullable lookup fields (offer_type_id, status_id), treat an incoming
-        # null as "failed to extract" rather than a genuine change — only flag as
-        # changed when the new value is non-null and differs from the stored value.
+        # offer_type_id stays null-safe: a null price qualifier cannot be told
+        # apart from a failed extraction, so only a non-null change counts.
         new_offer_type_id = new_data.get('offer_type_id')
-        new_status_id = new_data.get('status_id')
-
         offer_type_changed = (new_offer_type_id is not None
                               and new_offer_type_id != latest['offer_type_id'])
-        status_changed = (new_status_id is not None
-                          and new_status_id != latest['status_id'])
+
+        # status_id: the parser reports whether badge extraction failed. When it
+        # succeeded, a null status is a genuine "no badge" - so a transition both
+        # to and from null (SOLD STC appearing or being removed) is a real change.
+        new_status_id = new_data.get('status_id')
+        if new_data.get('status_extraction_failed'):
+            status_changed = False
+        else:
+            status_changed = new_status_id != latest['status_id']
 
         if (latest['price'] == new_data.get('price') and
                 not offer_type_changed and
