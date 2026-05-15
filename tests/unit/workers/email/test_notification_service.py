@@ -20,7 +20,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 # ---------------------------------------------------------------------------
 
 def _snapshot(snapshot_id=1, change_type=ChangeType.NEW, price=300000,
-               previous_price=None, previous_status=None):
+               previous_price=None, previous_status=None, status="Available"):
     return PropertySnapshot(
         snapshot_id=snapshot_id,
         property_id=str(snapshot_id),
@@ -29,7 +29,7 @@ def _snapshot(snapshot_id=1, change_type=ChangeType.NEW, price=300000,
         bedrooms="3",
         property_type="Terraced house",
         offer_type="For sale",
-        status="Available",
+        status=status,
         display_address="1 Test St, Town",
         description="A great house",
         added_on="2026-01-01",
@@ -185,40 +185,55 @@ class TestBuildSubjectLine:
         subject = NotificationService._build_subject_line(snaps)
         assert "2 new" in subject
 
-    def test_price_change(self):
-        snaps = [_snapshot(change_type=ChangeType.PRICE_CHANGE, previous_price=350000)]
+    def test_price_reduced(self):
+        snaps = [_snapshot(change_type=ChangeType.PRICE_CHANGE,
+                           price=300000, previous_price=350000)]
         subject = NotificationService._build_subject_line(snaps)
-        assert "price change" in subject.lower()
+        assert "1 price reduced" in subject
 
-    def test_plural_price_changes(self):
-        snaps = [
-            _snapshot(1, ChangeType.PRICE_CHANGE),
-            _snapshot(2, ChangeType.PRICE_CHANGE),
-        ]
+    def test_price_increased(self):
+        snaps = [_snapshot(change_type=ChangeType.PRICE_CHANGE,
+                           price=400000, previous_price=350000)]
         subject = NotificationService._build_subject_line(snaps)
-        assert "price changes" in subject.lower()
+        assert "1 price increased" in subject
 
     def test_status_change(self):
         snaps = [_snapshot(change_type=ChangeType.STATUS_CHANGE)]
         subject = NotificationService._build_subject_line(snaps)
-        assert "status update" in subject.lower()
+        assert "1 status change" in subject
 
     def test_other_change(self):
         snaps = [_snapshot(change_type=ChangeType.OTHER_CHANGE)]
         subject = NotificationService._build_subject_line(snaps)
-        assert "update" in subject.lower()
+        assert "1 other" in subject
+
+    def test_new_but_already_sold_counts_as_sold_stc(self):
+        # Regression: a brand-new listing that is already Sold STC must be
+        # counted as "Sold STC" (matching the card badge), not "new".
+        snaps = [
+            _snapshot(1, ChangeType.NEW),
+            _snapshot(2, ChangeType.NEW, status="Sold STC"),
+        ]
+        subject = NotificationService._build_subject_line(snaps)
+        assert "1 new" in subject
+        assert "1 Sold STC" in subject
+
+    def test_status_change_to_sold_counts_as_sold_stc(self):
+        snaps = [_snapshot(change_type=ChangeType.STATUS_CHANGE, status="Sold STC")]
+        subject = NotificationService._build_subject_line(snaps)
+        assert "1 Sold STC" in subject
 
     def test_mixed_types(self):
         snaps = [
             _snapshot(1, ChangeType.NEW),
-            _snapshot(2, ChangeType.PRICE_CHANGE),
+            _snapshot(2, ChangeType.PRICE_CHANGE, price=300000, previous_price=350000),
             _snapshot(3, ChangeType.STATUS_CHANGE),
         ]
         subject = NotificationService._build_subject_line(snaps)
         assert "Property Updates" in subject
-        assert "new" in subject.lower()
-        assert "price change" in subject.lower()
-        assert "status update" in subject.lower()
+        assert "1 new" in subject
+        assert "1 price reduced" in subject
+        assert "1 status change" in subject
 
     def test_subject_prefix(self):
         snaps = [_snapshot()]

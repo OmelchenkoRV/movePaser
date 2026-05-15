@@ -3,10 +3,11 @@ Data models for email/notification system
 
 All models use dataclasses for clean, type-safe data structures.
 """
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Optional
+from typing import List, Optional
 
 
 class ChangeType(str, Enum):
@@ -15,6 +16,24 @@ class ChangeType(str, Enum):
     PRICE_CHANGE = 'price_change'
     STATUS_CHANGE = 'status_change'
     OTHER_CHANGE = 'other_change'
+
+
+class Badge(str, Enum):
+    """
+    Primary badge category for a snapshot.
+
+    Drives both the per-card badge precedence (property_card.html) and the
+    email summary, so the summary counts can never disagree with the cards.
+    Values match the keys of BADGE_STYLES in constants.py.
+    """
+    NEW = 'new'
+    SOLD_STC = 'sold_stc'
+    UNDER_OFFER = 'under_offer'
+    PRICE_REDUCED = 'price_reduced'
+    PRICE_INCREASED = 'price_increased'
+    BACK_TO_MARKET = 'back_to_market'
+    STATUS_CHANGE = 'status_change'
+    UPDATED = 'updated'
 
 
 @dataclass
@@ -81,6 +100,69 @@ class PropertySnapshot:
             and not self.is_sold_stc
             and not self.is_under_offer
         )
+
+    @property
+    def primary_badge(self) -> Badge:
+        """
+        The single badge that best represents this snapshot.
+
+        Mirrors the badge precedence in property_card.html: a card may show
+        several badges, but for counting purposes each property maps to one
+        primary badge so the email summary always matches the cards.
+        """
+        if self.change_type == ChangeType.NEW:
+            if self.is_sold_stc:
+                return Badge.SOLD_STC
+            if self.is_under_offer:
+                return Badge.UNDER_OFFER
+            return Badge.NEW
+        if self.change_type == ChangeType.PRICE_CHANGE:
+            if self.is_price_reduced:
+                return Badge.PRICE_REDUCED
+            if self.is_price_increased:
+                return Badge.PRICE_INCREASED
+            if self.is_sold_stc:
+                return Badge.SOLD_STC
+            if self.is_under_offer:
+                return Badge.UNDER_OFFER
+            return Badge.UPDATED
+        if self.change_type == ChangeType.STATUS_CHANGE:
+            if self.is_back_to_market:
+                return Badge.BACK_TO_MARKET
+            if self.is_sold_stc:
+                return Badge.SOLD_STC
+            if self.is_under_offer:
+                return Badge.UNDER_OFFER
+            return Badge.STATUS_CHANGE
+        return Badge.UPDATED
+
+
+# Summary labels per badge, in the order they appear in the email summary line.
+BADGE_SUMMARY_LABELS = [
+    (Badge.NEW, 'new'),
+    (Badge.SOLD_STC, 'Sold STC'),
+    (Badge.UNDER_OFFER, 'Under Offer'),
+    (Badge.PRICE_REDUCED, 'price reduced'),
+    (Badge.PRICE_INCREASED, 'price increased'),
+    (Badge.BACK_TO_MARKET, 'back to market'),
+    (Badge.STATUS_CHANGE, 'status change'),
+    (Badge.UPDATED, 'other'),
+]
+
+
+def summarize_badges(snapshots: List['PropertySnapshot']) -> str:
+    """
+    Build the change-summary string from snapshot badges.
+
+    Each property is counted once under its primary badge, e.g.
+    '3 new, 2 Sold STC, 1 price reduced'. Used for both the email subject
+    line and the in-body Summary block so the two always agree.
+    """
+    counts = Counter(s.primary_badge for s in snapshots)
+    parts = [f"{counts[badge]} {label}"
+             for badge, label in BADGE_SUMMARY_LABELS
+             if counts.get(badge)]
+    return ', '.join(parts)
 
 
 @dataclass

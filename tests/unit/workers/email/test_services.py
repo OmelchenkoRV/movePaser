@@ -179,4 +179,4 @@ def test_notification_service_subject_builder():
 
     assert 'Property Updates' in subject
     assert 'new' in subject.lower()
-    assert 'price change' in subject.lower()
+    assert 'price reduced' in subject.lower()

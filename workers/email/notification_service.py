@@ -11,7 +11,7 @@ Orchestrates the notification flow:
 import asyncpg
 from typing import List
 from datetime import datetime
-from .models import PropertySnapshot, NotificationStats, ChangeType
+from .models import PropertySnapshot, NotificationStats, summarize_badges
 from .repositories import PropertyRepository, UserRepository, NotificationRepository
 from .smtp_provider import SMTPProvider
 from .template_service import TemplateService
@@ -119,27 +119,12 @@ class NotificationService:
     @staticmethod
     def _build_subject_line(snapshots: List[PropertySnapshot]) -> str:
         """
-        Build email subject from snapshot types
+        Build email subject from snapshot badges
 
         Args:
             snapshots: List of property snapshots
 
         Returns:
-            Subject line (e.g., "Property Updates - 3 new, 2 price changes")
+            Subject line (e.g., "Property Updates - 3 new, 2 Sold STC")
         """
-        new_count = sum(1 for s in snapshots if s.is_new)
-        price_count = sum(1 for s in snapshots if s.change_type == ChangeType.PRICE_CHANGE)
-        status_count = sum(1 for s in snapshots if s.change_type == ChangeType.STATUS_CHANGE)
-        other_count = sum(1 for s in snapshots if s.change_type == ChangeType.OTHER_CHANGE)
-
-        parts = []
-        if new_count > 0:
-            parts.append(f"{new_count} new")
-        if price_count > 0:
-            parts.append(f"{price_count} price change{'s' if price_count > 1 else ''}")
-        if status_count > 0:
-            parts.append(f"{status_count} status update{'s' if status_count > 1 else ''}")
-        if other_count > 0:
-            parts.append(f"{other_count} update{'s' if other_count > 1 else ''}")
-
-        return f"Property Updates - {', '.join(parts)}"
+        return f"Property Updates - {summarize_badges(snapshots)}"
