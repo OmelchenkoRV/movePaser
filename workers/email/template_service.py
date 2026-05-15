@@ -7,7 +7,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from pathlib import Path
 from typing import Dict, Any, List
 from datetime import datetime
-from .models import PropertySnapshot
+from .models import PropertySnapshot, summarize_badges
 from .constants import MAX_DESCRIPTION_LENGTH, BADGE_STYLES
 
 
@@ -97,11 +97,14 @@ class TemplateService:
         if generated_at is None:
             generated_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
-        # Prepare context
+        # Prepare context. change_summary is computed here (not in the
+        # template) so the subject line and the in-body Summary share one
+        # source of truth and cannot drift apart.
         context = {
             'recipient_name': recipient_name,
             'snapshots': snapshots,
             'total_count': len(snapshots),
+            'change_summary': summarize_badges(snapshots),
             'generated_at': generated_at,
             'badge_styles': BADGE_STYLES
         }
