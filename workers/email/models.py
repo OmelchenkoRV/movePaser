@@ -104,11 +104,15 @@ class PropertySnapshot:
     @property
     def primary_badge(self) -> Badge:
         """
-        The single badge that best represents this snapshot.
+        The single badge that best represents this snapshot for the summary.
 
-        Mirrors the badge precedence in property_card.html: a card may show
-        several badges, but for counting purposes each property maps to one
-        primary badge so the email summary always matches the cards.
+        A card may show two badges (e.g. PRICE REDUCED + SOLD STC); for
+        counting, each property maps to exactly one primary badge so the
+        summary totals equal the property count.
+
+        Within NEW and PRICE_CHANGE, Sold STC / Under Offer outrank the price
+        badge: once a property is sold its price movement is informational
+        only, not a buying decision. A return to market is its own badge.
         """
         if self.change_type == ChangeType.NEW:
             if self.is_sold_stc:
@@ -117,14 +121,14 @@ class PropertySnapshot:
                 return Badge.UNDER_OFFER
             return Badge.NEW
         if self.change_type == ChangeType.PRICE_CHANGE:
-            if self.is_price_reduced:
-                return Badge.PRICE_REDUCED
-            if self.is_price_increased:
-                return Badge.PRICE_INCREASED
             if self.is_sold_stc:
                 return Badge.SOLD_STC
             if self.is_under_offer:
                 return Badge.UNDER_OFFER
+            if self.is_price_reduced:
+                return Badge.PRICE_REDUCED
+            if self.is_price_increased:
+                return Badge.PRICE_INCREASED
             return Badge.UPDATED
         if self.change_type == ChangeType.STATUS_CHANGE:
             if self.is_back_to_market:

@@ -223,6 +223,15 @@ class TestBuildSubjectLine:
         subject = NotificationService._build_subject_line(snaps)
         assert "1 Sold STC" in subject
 
+    def test_price_change_on_sold_property_counts_as_sold_stc(self):
+        # A sold property's price move is informational only - Sold STC must
+        # outrank the price badge so the property is counted once, as sold.
+        snaps = [_snapshot(change_type=ChangeType.PRICE_CHANGE, status="Sold STC",
+                           price=340000, previous_price=375000)]
+        subject = NotificationService._build_subject_line(snaps)
+        assert "1 Sold STC" in subject
+        assert "price reduced" not in subject.lower()
+
     def test_mixed_types(self):
         snaps = [
             _snapshot(1, ChangeType.NEW),
