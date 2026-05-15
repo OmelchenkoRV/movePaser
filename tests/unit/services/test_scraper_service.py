@@ -175,12 +175,11 @@ class TestScraperService:
         mock_database,
         sample_property_data
     ):
-        """Test scraping property with no changes"""
-        # Property to scrape
+        """Property re-scraped but has_changes() finds nothing new -> no snapshot"""
         property_state = {
             'property_id': '123456789',
             'url': 'https://test.url',
-            'scrape_hash': 'abc123'  # Same as will be computed
+            'scrape_hash': 'abc123'
         }
 
         mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
@@ -193,12 +192,10 @@ class TestScraperService:
             return_value=sample_property_data
         )
 
-        # Property already has a snapshot in DB (so hash match = genuine no-change)
-        mock_database.get_property_latest = AsyncMock(return_value={'property_id': '123456789'})
+        # insert_property runs has_changes() internally; 'skipped' = no new snapshot
+        mock_database.insert_property = AsyncMock(return_value=(True, 'skipped'))
 
-        # Mock hash computation to match stored hash
-        with patch('scraper.services.scraper_service.compute_scrape_hash', return_value='abc123'):
-            result = await scraper_service.smart_scrape()
+        result = await scraper_service.smart_scrape()
 
         assert result['total_checked'] == 1
         assert result['no_change'] == 1

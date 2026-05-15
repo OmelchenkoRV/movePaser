@@ -127,12 +127,14 @@ class SearchResultsPage(BasePage):
                         pass
 
             # Extract status (only present for SOLD STC, UNDER OFFER, etc.)
+            # Uppercased to match the detail-page badge so Phase 1/Phase 2 hashes
+            # stay consistent and SOLD STC properties are not re-scraped needlessly.
             status = None
             status_el = await wrapper.query_selector(self.CARD_STATUS)
             if status_el:
                 status_text = await status_el.inner_text()
                 if status_text and status_text.strip():
-                    status = status_text.strip()
+                    status = status_text.strip().upper()
 
             cards.append((property_id, full_url, price, status))
 

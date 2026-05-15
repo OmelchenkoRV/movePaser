@@ -206,7 +206,6 @@ class ScraperService:
         """
         property_id = prop['property_id']
         url = prop['url']
-        stored_hash = prop['scrape_hash']
 
         print(f"\n[{index}/{total}] Checking: {property_id}")
 
@@ -226,21 +225,15 @@ class ScraperService:
             # Extract details
             data = await self.detail_page.extract_details()
 
-            # Compute hash for change detection
             price = data.get('price', 0)
             status = data.get('status', 'Unknown')
+
+            # Recompute the state hash so Phase 1 can compare cards next cycle.
+            # Whether to write a snapshot is decided by has_changes() inside
+            # insert_property, which compares against the latest snapshot - not
+            # against stored_hash, which Phase 1 overwrites with the card state.
             new_hash = compute_scrape_hash(price, status)
 
-            print(f"  Hash: old={stored_hash}, new={new_hash}")
-
-            # Check if changed
-            # Even if hash matches, force insert if property has never been saved
-            # (Phase 1 sets the hash from the card; Phase 2 must still create the first snapshot)
-            has_snapshot = await self.db.get_property_latest(property_id) is not None
-            if new_hash == stored_hash and has_snapshot:
-                return await self._handle_no_change(property_id, price, status, new_hash)
-
-            # Changed - save to database
             return await self._handle_changed_property(property_id, data, price, status, new_hash)
 
         except Exception as e:
@@ -284,32 +277,6 @@ class ScraperService:
             await self.state_service.mark_failed(property_id, "Save failed")
             return {"errors": True}
 
-    async def _handle_no_change(
-        self,
-        property_id: str,
-        price: int,
-        status: str,
-        new_hash: str
-    ) -> Dict:
-        """
-        Handle property with no changes
-
-        Args:
-            property_id: Property ID
-            price: Property price
-            status: Property status
-            new_hash: Content hash
-
-        Returns:
-            Result dictionary
-        """
-        print("  [NO CHANGE] Skipping full scrape")
-
-        await self.scrapes_service.record_no_change(property_id, price, status)
-        await self.state_service.mark_completed(property_id, new_hash)
-
-        return {"no_change": True}
-
     async def _handle_changed_property(
         self,
         property_id: str,
@@ -319,7 +286,11 @@ class ScraperService:
         new_hash: str
     ) -> Dict:
         """
-        Handle property with changes
+        Persist a scraped property.
+
+        insert_property() runs has_changes() internally and only writes a new
+        snapshot when the data differs from the latest one; otherwise it reports
+        'skipped' and no snapshot is created.
 
         Args:
             property_id: Property ID
@@ -331,22 +302,11 @@ class ScraperService:
         Returns:
             Result dictionary
         """
-        print("  [CHANGED] Saving to database")
+        print("  [CHECK] Saving to database")
 
         success, db_status = await self.db.insert_property(data)
 
-        if success:
-            await self.scrapes_service.record_success(property_id, price, status)
-            await self._queue_images(property_id, data)
-            await self.state_service.mark_completed(property_id, new_hash)
-
-            if db_status == 'inserted':
-                print("  [OK] New snapshot saved")
-                return {"inserted": True}
-            else:
-                print("  [SKIP] No DB changes")
-                return {"skipped": True}
-        else:
+        if not success:
             await self.scrapes_service.record_failure(
                 property_id,
                 price,
@@ -356,6 +316,17 @@ class ScraperService:
             await self.state_service.mark_failed(property_id, "Save failed")
             print("  [ERROR] Database save failed")
             return {"errors": True}
+
+        await self.scrapes_service.record_success(property_id, price, status)
+        await self.state_service.mark_completed(property_id, new_hash)
+
+        if db_status == 'inserted':
+            await self._queue_images(property_id, data)
+            print("  [OK] New snapshot saved")
+            return {"inserted": True}
+
+        print("  [NO CHANGE] Identical to latest snapshot")
+        return {"no_change": True}
 
     async def _handle_error(self, property_id: str, error: str) -> Dict:
         """

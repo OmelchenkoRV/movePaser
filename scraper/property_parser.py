@@ -164,7 +164,8 @@ async def extract_property_details(page, url):  # noqa: C901
         "property_id": url.split("/properties/")[1].split("/")[0],
         "timestamp": datetime.utcnow(),  # Keep as datetime object, not string
         "removed": False,  # Property has data (even if off market)
-        "status": "OFF THE MARKET" if is_off_market else None  # Set status if off the market
+        "status": "OFF THE MARKET" if is_off_market else None,  # Set status if off the market
+        "status_extraction_failed": False
     }
 
     if is_off_market:
@@ -334,9 +335,22 @@ async def extract_property_details(page, url):  # noqa: C901
 
     # 6. Property status (SOLD STC, UNDER OFFER, etc.)
     async def get_status():
-        """Check multiple patterns for property status"""
-        # Try common selectors for small elements first
+        """
+        Detect the property status badge (SOLD STC, UNDER OFFER, etc.).
+
+        Returns (status, extraction_failed):
+          (text, False)  badge found
+          (None, False)  page scanned, no badge - genuine active listing
+          (None, True)   page could not be scanned - extraction error
+
+        The failed flag lets has_changes() tell a genuine "no badge" apart from
+        a failed scrape, so a badge being removed is detected as a real change.
+        """
+        # ksc_lozenge is the current detail-page status badge; the rest are
+        # legacy fallbacks kept for resilience against markup changes.
         selectors = [
+            'span.ksc_lozenge',
+            'span[data-testid^="property-tag-"]',
             'span[data-test="soldLabel"]',
             'div[data-test="soldLabel"]',
             'span.soldLabel',
@@ -349,6 +363,7 @@ async def extract_property_details(page, url):  # noqa: C901
             '*[data-testid*="status"]',
         ]
 
+        keywords = ['SOLD', 'STC', 'UNDER OFFER', 'LET AGREED', 'RESERVED']
         for selector in selectors:
             try:
                 elements = await page.query_selector_all(selector)
@@ -357,34 +372,41 @@ async def extract_property_details(page, url):  # noqa: C901
                     if text and text.strip():
                         text = text.strip()
                         # Only accept short text (< 100 chars) to avoid capturing large sections
-                        keywords = ['SOLD', 'STC', 'UNDER OFFER', 'LET AGREED', 'RESERVED']
                         if len(text) < 100 and any(keyword in text.upper() for keyword in keywords):
                             print(f"[DEBUG] Found status '{text}' with selector: {selector}")
-                            return text
+                            return text.upper(), False
             except Exception:
                 continue
 
-        # If not found, search all small text elements
+        # Fallback: scan all small text elements for an exact status match.
         try:
             all_elements = await page.query_selector_all('span, div, p, h1, h2, h3')
-            for el in all_elements:
-                try:
-                    text = await el.inner_text()
-                    if text:
-                        text = text.strip()
-                        # Look for exact matches of status keywords in short text
-                        if len(text) <= 50:  # Only check small elements
-                            if text.upper() in ['SOLD STC', 'SOLD', 'UNDER OFFER', 'LET AGREED', 'RESERVED', 'SSTC']:
-                                print(f"[DEBUG] Found exact status match: {text}")
-                                return text
-                except Exception:
-                    continue
-        except Exception:
-            pass
+        except Exception as e:
+            # The page could not be scanned - report failure rather than
+            # claiming "no badge", which would look like a badge removal.
+            print(f"[WARNING] Status scan failed: {e}")
+            return None, True
 
-        return None
+        for el in all_elements:
+            try:
+                text = await el.inner_text()
+                if text:
+                    text = text.strip()
+                    # Look for exact matches of status keywords in short text
+                    if len(text) <= 50:  # Only check small elements
+                        if text.upper() in ['SOLD STC', 'SOLD', 'UNDER OFFER', 'LET AGREED', 'RESERVED', 'SSTC']:
+                            print(f"[DEBUG] Found exact status match: {text}")
+                            return text.upper(), False
+            except Exception:
+                continue
 
-    data["status"] = await get_status()
+        # Page scanned successfully, no status badge present.
+        return None, False
+
+    # Off-market status is already known; running get_status() would scan for
+    # SOLD/STC keywords, find none, and wrongly overwrite it with None.
+    if not is_off_market:
+        data["status"], data["status_extraction_failed"] = await get_status()
 
     # 7. Bathrooms
     data["bathrooms"] = await get_text([
