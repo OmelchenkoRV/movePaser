@@ -207,6 +207,17 @@ class TestExtractPropertyDetails:
         assert data["removed"] is False
 
     @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_live_page_with_generic_phrase_not_marked_removed(self, mock_cookies):
+        """
+        Regression: a normal property page that contains a removal-shaped
+        phrase in unrelated DOM (cookie banner, save-search prompt, footer)
+        must not be flagged as removed when property details are present.
+        """
+        page = _make_page(body_text="Save the property you're looking for to your shortlist")
+        data = await extract_property_details(page, self.URL)
+        assert data["removed"] is False
+
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
     async def test_address_parsed(self, mock_cookies):
         page = _make_page(address_text="1 Test Road, London, SW1A 2AA")
         data = await extract_property_details(page, self.URL)
