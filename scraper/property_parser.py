@@ -62,32 +62,63 @@ async def extract_property_details(page, url):  # noqa: C901
     # Wait for page to fully load
     await page.wait_for_timeout(2000)
 
+    async def has_property_details():
+        """
+        Authoritative "is this a real property detail page?" check.
+
+        Returns True when Rightmove's own JSON model (window.PAGE_MODEL.
+        propertyData) is populated, or - as a DOM fallback - when the price
+        or address element is present. innerText scans alone are unreliable
+        because removal-shaped phrases also appear in unrelated UI elements
+        (save-search prompts, cookie banners, "similar properties" widgets).
+        """
+        try:
+            has_page_model = await page.evaluate(
+                "() => Boolean(window.PAGE_MODEL"
+                " && window.PAGE_MODEL.propertyData"
+                " && window.PAGE_MODEL.propertyData.id)"
+            )
+            if has_page_model:
+                return True
+        except Exception:
+            pass
+
+        # DOM fallback - current and legacy selectors used elsewhere by the parser
+        for selector in (
+            'div[data-testid="primaryPrice"]',
+            'div[data-testid="price"]',
+            'h1[data-testid="address"]',
+            'h1[itemprop="streetAddress"]',
+        ):
+            try:
+                if await page.query_selector(selector) is not None:
+                    return True
+            except Exception:
+                continue
+        return False
+
     # Check if property is "OFF THE MARKET" (has banner but details still present)
     async def check_if_off_market():
         """
-        Detect if property is "OFF THE MARKET" - has removal banner but details intact
-        Returns True if off the market, False otherwise
+        Detect if property is "OFF THE MARKET" - removal banner shown but
+        property details are still on the page.
+
+        Returns True only when both a removal banner is detected AND the
+        page exposes real property details (PAGE_MODEL or current selectors).
         """
         try:
-            # Check for specific "off the market" indicators
             page_text = await page.evaluate("() => document.body.innerText")
             page_text_lower = page_text.lower()
 
-            # Check for banner/alert about removal
-            has_removal_banner = any(phrase in page_text_lower for phrase in [
+            has_removal_banner = any(phrase in page_text_lower for phrase in (
                 "property has been removed by the agent",
                 "removed by the agent",
-                "off the market"
-            ])
+                "off the market",
+            ))
 
-            if has_removal_banner:
-                # Check if property details are still present (indicates OFF THE MARKET, not fully removed)
-                has_price = await page.query_selector('[data-testid="price"]') is not None
-                has_address = await page.query_selector('[data-testid="address-label"]') is not None
-
-                if has_price or has_address:
-                    print("[OFF THE MARKET] Property has removal banner but details present")
-                    return True
+            if has_removal_banner and await has_property_details():
+                print("[OFF THE MARKET] Property has removal banner but details present")
+                return True
 
             return False
         except Exception as e:
@@ -97,31 +128,34 @@ async def extract_property_details(page, url):  # noqa: C901
     # Check if property has been completely removed (no details available)
     async def check_if_removed():
         """
-        Detect if property was completely removed (no details available)
-        Returns True if property is removed, False otherwise
+        Detect if property was completely removed (no details on the page).
+
+        Authoritative signal first: if real property data is present, the
+        page is NOT removed - regardless of any removal-shaped text elsewhere
+        in the DOM. Only when no property data is found do we fall back to
+        scanning for removal phrases.
         """
         try:
-            # Get page text content
-            page_text = await page.evaluate("() => document.body.innerText")
+            if await has_property_details():
+                return False
 
-            # Check for common removal messages
-            removal_phrases = [
+            page_text = await page.evaluate("() => document.body.innerText")
+            page_text_lower = page_text.lower()
+
+            # Specific Rightmove removal/error wording only. Generic phrases
+            # (e.g. "property you're looking for") were dropped because they
+            # appear in unrelated UI on live property pages.
+            removal_phrases = (
                 "property has been removed by the agent",
                 "removed by the agent",
                 "couldn't find the property",
                 "removed the details",
-                "property you're looking for",
                 "agent marketing the property has removed",
-                "link you have used is incorrect"
-            ]
+                "link you have used is incorrect",
+            )
 
-            page_text_lower = page_text.lower()
             for phrase in removal_phrases:
                 if phrase in page_text_lower:
-                    # Check if this is actually OFF THE MARKET (details still present)
-                    if await check_if_off_market():
-                        return False  # Not fully removed, just off market
-
                     print(f"[REMOVED] Property appears to be removed - found phrase: '{phrase}'")
                     return True
 
