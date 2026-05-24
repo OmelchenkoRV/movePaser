@@ -78,6 +78,7 @@ def _make_page(
     description=None,
     qualifier=None,
     elements=None,
+    has_new_page_model=False,
 ):
     """Build an AsyncMock Playwright page for extract_property_details tests."""
     page = AsyncMock()
@@ -86,14 +87,21 @@ def _make_page(
     page.wait_for_load_state = AsyncMock()
     page.frames = []
 
-    # page.evaluate – used for body text, coordinates, qualifier
+    # page.evaluate – used for body text, coordinates, qualifier, __PAGE_MODEL
+    # Order matters: more specific patterns (location, displayPriceQualifier)
+    # must be matched before the broader __PAGE_MODEL probe used by
+    # has_property_details(), because the coordinate script mentions both.
     async def evaluate(script, *args):
+        if "innerText.length" in script:
+            return len(body_text)
         if "innerText" in script:
             return body_text
         if "PAGE_MODEL" in script and "location" in script:
             return coords
         if "PAGE_MODEL" in script and "displayPriceQualifier" in script:
             return qualifier
+        if "__PAGE_MODEL" in script:
+            return has_new_page_model
         return None
 
     page.evaluate = AsyncMock(side_effect=evaluate)
@@ -214,6 +222,44 @@ class TestExtractPropertyDetails:
         must not be flagged as removed when property details are present.
         """
         page = _make_page(body_text="Save the property you're looking for to your shortlist")
+        data = await extract_property_details(page, self.URL)
+        assert data["removed"] is False
+
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_new_page_model_rescues_page_with_removal_phrase(self, mock_cookies):
+        """
+        Regression: Rightmove now serves the packed window.__PAGE_MODEL.data
+        instead of the legacy window.PAGE_MODEL. A page that exposes the new
+        format must be recognised as live even when (a) the legacy model is
+        absent, (b) every DOM selector misses, and (c) body text contains a
+        real removal phrase elsewhere on the page.
+        """
+        page = _make_page(
+            body_text="property has been removed by the agent",
+            has_new_page_model=True,
+        )
+        # Strip every DOM signal so only __PAGE_MODEL.data can save it
+        async def query_selector(selector):
+            return None
+        page.query_selector = AsyncMock(side_effect=query_selector)
+
+        data = await extract_property_details(page, self.URL)
+        assert data["removed"] is False
+
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_long_body_text_overrides_removal_phrase(self, mock_cookies):
+        """
+        Final safety net: when neither PAGE_MODEL nor any known selectors
+        are detected, a page whose body innerText is substantial (>3000 chars)
+        is treated as live, not removed. Guards against future selector
+        renames that would otherwise re-introduce false positives.
+        """
+        long_text = ("x" * 5000) + " property has been removed by the agent"
+        page = _make_page(body_text=long_text)
+        async def query_selector(selector):
+            return None
+        page.query_selector = AsyncMock(side_effect=query_selector)
+
         data = await extract_property_details(page, self.URL)
         assert data["removed"] is False
 
