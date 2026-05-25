@@ -194,6 +194,50 @@ async def extract_property_details(page, url):  # noqa: C901
 
     # If property is completely removed (no details), return special data dict with removed flag
     if await check_if_removed():
+        # === TEMPORARY DIAGNOSTIC (remove after the SOLD-STC false-positive
+        # investigation is resolved). Captures what the scraper actually
+        # received for any page that gets flagged as removed, so we can
+        # compare it against what a live browser sees.
+        try:
+            property_id_for_log = url.split("/properties/")[1].split("/")[0]
+            signals = await page.evaluate("""
+                () => {
+                    const r = { url: location.href, title: document.title };
+                    try {
+                        if (window.__PAGE_MODEL && window.__PAGE_MODEL.data) {
+                            const data = JSON.parse(window.__PAGE_MODEL.data);
+                            r.newPMDataLength = Array.isArray(data) ? data.length : null;
+                        } else {
+                            r.newPMDataLength = null;
+                        }
+                    } catch (e) { r.newPMDataLength = 'parse-error'; }
+                    r.hasOldPM         = typeof window.PAGE_MODEL !== 'undefined';
+                    r.hasPrimaryPrice  = !!document.querySelector('div[data-testid="primaryPrice"]');
+                    r.hasOldPrice      = !!document.querySelector('div[data-testid="price"]');
+                    r.hasStreetAddress = !!document.querySelector('h1[itemprop="streetAddress"]');
+                    r.hasAddressTestid = !!document.querySelector('h1[data-testid="address"]');
+                    r.hasLozenge       = !!document.querySelector('span.ksc_lozenge');
+                    r.bodyTextLength   = document.body.innerText.length;
+                    r.bodyTextHead     = document.body.innerText.slice(0, 500);
+                    return r;
+                }
+            """)
+            print(f"[REMOVED-DEBUG] property_id={property_id_for_log} signals={signals}")
+
+            import os
+            from datetime import datetime as _dt
+            debug_dir = os.path.join(os.path.dirname(__file__), 'debug_html')
+            os.makedirs(debug_dir, exist_ok=True)
+            stamp = _dt.utcnow().strftime('%Y%m%dT%H%M%S')
+            debug_path = os.path.join(debug_dir, f"{property_id_for_log}_{stamp}.html")
+            html = await page.content()
+            with open(debug_path, 'w', encoding='utf-8') as f:
+                f.write(html)
+            print(f"[REMOVED-DEBUG] HTML dumped to {debug_path}")
+        except Exception as _dbg_e:
+            print(f"[REMOVED-DEBUG] Failed to capture diagnostic: {_dbg_e}")
+        # === END TEMPORARY DIAGNOSTIC
+
         print(f"[REMOVED] Property has been removed by agent: {url}")
         return {
             "url": url,
