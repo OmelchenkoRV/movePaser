@@ -4,6 +4,7 @@ Property Detail Page - Encapsulates individual property page structure
 from typing import Dict, Optional
 from scraper.pages.base_page import BasePage
 from scraper.property_parser import extract_property_details
+from scraper.utils_pom.page_signals import has_property_details
 
 
 class PropertyDetailPage(BasePage):
@@ -12,14 +13,21 @@ class PropertyDetailPage(BasePage):
     Encapsulates selectors and extraction logic
     """
 
-    # Selectors
-    PRICE_SELECTOR = '[data-testid="price"]'
-    ADDRESS_SELECTOR = '[data-testid="address-label"]'
-    REMOVED_BANNER_PHRASES = [
+    # Specific Rightmove removal wording. "off the market" is deliberately
+    # excluded - it appears in unrelated UI on live property pages and is
+    # only a meaningful signal alongside the property-details check below.
+    REMOVED_PHRASES = (
         "property has been removed by the agent",
         "removed by the agent",
-        "off the market"
-    ]
+        "couldn't find the property",
+        "removed the details",
+        "agent marketing the property has removed",
+        "link you have used is incorrect",
+    )
+
+    # Off-market also includes the "off the market" wording, but it only
+    # counts as off-market when the page still exposes property details.
+    OFF_MARKET_PHRASES = REMOVED_PHRASES + ("off the market",)
 
     def __init__(self, page):
         """
@@ -44,51 +52,36 @@ class PropertyDetailPage(BasePage):
 
     async def is_removed(self) -> bool:
         """
-        Check if property has been completely removed (no details available)
+        Check if property has been completely removed (no details available).
 
-        Returns:
-            True if property is completely gone, False otherwise
+        Authoritative signal first: if real property data is present on the
+        page, it is not removed - regardless of any removal-shaped text
+        elsewhere in the DOM (cookie banners, save-search prompts, footer
+        copy, etc.). Only when no property data is detected do we fall back
+        to scanning for specific Rightmove removal phrases.
         """
-        page_text = await self.evaluate("() => document.body.innerText")
-        page_text_lower = page_text.lower()
-
-        has_removal_banner = any(
-            phrase in page_text_lower
-            for phrase in self.REMOVED_BANNER_PHRASES
-        )
-
-        if not has_removal_banner:
+        if await has_property_details(self.page):
             return False
 
-        # Check if details still exist (OFF THE MARKET vs completely removed)
-        has_price = await self.query_selector(self.PRICE_SELECTOR) is not None
-        has_address = await self.query_selector(self.ADDRESS_SELECTOR) is not None
-
-        # If has banner but NO details, it's completely removed
-        return not (has_price or has_address)
+        page_text = await self.evaluate("() => document.body.innerText")
+        page_text_lower = page_text.lower()
+        return any(phrase in page_text_lower for phrase in self.REMOVED_PHRASES)
 
     async def is_off_market(self) -> bool:
         """
-        Check if property is OFF THE MARKET (has banner but details present)
-
-        Returns:
-            True if off market but scrapable, False otherwise
+        Check if property is OFF THE MARKET (removal banner shown but
+        property details are still on the page).
         """
         page_text = await self.evaluate("() => document.body.innerText")
         page_text_lower = page_text.lower()
 
-        has_removal_banner = any(
-            phrase in page_text_lower
-            for phrase in self.REMOVED_BANNER_PHRASES
+        has_banner = any(
+            phrase in page_text_lower for phrase in self.OFF_MARKET_PHRASES
         )
+        if not has_banner:
+            return False
 
-        if has_removal_banner:
-            # Check if details still present
-            has_price = await self.query_selector(self.PRICE_SELECTOR) is not None
-            has_address = await self.query_selector(self.ADDRESS_SELECTOR) is not None
-            return has_price or has_address
-
-        return False
+        return await has_property_details(self.page)
 
     async def extract_details(self) -> Dict:
         """
