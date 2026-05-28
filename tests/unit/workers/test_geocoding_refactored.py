@@ -91,6 +91,21 @@ class TestGeocodingResult:
         )
         assert result.county == 'Berkshire'  # Mapped from Reading
 
+    def test_county_treats_pseudo_admin_county_as_missing(self):
+        """
+        Postcodes.io returns "(pseudo) England (UA/MD/LB)" in
+        admin_county for postcodes inside unitary authorities (e.g.
+        Wokingham/RG5). That placeholder must not leak into the display
+        address - the UNITARY_TO_CEREMONIAL_COUNTY mapping must prevail.
+        """
+        result = GeocodingResult(
+            postcode='RG5 3BX',
+            admin_county='(pseudo) England (UA/MD/LB)',
+            admin_district='Wokingham',
+            admin_ward='Bulmershe & Coronation'
+        )
+        assert result.county == 'Berkshire'
+
     def test_county_fallback_to_district(self):
         """Test county property falls back to admin_district"""
         result = GeocodingResult(
