@@ -33,8 +33,13 @@ class GeocodingResult:
             - admin_county if available (traditional counties)
             - Mapped ceremonial county if admin_district is a unitary authority
             - admin_district as fallback
+         Postcodes.io returns placeholder strings like "(pseudo) England
+          (UA/MD/LB)" in admin_county for the postcodes that sit inside a unitary
+          authority, metropolitan district, or London borough. Treat those as
+          missing so the UNITARY_TO_CEREMONIAL_COUNTY mapping below kicks in
+          instead of bleeding the placeholder into the display address.
         """
-        if self.admin_county:
+        if self.admin_county and "(pseudo)" not in self.admin_county.lower():
             return self.admin_county
 
         if self.admin_district and self.admin_district in UNITARY_TO_CEREMONIAL_COUNTY:
