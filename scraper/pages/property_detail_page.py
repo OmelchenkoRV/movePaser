@@ -13,9 +13,9 @@ class PropertyDetailPage(BasePage):
     Encapsulates selectors and extraction logic
     """
 
-    # Specific Rightmove removal wording. "off the market" is deliberately
-    # excluded - it appears in unrelated UI on live property pages and is
-    # only a meaningful signal alongside the property-details check below.
+    # Specific Rightmove removal wording. Generic phrases such as
+    # "off the market" or "property you're looking for" are deliberately
+    # excluded - they appear in unrelated UI on live property pages.
     REMOVED_PHRASES = (
         "property has been removed by the agent",
         "removed by the agent",
@@ -24,10 +24,6 @@ class PropertyDetailPage(BasePage):
         "agent marketing the property has removed",
         "link you have used is incorrect",
     )
-
-    # Off-market also includes the "off the market" wording, but it only
-    # counts as off-market when the page still exposes property details.
-    OFF_MARKET_PHRASES = REMOVED_PHRASES + ("off the market",)
 
     def __init__(self, page):
         """
@@ -66,22 +62,6 @@ class PropertyDetailPage(BasePage):
         page_text = await self.evaluate("() => document.body.innerText")
         page_text_lower = page_text.lower()
         return any(phrase in page_text_lower for phrase in self.REMOVED_PHRASES)
-
-    async def is_off_market(self) -> bool:
-        """
-        Check if property is OFF THE MARKET (removal banner shown but
-        property details are still on the page).
-        """
-        page_text = await self.evaluate("() => document.body.innerText")
-        page_text_lower = page_text.lower()
-
-        has_banner = any(
-            phrase in page_text_lower for phrase in self.OFF_MARKET_PHRASES
-        )
-        if not has_banner:
-            return False
-
-        return await has_property_details(self.page)
 
     async def extract_details(self) -> Dict:
         """

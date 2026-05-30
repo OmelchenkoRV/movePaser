@@ -77,41 +77,15 @@ class TestPropertyDetailPage:
         """
         Regression: "off the market" appearing in body text alone (e.g. in a
         footer, FAQ, or 'similar properties off the market' widget) must
-        NOT mark a live property as removed. This phrase belongs only to
-        OFF_MARKET_PHRASES, not REMOVED_PHRASES.
+        NOT mark a live property as removed. The phrase is no longer in
+        REMOVED_PHRASES because Rightmove no longer surfaces a distinct
+        "off the market" state - any false positive would have been a bug.
         """
         mock_has_details.return_value = False
         detail_page = PropertyDetailPage(mock_page)
         mock_page.evaluate = AsyncMock(return_value="See properties currently off the market")
 
         assert await detail_page.is_removed() is False
-
-    @patch('scraper.pages.property_detail_page.has_property_details', new_callable=AsyncMock)
-    async def test_is_off_market_no_banner(self, mock_has_details, mock_page):
-        """No banner phrase -> not off market."""
-        mock_has_details.return_value = True  # would not matter, banner absent short-circuits
-        detail_page = PropertyDetailPage(mock_page)
-        mock_page.evaluate = AsyncMock(return_value="Normal property text")
-
-        assert await detail_page.is_off_market() is False
-
-    @patch('scraper.pages.property_detail_page.has_property_details', new_callable=AsyncMock)
-    async def test_is_off_market_banner_with_details(self, mock_has_details, mock_page):
-        """Banner phrase present AND page has property details -> off market."""
-        mock_has_details.return_value = True
-        detail_page = PropertyDetailPage(mock_page)
-        mock_page.evaluate = AsyncMock(return_value="off the market")
-
-        assert await detail_page.is_off_market() is True
-
-    @patch('scraper.pages.property_detail_page.has_property_details', new_callable=AsyncMock)
-    async def test_is_off_market_banner_no_details(self, mock_has_details, mock_page):
-        """Banner phrase present but page exposes no property data -> not off market (treat as removed)."""
-        mock_has_details.return_value = False
-        detail_page = PropertyDetailPage(mock_page)
-        mock_page.evaluate = AsyncMock(return_value="off the market")
-
-        assert await detail_page.is_off_market() is False
 
     @patch('scraper.pages.property_detail_page.extract_property_details')
     async def test_extract_details(self, mock_extract, mock_page, sample_property_data):
