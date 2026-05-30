@@ -2,6 +2,7 @@
 Scraper Service - Business logic for scraping workflow
 Orchestrates page objects and managers
 """
+import asyncio
 from typing import Callable, Dict, List, Optional, Tuple
 from scraper.pages.search_results_page import SearchResultsPage
 from scraper.pages.property_detail_page import PropertyDetailPage
@@ -20,6 +21,7 @@ class ScraperService:
     """
 
     PAGE_RECYCLE_INTERVAL = 10  # close and reopen the page every N properties
+    PER_PROPERTY_TIMEOUT_SECONDS = 90  # watchdog: cancel a property scrape after this many seconds
 
     def __init__(
         self,
@@ -170,11 +172,36 @@ class ScraperService:
                 except Exception as recycle_e:
                     print(f"[MEM] Page recycle failed: {recycle_e}")
 
+            property_id = prop['property_id']
             try:
-                result = await self._scrape_property(i, len(properties), prop)
+                result = await asyncio.wait_for(
+                    self._scrape_property(i, len(properties), prop),
+                    timeout=self.PER_PROPERTY_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                # Watchdog: the scrape stalled (e.g. Playwright frame detached,
+                # then waited forever on a selector that will never resolve).
+                # Mark failed so the property gets retried on the next cycle,
+                # then swap in a fresh browser - the current page is poisoned.
+                error_msg = (
+                    f"Scrape timeout (>{self.PER_PROPERTY_TIMEOUT_SECONDS}s) - watchdog"
+                )
+                print(
+                    f"[WATCHDOG] {property_id} exceeded "
+                    f"{self.PER_PROPERTY_TIMEOUT_SECONDS}s, marking failed"
+                )
+                await self.state_service.mark_failed(property_id, error_msg)
+                if self.on_browser_crash:
+                    try:
+                        self.search_page, self.detail_page = await self.on_browser_crash()
+                        print("[WATCHDOG] Browser restarted after timeout")
+                    except Exception as restart_e:
+                        print(f"[WATCHDOG] Browser restart failed: {restart_e}")
+                        break
+                result = {"errors": True}
             except Exception as e:
                 if any(phrase in str(e) for phrase in CRASH_PHRASES) and self.on_browser_crash:
-                    print(f"[CRASH] Browser crash on property {prop['property_id']}, restarting browser...")
+                    print(f"[CRASH] Browser crash on property {property_id}, restarting browser...")
                     try:
                         self.search_page, self.detail_page = await self.on_browser_crash()
                         print("[CRASH] Browser restarted, continuing with next property")

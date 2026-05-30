@@ -1,6 +1,7 @@
 """
 Unit tests for ScraperService
 """
+import asyncio
 import pytest
 from unittest.mock import AsyncMock, patch
 from scraper.services.scraper_service import ScraperService
@@ -323,3 +324,61 @@ class TestScraperService:
 
         # Should record error
         mock_property_scrapes_service.manager.record_scrape.assert_called()
+
+    async def test_smart_scrape_watchdog_cancels_hung_scrape(
+        self,
+        mock_search_results_page,
+        mock_property_detail_page,
+        mock_database,
+        mock_property_state_service,
+        mock_property_scrapes_service,
+    ):
+        """
+        Watchdog: when a property scrape stalls past the timeout
+        (e.g. Playwright frame detached, then waited forever on a selector),
+        the coroutine is cancelled, the property is marked failed with a
+        watchdog message, the browser is restarted, and the loop continues
+        with the property counted as an error.
+        """
+        on_browser_crash = AsyncMock(
+            return_value=(mock_search_results_page, mock_property_detail_page)
+        )
+        service = ScraperService(
+            search_page=mock_search_results_page,
+            detail_page=mock_property_detail_page,
+            db=mock_database,
+            state_service=mock_property_state_service,
+            scrapes_service=mock_property_scrapes_service,
+            on_browser_crash=on_browser_crash,
+        )
+        service.PER_PROPERTY_TIMEOUT_SECONDS = 0.05  # tight bound for tests
+
+        # Hang inside _scrape_property by stalling load_property forever.
+        async def hang_forever(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        mock_property_detail_page.load_property = AsyncMock(side_effect=hang_forever)
+
+        property_state = {
+            'property_id': 'stuck_prop',
+            'url': 'https://test.url',
+            'scrape_hash': 'h',
+        }
+        mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
+            return_value=[property_state]
+        )
+        mock_property_state_service.manager.claim_property = AsyncMock(return_value=True)
+
+        result = await service.smart_scrape()
+
+        assert result['total_checked'] == 1
+        assert result['errors'] == 1
+
+        # mark_failed called for the stuck property with a watchdog-flavoured error
+        mock_property_state_service.manager.mark_failed.assert_called()
+        args, kwargs = mock_property_state_service.manager.mark_failed.call_args
+        assert args[0] == 'stuck_prop'
+        assert 'watchdog' in args[1].lower()
+
+        # Browser was restarted after the timeout because the page is poisoned
+        on_browser_crash.assert_called_once()
