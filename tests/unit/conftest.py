@@ -198,7 +198,6 @@ def mock_property_detail_page(mock_page):
     page = PropertyDetailPage(mock_page)
     page.load_property = AsyncMock()
     page.is_removed = AsyncMock(return_value=False)
-    page.is_off_market = AsyncMock(return_value=False)
     page.extract_details = AsyncMock()
     page.get_price = AsyncMock(return_value=350000)
     page.get_status = AsyncMock(return_value='For Sale')

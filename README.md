@@ -5,7 +5,7 @@
 ![python](https://img.shields.io/badge/python-3.12-blue)
 ![postgres](https://img.shields.io/badge/postgres-15-336791)
 ![playwright](https://img.shields.io/badge/playwright-chromium-2eaa4a)
-![tests](https://img.shields.io/badge/tests-450%20unit-success)
+![tests](https://img.shields.io/badge/tests-440%20unit-success)
 ![ci](https://img.shields.io/badge/ci-github%20actions-2088ff)
 
 The system scrapes configurable Rightmove search URLs, normalises property data into a hierarchical geographic schema, only writes a snapshot when something actually changed, geocodes addresses to enrich partial postcodes, and emails interested users when a property they're watching changes. It runs unattended via a built-in PostgreSQL cron-style scheduler, ships to an IONOS VPS over GitHub Actions, and survives Playwright/browser crashes mid-batch.
@@ -18,7 +18,7 @@ The system scrapes configurable Rightmove search URLs, normalises property data 
 - **Two-phase hash-based scraping** — Phase 1 discovers URLs and hashes each search-result card; Phase 2 only fetches detail pages whose card hash changed. Cuts detail-page traffic by ~10× and keeps the scraper polite.
 - **Immutable snapshot history** — the `properties` table is append-only. A new row is written only when meaningful fields differ from the latest snapshot, giving a full audit trail of price drops, status changes, and re-listings.
 - **Hierarchical places, recursive-CTE friendly** — county → town → locality → postcode in one self-referential table, backfilled from coordinates via Postcodes.io. Geographic queries are clean.
-- **450 unit tests, PR-gated CI, self-gated deploy** — GitHub Actions runs lint + unit + integration on every PR; the production deploy workflow has its own unit-test gate before SSH-deploying via Docker Compose. E2E runs nightly on schedule, not on every PR, to keep Actions minutes under control on the free plan.
+- **440 unit tests, PR-gated CI, self-gated deploy** — GitHub Actions runs lint + unit + integration on every PR; the production deploy workflow has its own unit-test gate before SSH-deploying via Docker Compose. E2E runs nightly on schedule, not on every PR, to keep Actions minutes under control on the free plan.
 
 ---
 
@@ -132,7 +132,7 @@ Removed-detection short-circuits to "not removed" the moment any of those say "l
 
 ## Quality & CI/CD
 
-- **450 unit tests** in `tests/unit/`, pytest + pytest-asyncio, deterministic mocks.
+- **440 unit tests** in `tests/unit/`, pytest + pytest-asyncio, deterministic mocks.
 - **Integration tests** spin up Postgres in-job and exercise the real DB layer.
 - **E2E** runs Playwright against a sandbox URL — nightly, not per-PR.
 - **CI** (`.github/workflows/ci.yml`): every PR runs `Linting`, `Unit Tests`, `Integration Tests`. Concurrency cancels superseded runs; `paths-ignore` skips docs/markdown changes.
@@ -154,7 +154,7 @@ Tests:
 
 ```bash
 pip install -r requirements-test.txt
-pytest tests/unit/ -q                       # 450 unit tests, ~5s
+pytest tests/unit/ -q                       # 440 unit tests, ~5s
 pytest tests/integration/ -q                # requires Postgres
 ```
 

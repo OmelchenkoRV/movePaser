@@ -1,6 +1,5 @@
 from datetime import datetime, timedelta
 from scraper.utils import accept_cookies
-from scraper.utils_pom.page_signals import has_property_details
 import re
 
 
@@ -63,157 +62,18 @@ async def extract_property_details(page, url):  # noqa: C901
     # Wait for page to fully load
     await page.wait_for_timeout(2000)
 
-    # Check if property is "OFF THE MARKET" (has banner but details still present)
-    async def check_if_off_market():
-        """
-        Detect if property is "OFF THE MARKET" - removal banner shown but
-        property details are still on the page.
-
-        Returns True only when both a removal banner is detected AND the
-        page exposes real property details (PAGE_MODEL or current selectors).
-        """
-        try:
-            page_text = await page.evaluate("() => document.body.innerText")
-            page_text_lower = page_text.lower()
-
-            has_removal_banner = any(phrase in page_text_lower for phrase in (
-                "property has been removed by the agent",
-                "removed by the agent",
-                "off the market",
-            ))
-
-            if has_removal_banner and await has_property_details(page):
-                print("[OFF THE MARKET] Property has removal banner but details present")
-                return True
-
-            return False
-        except Exception as e:
-            print(f"[WARNING] Error checking if property is off the market: {e}")
-            return False
-
-    # Check if property has been completely removed (no details available)
-    async def check_if_removed():
-        """
-        Detect if property was completely removed (no details on the page).
-
-        Authoritative signal first: if real property data is present, the
-        page is NOT removed - regardless of any removal-shaped text elsewhere
-        in the DOM. Only when no property data is found do we fall back to
-        scanning for removal phrases.
-        """
-        try:
-            if await has_property_details(page):
-                return False
-
-            page_text = await page.evaluate("() => document.body.innerText")
-            page_text_lower = page_text.lower()
-
-            # Specific Rightmove removal/error wording only. Generic phrases
-            # (e.g. "property you're looking for") were dropped because they
-            # appear in unrelated UI on live property pages.
-            removal_phrases = (
-                "property has been removed by the agent",
-                "removed by the agent",
-                "couldn't find the property",
-                "removed the details",
-                "agent marketing the property has removed",
-                "link you have used is incorrect",
-            )
-
-            for phrase in removal_phrases:
-                if phrase in page_text_lower:
-                    print(f"[REMOVED] Property appears to be removed - found phrase: '{phrase}'")
-                    return True
-
-            return False
-        except Exception as e:
-            print(f"[WARNING] Error checking if property is removed: {e}")
-            return False
-
-    # Track if property is off the market
-    is_off_market = await check_if_off_market()
-
-    # If property is completely removed (no details), return special data dict with removed flag
-    if await check_if_removed():
-        # === TEMPORARY DIAGNOSTIC (remove after the SOLD-STC false-positive
-        # investigation is resolved). Captures what the scraper actually
-        # received for any page that gets flagged as removed, so we can
-        # compare it against what a live browser sees.
-        try:
-            property_id_for_log = url.split("/properties/")[1].split("/")[0]
-            signals = await page.evaluate("""
-                () => {
-                    const r = { url: location.href, title: document.title };
-                    try {
-                        if (window.__PAGE_MODEL && window.__PAGE_MODEL.data) {
-                            const data = JSON.parse(window.__PAGE_MODEL.data);
-                            r.newPMDataLength = Array.isArray(data) ? data.length : null;
-                        } else {
-                            r.newPMDataLength = null;
-                        }
-                    } catch (e) { r.newPMDataLength = 'parse-error'; }
-                    r.hasOldPM         = typeof window.PAGE_MODEL !== 'undefined';
-                    r.hasPrimaryPrice  = !!document.querySelector('div[data-testid="primaryPrice"]');
-                    r.hasOldPrice      = !!document.querySelector('div[data-testid="price"]');
-                    r.hasStreetAddress = !!document.querySelector('h1[itemprop="streetAddress"]');
-                    r.hasAddressTestid = !!document.querySelector('h1[data-testid="address"]');
-                    r.hasLozenge       = !!document.querySelector('span.ksc_lozenge');
-                    r.bodyTextLength   = document.body.innerText.length;
-                    r.bodyTextHead     = document.body.innerText.slice(0, 500);
-                    return r;
-                }
-            """)
-            print(f"[REMOVED-DEBUG] property_id={property_id_for_log} signals={signals}")
-
-            import os
-            from datetime import datetime as _dt
-            debug_dir = os.path.join(os.path.dirname(__file__), 'debug_html')
-            os.makedirs(debug_dir, exist_ok=True)
-            stamp = _dt.utcnow().strftime('%Y%m%dT%H%M%S')
-            debug_path = os.path.join(debug_dir, f"{property_id_for_log}_{stamp}.html")
-            html = await page.content()
-            with open(debug_path, 'w', encoding='utf-8') as f:
-                f.write(html)
-            print(f"[REMOVED-DEBUG] HTML dumped to {debug_path}")
-        except Exception as _dbg_e:
-            print(f"[REMOVED-DEBUG] Failed to capture diagnostic: {_dbg_e}")
-        # === END TEMPORARY DIAGNOSTIC
-
-        print(f"[REMOVED] Property has been removed by agent: {url}")
-        return {
-            "url": url,
-            "property_id": url.split("/properties/")[1].split("/")[0],
-            "timestamp": datetime.utcnow(),
-            "removed": True,  # Flag to indicate property was removed
-            "status": "removed",  # Status for database
-            "description": "This property has been removed by the agent.",  # Tracking message
-            "price": None,
-            "full_address": None,
-            "address_parts": {"line1": None, "postcode": None},
-            "coordinates": {"latitude": None, "longitude": None},
-            "bedrooms": None,
-            "bathrooms": None,
-            "property_type": None,
-            "price_qualifier": None,
-            "added_on": None,
-            "reduced_on": None,
-            "size": None,
-            "tenure": None,
-            "council_tax_band": None,
-            "images": {"count": 0, "full": []}
-        }
+    # Removed detection lives in PropertyDetailPage.is_removed() and is
+    # called by ScraperService before extract_details(). If we got here,
+    # the page is a live listing - just extract.
 
     data = {
         "url": url,
         "property_id": url.split("/properties/")[1].split("/")[0],
         "timestamp": datetime.utcnow(),  # Keep as datetime object, not string
-        "removed": False,  # Property has data (even if off market)
-        "status": "OFF THE MARKET" if is_off_market else None,  # Set status if off the market
+        "removed": False,
+        "status": None,
         "status_extraction_failed": False
     }
-
-    if is_off_market:
-        print(f"[OFF THE MARKET] Property {data['property_id']} is off the market but has details - will continue monitoring")
 
     async def get_text(selectors_list):
         """Try multiple selectors and return the first match"""
@@ -447,10 +307,7 @@ async def extract_property_details(page, url):  # noqa: C901
         # Page scanned successfully, no status badge present.
         return None, False
 
-    # Off-market status is already known; running get_status() would scan for
-    # SOLD/STC keywords, find none, and wrongly overwrite it with None.
-    if not is_off_market:
-        data["status"], data["status_extraction_failed"] = await get_status()
+    data["status"], data["status_extraction_failed"] = await get_status()
 
     # 7. Bathrooms
     data["bathrooms"] = await get_text([

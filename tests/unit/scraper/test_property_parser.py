@@ -139,38 +139,6 @@ def basic_page():
     return _make_page()
 
 
-@pytest.fixture
-def removed_page():
-    """Page where property is fully removed: has removal text but NO price/address data-testid elements."""
-    page = _make_page(body_text="property has been removed by the agent", price_text=None)
-
-    # Override query_selector so data-testid="price" and data-testid="address-label" return None
-    # (property is fully gone), but still return None for everything
-    async def query_selector(selector):
-        return None
-
-    page.query_selector = AsyncMock(side_effect=query_selector)
-    return page
-
-
-@pytest.fixture
-def off_market_page():
-    """Page that has 'off the market' text AND still has price/address elements (details present)."""
-    page = _make_page(body_text="off the market")
-    # price element present for data-testid="price" → check_if_off_market returns True
-    price_el = AsyncMock()
-    price_el.inner_text = AsyncMock(return_value="£300,000")
-
-    async def query_selector(selector):
-        # Return price element for data-testid="price" selector
-        if 'data-testid="price"' in selector or "primaryPrice" in selector:
-            return price_el
-        return None
-
-    page.query_selector = AsyncMock(side_effect=query_selector)
-    return page
-
-
 class TestExtractPropertyDetails:
     URL = "https://www.rightmove.co.uk/properties/123456/something"
 
@@ -199,68 +167,8 @@ class TestExtractPropertyDetails:
         assert data["price"] is None
 
     @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_removed_property_returns_removed_flag(self, mock_cookies, removed_page):
-        data = await extract_property_details(removed_page, self.URL)
-        assert data["removed"] is True
-        assert data["status"] == "removed"
-
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_removed_property_has_null_price(self, mock_cookies, removed_page):
-        data = await extract_property_details(removed_page, self.URL)
-        assert data["price"] is None
-
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
     async def test_normal_property_not_removed(self, mock_cookies, basic_page):
         data = await extract_property_details(basic_page, self.URL)
-        assert data["removed"] is False
-
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_live_page_with_generic_phrase_not_marked_removed(self, mock_cookies):
-        """
-        Regression: a normal property page that contains a removal-shaped
-        phrase in unrelated DOM (cookie banner, save-search prompt, footer)
-        must not be flagged as removed when property details are present.
-        """
-        page = _make_page(body_text="Save the property you're looking for to your shortlist")
-        data = await extract_property_details(page, self.URL)
-        assert data["removed"] is False
-
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_new_page_model_rescues_page_with_removal_phrase(self, mock_cookies):
-        """
-        Regression: Rightmove now serves the packed window.__PAGE_MODEL.data
-        instead of the legacy window.PAGE_MODEL. A page that exposes the new
-        format must be recognised as live even when (a) the legacy model is
-        absent, (b) every DOM selector misses, and (c) body text contains a
-        real removal phrase elsewhere on the page.
-        """
-        page = _make_page(
-            body_text="property has been removed by the agent",
-            has_new_page_model=True,
-        )
-        # Strip every DOM signal so only __PAGE_MODEL.data can save it
-        async def query_selector(selector):
-            return None
-        page.query_selector = AsyncMock(side_effect=query_selector)
-
-        data = await extract_property_details(page, self.URL)
-        assert data["removed"] is False
-
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_long_body_text_overrides_removal_phrase(self, mock_cookies):
-        """
-        Final safety net: when neither PAGE_MODEL nor any known selectors
-        are detected, a page whose body innerText is substantial (>3000 chars)
-        is treated as live, not removed. Guards against future selector
-        renames that would otherwise re-introduce false positives.
-        """
-        long_text = ("x" * 5000) + " property has been removed by the agent"
-        page = _make_page(body_text=long_text)
-        async def query_selector(selector):
-            return None
-        page.query_selector = AsyncMock(side_effect=query_selector)
-
-        data = await extract_property_details(page, self.URL)
         assert data["removed"] is False
 
     @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
@@ -322,12 +230,6 @@ class TestExtractPropertyDetails:
         page.query_selector_all = AsyncMock(side_effect=query_selector_all)
         data = await extract_property_details(page, self.URL)
         assert data["images"]["count"] == 1
-
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_off_market_not_removed(self, mock_cookies, off_market_page):
-        """Off-market property: removed flag is False, property details still scraped."""
-        data = await extract_property_details(off_market_page, self.URL)
-        assert data["removed"] is False
 
     @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
     async def test_price_qualifier_captured(self, mock_cookies):
