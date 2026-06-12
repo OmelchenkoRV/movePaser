@@ -35,12 +35,14 @@ def _make_page(
     address_text=None,
     description_heading_text=None,
     description_page_model_text=None,
+    status_eval_result=None,
 ):
     """Minimal Playwright page mock for extract_property_details.
 
     ``description_heading_text``/``description_page_model_text`` let tests
     stub the heading-based and __PAGE_MODEL description fallbacks; both default
-    to None (fallbacks miss).
+    to None (fallbacks miss). ``status_eval_result`` stubs the scope-aware
+    status lozenge scan; default None means "no lozenge found".
     """
     page = AsyncMock()
     page.goto = AsyncMock()
@@ -49,6 +51,9 @@ def _make_page(
     page.frames = []
 
     async def evaluate(script, *args):
+        # Status scope-aware lozenge scan (recognises the helper name)
+        if "inExcludedSubtree" in script:
+            return status_eval_result
         # Description heading-based fallback (matches <h1-h4>Description</h1>)
         if "querySelectorAll" in script and "h1, h2, h3, h4" in script:
             return description_heading_text
@@ -330,26 +335,17 @@ class TestExtractDetailsDataFields:
 
     @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
     async def test_status_sold_stc_extracted(self, _cookies):
-        status_el = _make_element("SOLD STC")
-        page = _make_page()
-
-        async def qsa(selector):
-            # Return element for the "span, div, p..." catch-all scan
-            return [status_el]
-
-        page.query_selector_all = AsyncMock(side_effect=qsa)
+        page = _make_page(status_eval_result={
+            "text": "SOLD STC", "selector": "span.ksc_lozenge",
+        })
         data = await extract_property_details(page, URL)
         assert data["status"] == "SOLD STC"
 
     @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
     async def test_status_under_offer_extracted(self, _cookies):
-        status_el = _make_element("UNDER OFFER")
-        page = _make_page()
-
-        async def qsa(selector):
-            return [status_el]
-
-        page.query_selector_all = AsyncMock(side_effect=qsa)
+        page = _make_page(status_eval_result={
+            "text": "Under Offer", "selector": "span.ksc_lozenge",
+        })
         data = await extract_property_details(page, URL)
         assert data["status"] == "UNDER OFFER"
 
@@ -432,104 +428,70 @@ class TestExtractDetailsDataFields:
 
 
 class TestStatusFalsePositives:
-    """The status scan must not pick up similar-properties section text."""
+    """The status scan must not pick up similar-properties widget lozenges."""
 
     @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_recently_sold_section_header_is_not_status(self, _cookies):
-        """Section heading 'Recently sold & under offer' must NOT be treated
-        as the property's status, even though it contains 'SOLD' and
-        'UNDER OFFER' substrings."""
-        heading_el = _make_element("Recently sold & under offer - See similar nearby properties")
-        page = _make_page()
-
-        async def qsa(selector):
-            # Simulate that the heading element shows up in every selector
-            # query (worst case for the old broad-selector logic).
-            return [heading_el]
-
-        page.query_selector_all = AsyncMock(side_effect=qsa)
+    async def test_widget_lozenge_excluded(self, _cookies):
+        """When the JS scope-aware scan discards every candidate because each
+        one lives in a similar-properties subtree, get_status must return
+        None - not extraction failure (so change detection doesn't see a
+        phantom badge removal)."""
+        page = _make_page(status_eval_result=None)
         data = await extract_property_details(page, URL)
         assert data["status"] is None
         assert data["status_extraction_failed"] is False
 
     @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_substring_sold_no_longer_matches(self, _cookies):
-        """Free text containing 'sold' as a substring must not be a status."""
-        text_el = _make_element("Recently sold houses in your area")
-        page = _make_page()
-
-        async def qsa(selector):
-            return [text_el]
-
-        page.query_selector_all = AsyncMock(side_effect=qsa)
+    async def test_substring_text_no_longer_matches(self, _cookies):
+        """Even if a non-widget lozenge somehow returns long marketing text
+        like 'Recently sold houses in your area', the Python exact-match
+        filter must reject it."""
+        page = _make_page(status_eval_result={
+            "text": "Recently sold houses in your area",
+            "selector": "span.ksc_lozenge",
+        })
         data = await extract_property_details(page, URL)
         assert data["status"] is None
+        assert data["status_extraction_failed"] is False
 
     @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_substring_under_offer_no_longer_matches(self, _cookies):
-        """Substring 'under offer' inside a longer phrase must not match."""
-        text_el = _make_element("Find homes under offer near you")
-        page = _make_page()
-
-        async def qsa(selector):
-            return [text_el]
-
-        page.query_selector_all = AsyncMock(side_effect=qsa)
-        data = await extract_property_details(page, URL)
-        assert data["status"] is None
-
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_status_lozenge_case_insensitive_exact_match(self, _cookies):
+    async def test_lozenge_case_insensitive_exact_match(self, _cookies):
         """Lozenge text with mixed case still maps to the canonical form."""
-        sold_el = _make_element("Sold STC")
-        page = _make_page()
-
-        async def qsa(selector):
-            if selector == 'span.ksc_lozenge':
-                return [sold_el]
-            return []
-
-        page.query_selector_all = AsyncMock(side_effect=qsa)
+        page = _make_page(status_eval_result={
+            "text": "Sold STC", "selector": "span.ksc_lozenge",
+        })
         data = await extract_property_details(page, URL)
         assert data["status"] == "SOLD STC"
 
     @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_no_badge_active_listing(self, _cookies):
-        """No status elements anywhere -> available listing, not extraction
-        failure (so change detection won't see a phantom badge removal)."""
-        page = _make_page()
-        page.query_selector_all = AsyncMock(return_value=[])
+    async def test_unrelated_lozenge_text_returns_no_badge(self, _cookies):
+        """Lozenge component is sometimes reused for non-status labels
+        (e.g. 'FREEHOLD'). Must NOT be classified as a status badge."""
+        page = _make_page(status_eval_result={
+            "text": "FREEHOLD", "selector": "span.ksc_lozenge",
+        })
         data = await extract_property_details(page, URL)
         assert data["status"] is None
         assert data["status_extraction_failed"] is False
 
     @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_status_only_from_specific_lozenge_selectors(self, _cookies):
-        """The previously-broad selectors (e.g. *[class*="propertyStatus"])
-        must no longer be queried - if they were, the status_el below would
-        leak through. We assert by recording which selectors were used."""
-        called_selectors = []
-        sold_el = _make_element("SOLD STC")
+    async def test_status_scan_used_scope_aware_evaluate(self, _cookies):
+        """Regression guard: the status scan must run as a JS evaluate
+        (scope-aware), not as a flat document-wide selector query that
+        would re-introduce the similar-properties widget false positive."""
+        scripts_seen = []
         page = _make_page()
+        # Wrap the existing evaluate side_effect to record scripts
+        original = page.evaluate.side_effect
 
-        async def qsa(selector):
-            called_selectors.append(selector)
-            return []
+        async def recording_evaluate(script, *args):
+            scripts_seen.append(script)
+            return await original(script, *args)
 
-        page.query_selector_all = AsyncMock(side_effect=qsa)
+        page.evaluate = AsyncMock(side_effect=recording_evaluate)
         await extract_property_details(page, URL)
-        # The dropped selectors must not appear.
-        forbidden = {
-            'span[class*="sold"]',
-            'div[class*="sold"]',
-            'span[class*="STC"]',
-            'div[class*="STC"]',
-            '*[class*="propertyStatus"]',
-            '*[data-testid*="status"]',
-            'span, div, p, h1, h2, h3',
-        }
-        assert not (set(called_selectors) & forbidden), (
-            f"Broad selectors must be removed; saw: {set(called_selectors) & forbidden}"
+        assert any("inExcludedSubtree" in s for s in scripts_seen), (
+            "Status scan must use the scope-aware JS helper"
         )
 
 

@@ -327,29 +327,16 @@ async def extract_property_details(page, url):  # noqa: C901
           (None, False)  page scanned, no badge - genuine active listing
           (None, True)   page could not be scanned - extraction error
 
-        Only matches on specific lozenge selectors and only accepts exact
-        status phrases. Broad selectors (span[class*="sold"], *[class*=
-        "propertyStatus"], *[data-testid*="status"]) and substring keyword
-        matches used to capture the "Recently sold & under offer - See
-        similar nearby properties" widget heading, producing false-positive
-        SOLD STC / UNDER OFFER notifications - so they are removed. There
-        is also no body-wide fallback scan: the similar-properties section
-        renders its own per-card lozenges, which an exact-match fallback
-        would still pick up.
+        Rightmove renders genuine `Sold STC` / `Under Offer` lozenges inside
+        the "Recently sold & under offer - See similar nearby properties"
+        widget for OTHER listings. A plain document-wide selector scan would
+        pick up those lozenges and attribute them to this property - this is
+        exactly the regression that produced false-positive emails for
+        properties 89628750 and 89626386. So the scan is run inside JS where
+        we can walk each candidate's ancestors and discard any lozenge that
+        lives in a similar-properties / recently-sold / nearby-sold subtree.
         """
-        # ksc_lozenge is the current detail-page status badge; the rest are
-        # legacy fallbacks kept for resilience against markup changes.
-        selectors = [
-            'span.ksc_lozenge',
-            'span[data-testid^="property-tag-"]',
-            'span[data-test="soldLabel"]',
-            'div[data-test="soldLabel"]',
-            'span.soldLabel',
-            'div.soldLabel',
-        ]
-
-        # Exact-match only. Substring matching is what let "Recently sold &
-        # under offer..." get classified as SOLD/UNDER OFFER.
+        # The exact phrases we accept as a status badge for the main listing.
         valid_statuses = {
             'SOLD STC', 'SOLD', 'SSTC',
             'UNDER OFFER',
@@ -357,23 +344,76 @@ async def extract_property_details(page, url):  # noqa: C901
             'RESERVED',
         }
 
+        # JS scope-aware lozenge scan. Returns the first lozenge that is NOT
+        # nested inside a similar-properties / recently-sold widget.
+        script = r"""
+            () => {
+                const SELECTORS = [
+                    'span.ksc_lozenge',
+                    'span[data-testid^="property-tag-"]',
+                    'span[data-test="soldLabel"]',
+                    'div[data-test="soldLabel"]',
+                    'span.soldLabel',
+                    'div.soldLabel'
+                ];
+                const EXCLUDE_TEXT_PATTERNS = [
+                    /recently sold/i,
+                    /similar (nearby|properties|listings)/i,
+                    /similar nearby/i,
+                    /sold prices/i,
+                    /nearby sold/i,
+                    /you may also like/i,
+                    /properties you might also like/i
+                ];
+                const EXCLUDE_ATTR_PATTERNS = [
+                    /nearbysold/i,
+                    /similarprop/i,
+                    /soldprices/i,
+                    /similar[-_]?(nearby|properties|listing)/i,
+                    /recentlysold/i,
+                    /related[-_]?listings/i,
+                    /nearby[-_]?sold/i
+                ];
+                function inExcludedSubtree(el) {
+                    let cur = el.parentElement;
+                    let depth = 0;
+                    while (cur && depth < 20) {
+                        const cls = (cur.className && cur.className.toString) ? cur.className.toString() : '';
+                        const id = cur.id || '';
+                        const testid = (cur.getAttribute && cur.getAttribute('data-testid')) || '';
+                        const blob = cls + ' ' + id + ' ' + testid;
+                        for (const pat of EXCLUDE_ATTR_PATTERNS) {
+                            if (pat.test(blob)) return true;
+                        }
+                        const tag = cur.tagName ? cur.tagName.toLowerCase() : '';
+                        if (tag === 'section' || tag === 'aside') {
+                            const heading = cur.querySelector('h1, h2, h3, h4');
+                            if (heading) {
+                                const headingText = (heading.textContent || '').trim();
+                                for (const pat of EXCLUDE_TEXT_PATTERNS) {
+                                    if (pat.test(headingText)) return true;
+                                }
+                            }
+                        }
+                        cur = cur.parentElement;
+                        depth++;
+                    }
+                    return false;
+                }
+                for (const sel of SELECTORS) {
+                    const candidates = document.querySelectorAll(sel);
+                    for (const el of candidates) {
+                        if (inExcludedSubtree(el)) continue;
+                        const text = (el.innerText || el.textContent || '').trim();
+                        if (text) return { text: text, selector: sel };
+                    }
+                }
+                return null;
+            }
+        """
+
         try:
-            for selector in selectors:
-                try:
-                    elements = await page.query_selector_all(selector)
-                except Exception:
-                    continue
-                for el in elements:
-                    try:
-                        text = await el.inner_text()
-                    except Exception:
-                        continue
-                    if not text:
-                        continue
-                    normalized = text.strip().upper()
-                    if normalized in valid_statuses:
-                        print(f"[DEBUG] Found status '{normalized}' with selector: {selector}")
-                        return normalized, False
+            result = await page.evaluate(script)
         except Exception as e:
             # The page itself could not be scanned (e.g. browser crashed) -
             # report failure rather than claiming "no badge", which would
@@ -381,7 +421,21 @@ async def extract_property_details(page, url):  # noqa: C901
             print(f"[WARNING] Status scan failed: {e}")
             return None, True
 
-        # Page scanned successfully, no status badge present.
+        if not result:
+            return None, False
+
+        text = (result.get('text') or '').strip()
+        if not text:
+            return None, False
+
+        normalized = text.upper()
+        if normalized in valid_statuses:
+            selector = result.get('selector', '?')
+            print(f"[DEBUG] Found status '{normalized}' with selector: {selector}")
+            return normalized, False
+
+        # Lozenge found but its text is not a known status (e.g. "FREEHOLD"
+        # rendered with the same component). Treat as no badge.
         return None, False
 
     data["status"], data["status_extraction_failed"] = await get_status()
