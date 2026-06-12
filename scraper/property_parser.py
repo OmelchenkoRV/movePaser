@@ -229,26 +229,113 @@ async def extract_property_details(page, url):  # noqa: C901
         'li[data-testid="property-type"]'
     ])
 
-    # 5. Description - try multiple possible selectors
-    data["description"] = await get_text([
-        'div.STw8udCxUaBUMfOOZu0iL',
-        'div._3nPVwR0HZYQah5tkVJHFh5',
-        'div[data-testid="description"]',
-        'div.OD0O7FWw1TjbTD4sdRi1_ div.STw8udCxUaBUMfOOZu0iL'
-    ])
+    # 5. Description
+    async def get_description():
+        """
+        Extract the listing description.
+
+        Rightmove rotates the obfuscated CSS classes that wrap the description,
+        and not every page exposes data-testid="description" anymore - so when
+        the direct selectors miss we fall back on stable structural signals:
+        the "Description" heading text and the packed __PAGE_MODEL data.
+        """
+        text = await get_text([
+            'div[data-testid="description"]',
+            'div.STw8udCxUaBUMfOOZu0iL',
+            'div._3nPVwR0HZYQah5tkVJHFh5',
+            'div.OD0O7FWw1TjbTD4sdRi1_ div.STw8udCxUaBUMfOOZu0iL',
+        ])
+        if text:
+            return text
+
+        # Heading-based fallback: find <h*>Description</h*> and read the next
+        # text block. The heading text is stable across CSS-class rotations.
+        try:
+            result = await page.evaluate("""
+                () => {
+                    const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4'));
+                    for (const h of headings) {
+                        if ((h.textContent || '').trim().toLowerCase() !== 'description') continue;
+                        let next = h.nextElementSibling;
+                        while (next) {
+                            const t = (next.innerText || '').trim();
+                            if (t && t.length > 80) return t;
+                            next = next.nextElementSibling;
+                        }
+                        const parent = h.parentElement;
+                        if (parent) {
+                            next = parent.nextElementSibling;
+                            while (next) {
+                                const t = (next.innerText || '').trim();
+                                if (t && t.length > 80) return t;
+                                next = next.nextElementSibling;
+                            }
+                        }
+                    }
+                    return null;
+                }
+            """)
+            if result and result.strip():
+                return result.strip()
+        except Exception as e:
+            print(f"[DEBUG] Heading-based description extraction failed: {e}")
+
+        # __PAGE_MODEL fallback: walk the packed data array for a "text"-style
+        # pointer to a long string. Schema-driven like the coordinate lookup.
+        try:
+            result = await page.evaluate("""
+                () => {
+                    if (window.__PAGE_MODEL && window.__PAGE_MODEL.data) {
+                        try {
+                            const data = JSON.parse(window.__PAGE_MODEL.data);
+                            for (let i = 0; i < data.length; i++) {
+                                const e = data[i];
+                                if (e && typeof e === 'object' && !Array.isArray(e)) {
+                                    for (const key of ['description', 'text', 'summary']) {
+                                        if (typeof e[key] === 'number') {
+                                            const v = data[e[key]];
+                                            if (typeof v === 'string' && v.length > 200) return v;
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (e) {}
+                    }
+                    if (window.PAGE_MODEL && window.PAGE_MODEL.propertyData
+                            && window.PAGE_MODEL.propertyData.text) {
+                        return window.PAGE_MODEL.propertyData.text.description || null;
+                    }
+                    return null;
+                }
+            """)
+            if result and result.strip():
+                return result.strip()
+        except Exception as e:
+            print(f"[DEBUG] PAGE_MODEL description extraction failed: {e}")
+
+        return None
+
+    data["description"] = await get_description()
 
     # 6. Property status (SOLD STC, UNDER OFFER, etc.)
     async def get_status():
         """
-        Detect the property status badge (SOLD STC, UNDER OFFER, etc.).
+        Detect the property status badge for THIS listing only.
 
         Returns (status, extraction_failed):
           (text, False)  badge found
           (None, False)  page scanned, no badge - genuine active listing
           (None, True)   page could not be scanned - extraction error
 
-        The failed flag lets has_changes() tell a genuine "no badge" apart from
-        a failed scrape, so a badge being removed is detected as a real change.
+        Only matches on specific lozenge selectors and only accepts exact
+        status phrases. Broad selectors (span[class*="sold"], *[class*=
+        "propertyStatus"], *[data-testid*="status"]) and substring keyword
+        matches used to capture the "Recently sold & under offer - See
+        similar nearby properties" widget heading, producing false-positive
+        SOLD STC / UNDER OFFER notifications - so they are removed. There
+        is also no body-wide fallback scan: the similar-properties section
+        renders its own per-card lozenges, which an exact-match fallback
+        would still pick up.
         """
         # ksc_lozenge is the current detail-page status badge; the rest are
         # legacy fallbacks kept for resilience against markup changes.
@@ -259,50 +346,40 @@ async def extract_property_details(page, url):  # noqa: C901
             'div[data-test="soldLabel"]',
             'span.soldLabel',
             'div.soldLabel',
-            'span[class*="sold"]',
-            'div[class*="sold"]',
-            'span[class*="STC"]',
-            'div[class*="STC"]',
-            '*[class*="propertyStatus"]',
-            '*[data-testid*="status"]',
         ]
 
-        keywords = ['SOLD', 'STC', 'UNDER OFFER', 'LET AGREED', 'RESERVED']
-        for selector in selectors:
-            try:
-                elements = await page.query_selector_all(selector)
-                for el in elements:
-                    text = await el.inner_text()
-                    if text and text.strip():
-                        text = text.strip()
-                        # Only accept short text (< 100 chars) to avoid capturing large sections
-                        if len(text) < 100 and any(keyword in text.upper() for keyword in keywords):
-                            print(f"[DEBUG] Found status '{text}' with selector: {selector}")
-                            return text.upper(), False
-            except Exception:
-                continue
+        # Exact-match only. Substring matching is what let "Recently sold &
+        # under offer..." get classified as SOLD/UNDER OFFER.
+        valid_statuses = {
+            'SOLD STC', 'SOLD', 'SSTC',
+            'UNDER OFFER',
+            'LET AGREED',
+            'RESERVED',
+        }
 
-        # Fallback: scan all small text elements for an exact status match.
         try:
-            all_elements = await page.query_selector_all('span, div, p, h1, h2, h3')
+            for selector in selectors:
+                try:
+                    elements = await page.query_selector_all(selector)
+                except Exception:
+                    continue
+                for el in elements:
+                    try:
+                        text = await el.inner_text()
+                    except Exception:
+                        continue
+                    if not text:
+                        continue
+                    normalized = text.strip().upper()
+                    if normalized in valid_statuses:
+                        print(f"[DEBUG] Found status '{normalized}' with selector: {selector}")
+                        return normalized, False
         except Exception as e:
-            # The page could not be scanned - report failure rather than
-            # claiming "no badge", which would look like a badge removal.
+            # The page itself could not be scanned (e.g. browser crashed) -
+            # report failure rather than claiming "no badge", which would
+            # look like a badge removal to the change-detection layer.
             print(f"[WARNING] Status scan failed: {e}")
             return None, True
-
-        for el in all_elements:
-            try:
-                text = await el.inner_text()
-                if text:
-                    text = text.strip()
-                    # Look for exact matches of status keywords in short text
-                    if len(text) <= 50:  # Only check small elements
-                        if text.upper() in ['SOLD STC', 'SOLD', 'UNDER OFFER', 'LET AGREED', 'RESERVED', 'SSTC']:
-                            print(f"[DEBUG] Found exact status match: {text}")
-                            return text.upper(), False
-            except Exception:
-                continue
 
         # Page scanned successfully, no status badge present.
         return None, False
