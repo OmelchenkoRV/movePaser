@@ -29,8 +29,19 @@ def _make_element(text=""):
     return el
 
 
-def _make_page(body_text="", price_text="£300,000", address_text=None):
-    """Minimal Playwright page mock for extract_property_details."""
+def _make_page(
+    body_text="",
+    price_text="£300,000",
+    address_text=None,
+    description_heading_text=None,
+    description_page_model_text=None,
+):
+    """Minimal Playwright page mock for extract_property_details.
+
+    ``description_heading_text``/``description_page_model_text`` let tests
+    stub the heading-based and __PAGE_MODEL description fallbacks; both default
+    to None (fallbacks miss).
+    """
     page = AsyncMock()
     page.goto = AsyncMock()
     page.wait_for_timeout = AsyncMock()
@@ -38,7 +49,13 @@ def _make_page(body_text="", price_text="£300,000", address_text=None):
     page.frames = []
 
     async def evaluate(script, *args):
-        if "innerText" in script:
+        # Description heading-based fallback (matches <h1-h4>Description</h1>)
+        if "querySelectorAll" in script and "h1, h2, h3, h4" in script:
+            return description_heading_text
+        # Description __PAGE_MODEL fallback (walks data[] for description ptr)
+        if "PAGE_MODEL" in script and "description" in script:
+            return description_page_model_text
+        if "document.body.innerText" in script:
             return body_text
         if "PAGE_MODEL" in script and "location" in script:
             return None
@@ -404,3 +421,175 @@ class TestExtractDetailsDataFields:
         page.query_selector_all = AsyncMock(side_effect=qsa)
         data = await extract_property_details(page, URL)
         assert bad_img not in data["images"]["full"]
+
+
+# ---------------------------------------------------------------------------
+# get_status – regression tests for false-positive SOLD STC / UNDER OFFER
+# (see https://www.rightmove.co.uk/properties/89628750 and 89626386 for the
+# original incident: the "Recently sold & under offer - See similar nearby
+# properties" widget heading was being scraped as the property's status.)
+# ---------------------------------------------------------------------------
+
+
+class TestStatusFalsePositives:
+    """The status scan must not pick up similar-properties section text."""
+
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_recently_sold_section_header_is_not_status(self, _cookies):
+        """Section heading 'Recently sold & under offer' must NOT be treated
+        as the property's status, even though it contains 'SOLD' and
+        'UNDER OFFER' substrings."""
+        heading_el = _make_element("Recently sold & under offer - See similar nearby properties")
+        page = _make_page()
+
+        async def qsa(selector):
+            # Simulate that the heading element shows up in every selector
+            # query (worst case for the old broad-selector logic).
+            return [heading_el]
+
+        page.query_selector_all = AsyncMock(side_effect=qsa)
+        data = await extract_property_details(page, URL)
+        assert data["status"] is None
+        assert data["status_extraction_failed"] is False
+
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_substring_sold_no_longer_matches(self, _cookies):
+        """Free text containing 'sold' as a substring must not be a status."""
+        text_el = _make_element("Recently sold houses in your area")
+        page = _make_page()
+
+        async def qsa(selector):
+            return [text_el]
+
+        page.query_selector_all = AsyncMock(side_effect=qsa)
+        data = await extract_property_details(page, URL)
+        assert data["status"] is None
+
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_substring_under_offer_no_longer_matches(self, _cookies):
+        """Substring 'under offer' inside a longer phrase must not match."""
+        text_el = _make_element("Find homes under offer near you")
+        page = _make_page()
+
+        async def qsa(selector):
+            return [text_el]
+
+        page.query_selector_all = AsyncMock(side_effect=qsa)
+        data = await extract_property_details(page, URL)
+        assert data["status"] is None
+
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_status_lozenge_case_insensitive_exact_match(self, _cookies):
+        """Lozenge text with mixed case still maps to the canonical form."""
+        sold_el = _make_element("Sold STC")
+        page = _make_page()
+
+        async def qsa(selector):
+            if selector == 'span.ksc_lozenge':
+                return [sold_el]
+            return []
+
+        page.query_selector_all = AsyncMock(side_effect=qsa)
+        data = await extract_property_details(page, URL)
+        assert data["status"] == "SOLD STC"
+
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_no_badge_active_listing(self, _cookies):
+        """No status elements anywhere -> available listing, not extraction
+        failure (so change detection won't see a phantom badge removal)."""
+        page = _make_page()
+        page.query_selector_all = AsyncMock(return_value=[])
+        data = await extract_property_details(page, URL)
+        assert data["status"] is None
+        assert data["status_extraction_failed"] is False
+
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_status_only_from_specific_lozenge_selectors(self, _cookies):
+        """The previously-broad selectors (e.g. *[class*="propertyStatus"])
+        must no longer be queried - if they were, the status_el below would
+        leak through. We assert by recording which selectors were used."""
+        called_selectors = []
+        sold_el = _make_element("SOLD STC")
+        page = _make_page()
+
+        async def qsa(selector):
+            called_selectors.append(selector)
+            return []
+
+        page.query_selector_all = AsyncMock(side_effect=qsa)
+        await extract_property_details(page, URL)
+        # The dropped selectors must not appear.
+        forbidden = {
+            'span[class*="sold"]',
+            'div[class*="sold"]',
+            'span[class*="STC"]',
+            'div[class*="STC"]',
+            '*[class*="propertyStatus"]',
+            '*[data-testid*="status"]',
+            'span, div, p, h1, h2, h3',
+        }
+        assert not (set(called_selectors) & forbidden), (
+            f"Broad selectors must be removed; saw: {set(called_selectors) & forbidden}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# get_description – fallbacks when obfuscated CSS classes rotate
+# (see https://www.rightmove.co.uk/properties/89640738 for the original case:
+# all four direct selectors missed and the email shipped without a body.)
+# ---------------------------------------------------------------------------
+
+
+class TestDescriptionFallbacks:
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_heading_based_fallback_used_when_selectors_miss(self, _cookies):
+        """When CSS-class selectors all return null, the heading-based
+        evaluate() must supply the description text."""
+        page = _make_page(
+            description_heading_text="A spacious three-bedroom converted workshop "
+            "in West Reading with refurbished kitchen, courtyard garden and "
+            "modern fittings throughout - ideal for couples, families and investors."
+        )
+        data = await extract_property_details(page, URL)
+        assert data["description"] is not None
+        assert "three-bedroom converted workshop" in data["description"]
+
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_page_model_fallback_used_when_heading_misses(self, _cookies):
+        """When both the selectors AND the heading fallback miss, the
+        __PAGE_MODEL fallback must supply the description."""
+        page = _make_page(
+            description_page_model_text="Description sourced from __PAGE_MODEL. "
+            "Substantial property summary stored in the packed Rightmove data "
+            "structure when the DOM heading is not present."
+        )
+        data = await extract_property_details(page, URL)
+        assert data["description"] is not None
+        assert "__PAGE_MODEL" in data["description"]
+
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_direct_selector_preferred_over_fallbacks(self, _cookies):
+        """When the direct CSS selector hits, fallbacks must not override."""
+        desc_el = _make_element("Direct selector description.")
+        page = _make_page(
+            description_heading_text="Heading fallback description.",
+            description_page_model_text="PAGE_MODEL fallback description.",
+        )
+
+        async def qs(selector):
+            if 'data-testid="description"' in selector:
+                return desc_el
+            if "address" in selector.lower() or "streetAddress" in selector:
+                return _make_element("1 St, Town, AB1 2CD")
+            return None
+
+        page.query_selector = AsyncMock(side_effect=qs)
+        data = await extract_property_details(page, URL)
+        assert data["description"] == "Direct selector description."
+
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_description_none_when_all_sources_miss(self, _cookies):
+        """No description from any source -> None, not empty string."""
+        page = _make_page()
+        data = await extract_property_details(page, URL)
+        assert data["description"] is None
