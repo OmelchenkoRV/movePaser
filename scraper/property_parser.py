@@ -400,20 +400,21 @@ async def extract_property_details(page, url):  # noqa: C901
                     }
                     return false;
                 }
+                const results = [];
                 for (const sel of SELECTORS) {
                     const candidates = document.querySelectorAll(sel);
                     for (const el of candidates) {
                         if (inExcludedSubtree(el)) continue;
                         const text = (el.innerText || el.textContent || '').trim();
-                        if (text) return { text: text, selector: sel };
+                        if (text) results.push({ text: text, selector: sel });
                     }
                 }
-                return null;
+                return results;
             }
         """
 
         try:
-            result = await page.evaluate(script)
+            results = await page.evaluate(script)
         except Exception as e:
             # The page itself could not be scanned (e.g. browser crashed) -
             # report failure rather than claiming "no badge", which would
@@ -421,21 +422,28 @@ async def extract_property_details(page, url):  # noqa: C901
             print(f"[WARNING] Status scan failed: {e}")
             return None, True
 
-        if not result:
+        if not results:
             return None, False
 
-        text = (result.get('text') or '').strip()
-        if not text:
-            return None, False
+        # Walk every candidate lozenge and return the first one whose text is
+        # a known status. Rightmove regularly renders multiple lozenges on the
+        # main listing (e.g. "NEW HOME" + "SOLD STC") - stopping at the first
+        # match misclassifies the "NEW HOME"-first case as "no badge", which
+        # downgrades a still-sold listing to status=NULL and produces a
+        # spurious BACK TO MARKET notification on the next snapshot.
+        for result in results:
+            text = (result.get('text') or '').strip()
+            if not text:
+                continue
+            normalized = text.upper()
+            if normalized in valid_statuses:
+                selector = result.get('selector', '?')
+                print(f"[DEBUG] Found status '{normalized}' with selector: {selector}")
+                return normalized, False
 
-        normalized = text.upper()
-        if normalized in valid_statuses:
-            selector = result.get('selector', '?')
-            print(f"[DEBUG] Found status '{normalized}' with selector: {selector}")
-            return normalized, False
-
-        # Lozenge found but its text is not a known status (e.g. "FREEHOLD"
-        # rendered with the same component). Treat as no badge.
+        # No lozenge matched a known status (e.g. only "NEW HOME" or
+        # "FREEHOLD" labels present). Genuine "no status badge" - treat as
+        # available.
         return None, False
 
     data["status"], data["status_extraction_failed"] = await get_status()

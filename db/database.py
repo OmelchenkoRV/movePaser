@@ -1,3 +1,5 @@
+import re
+
 import asyncpg
 from typing import Dict, Optional
 import uuid
@@ -903,21 +905,35 @@ class DatabaseConnector:
 
             # 3. If incoming place_id is null (truncated address from Rightmove),
             #    prefer an existing row for the same building that has a place_id —
-            #    but ONLY when there is exactly one such canonical row to avoid
-            #    cross-town mismatches (e.g. "Reading Road" in Woodley vs Wokingham).
+            #    but ONLY when there is exactly one such canonical row AND the new
+            #    display_address mentions that row's place name. The unguarded
+            #    "exactly one canonical row" rule was the source of the Lincoln
+            #    Road regression: a Reading property arriving with a partial
+            #    postcode (so place_id=NULL) silently merged into the Stevenage
+            #    canonical row, because Stevenage was the only "Lincoln Road" in
+            #    the DB at the time. Requiring the canonical place name to appear
+            #    as a whole token in the new full_address prevents cross-town
+            #    merges while still healing re-scrapes of the same property that
+            #    happen to lose the postcode.
             if place_id is None and building:
-                address_id = await conn.fetchval(
-                    """SELECT id FROM addresses
-                       WHERE building = $1
-                         AND place_id IS NOT NULL
+                candidate = await conn.fetchrow(
+                    """SELECT a.id, p.name AS place_name
+                       FROM addresses a
+                       JOIN places p ON p.id = a.place_id
+                       WHERE a.building = $1
+                         AND a.place_id IS NOT NULL
                          AND (
                              SELECT COUNT(*) FROM addresses
                              WHERE building = $1 AND place_id IS NOT NULL
                          ) = 1""",
                     building
                 )
-                if address_id:
-                    return address_id
+                if (candidate and candidate['place_name']
+                        and display_address
+                        and re.search(
+                            r'\b' + re.escape(candidate['place_name']) + r'\b',
+                            display_address, re.IGNORECASE)):
+                    return candidate['id']
 
             # 4. Create new address
             address_id = await conn.fetchval(
