@@ -19,6 +19,7 @@ from workers.task_handlers import (
     geocoding_handler,
     email_handler,
     image_handler,
+    cleanup_handler,
     TASK_HANDLERS,
 )
 
@@ -61,6 +62,9 @@ class TestHandlerSignatures:
 
     def test_image_handler_is_coroutine(self):
         assert inspect.iscoroutinefunction(image_handler)
+
+    def test_cleanup_handler_is_coroutine(self):
+        assert inspect.iscoroutinefunction(cleanup_handler)
 
     def test_all_task_handlers_dict_values_are_coroutines(self):
         for name, fn in TASK_HANDLERS.items():
@@ -121,7 +125,9 @@ class TestGeocodingImportContract:
 
 class TestTaskHandlersRegistry:
     def test_all_expected_keys_present(self):
-        assert set(TASK_HANDLERS.keys()) == {"scraper", "geocoding", "email", "image"}
+        assert set(TASK_HANDLERS.keys()) == {
+            "scraper", "geocoding", "email", "image", "cleanup",
+        }
 
     def test_scraper_key_points_to_scraper_handler(self):
         assert TASK_HANDLERS["scraper"] is scraper_handler
@@ -134,6 +140,98 @@ class TestTaskHandlersRegistry:
 
     def test_image_key_points_to_image_handler(self):
         assert TASK_HANDLERS["image"] is image_handler
+
+    def test_cleanup_key_points_to_cleanup_handler(self):
+        assert TASK_HANDLERS["cleanup"] is cleanup_handler
+
+
+# ---------------------------------------------------------------------------
+# cleanup_handler
+# ---------------------------------------------------------------------------
+
+
+class TestCleanupHandler:
+    """Verify the cleanup handler walks every step, isolates failures, and
+    honours per-step skip toggles in the payload."""
+
+    async def test_runs_all_steps_by_default(self):
+        # Each step's _run_step call sees the same conn; mock asyncpg.connect
+        # to hand back a connection whose execute() always returns "DELETE 3".
+        conn = AsyncMock()
+        conn.execute = AsyncMock(return_value="DELETE 3")
+        # transaction() is used as `async with conn.transaction():`
+        tx = AsyncMock()
+        tx.__aenter__ = AsyncMock(return_value=None)
+        tx.__aexit__ = AsyncMock(return_value=None)
+        conn.transaction = MagicMock(return_value=tx)
+        conn.close = AsyncMock()
+
+        with patch(
+            "workers.task_handlers.asyncpg.connect",
+            new_callable=AsyncMock, return_value=conn,
+        ):
+            result = await cleanup_handler({})
+
+        assert result["status"] == "success"
+        # Every step ran and credited 3 rows.
+        from workers.task_handlers import _CLEANUP_STEPS
+        expected_keys = {key for key, _, _ in _CLEANUP_STEPS}
+        assert set(result["steps"].keys()) == expected_keys
+        assert result["total_affected"] == 3 * len(expected_keys)
+        conn.close.assert_awaited_once()
+
+    async def test_skips_step_when_payload_disables_it(self):
+        conn = AsyncMock()
+        conn.execute = AsyncMock(return_value="DELETE 1")
+        tx = AsyncMock()
+        tx.__aenter__ = AsyncMock(return_value=None)
+        tx.__aexit__ = AsyncMock(return_value=None)
+        conn.transaction = MagicMock(return_value=tx)
+        conn.close = AsyncMock()
+
+        with patch(
+            "workers.task_handlers.asyncpg.connect",
+            new_callable=AsyncMock, return_value=conn,
+        ):
+            result = await cleanup_handler({"email_batches": False})
+
+        assert result["steps"]["email_batches"] == {"skipped": True}
+        # Other steps still recorded affected_rows.
+        assert result["steps"]["task_queue"] == {"affected_rows": 1}
+
+    async def test_one_failing_step_does_not_abort_the_rest(self):
+        """A step's transaction failure must be caught and surfaced as
+        {'error': ...}, then the loop continues. This is the whole point of
+        running each step in its own transaction."""
+        conn = AsyncMock()
+        call_count = {"n": 0}
+
+        async def execute_side_effect(sql):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                raise asyncio.TimeoutError("simulated DB hiccup")
+            return "DELETE 2"
+
+        conn.execute = AsyncMock(side_effect=execute_side_effect)
+        tx = AsyncMock()
+        tx.__aenter__ = AsyncMock(return_value=None)
+        tx.__aexit__ = AsyncMock(return_value=None)
+        conn.transaction = MagicMock(return_value=tx)
+        conn.close = AsyncMock()
+
+        with patch(
+            "workers.task_handlers.asyncpg.connect",
+            new_callable=AsyncMock, return_value=conn,
+        ):
+            result = await cleanup_handler({})
+
+        # First step recorded the error, subsequent steps ran normally.
+        steps_with_errors = [k for k, v in result["steps"].items() if "error" in v]
+        assert len(steps_with_errors) == 1
+        steps_succeeded = [k for k, v in result["steps"].items() if v.get("affected_rows") == 2]
+        from workers.task_handlers import _CLEANUP_STEPS
+        assert len(steps_succeeded) == len(_CLEANUP_STEPS) - 1
+        assert result["status"] == "success"
 
 
 # ---------------------------------------------------------------------------

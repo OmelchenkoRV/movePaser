@@ -14,6 +14,9 @@ users receive email notifications about new listings without manual intervention
 import asyncio
 from typing import Dict, Any, Optional
 
+import asyncpg
+from db.config import DB_CONFIG
+
 
 async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None) -> Dict[str, Any]:
     """
@@ -239,10 +242,149 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
         raise
 
 
+# ═══════════════════════════════════════════════════════════════
+# Cleanup handler
+# ═══════════════════════════════════════════════════════════════
+
+# Retention windows per audit table. Edit these to change policy.
+# Numbers are days unless otherwise noted.
+RETENTION = {
+    'task_queue_days': 7,
+    'property_scrapes_days': 90,
+    'property_scrapes_keep_per_property': 5,
+    'processed_events_days': 90,
+    'sent_notifications_days': 90,
+    'user_notifications_days': 365,
+    'email_batches_days': 90,
+}
+
+# Each cleanup step: (key in payload to toggle, label for logs, SQL).
+# Keep one DELETE/UPDATE per step so a failure in one doesn't roll back the rest.
+_CLEANUP_STEPS = [
+    (
+        'task_queue', 'task_queue (completed/failed)',
+        f"""DELETE FROM task_queue
+            WHERE status IN ('completed', 'failed')
+              AND created_at < now() - interval '{RETENTION['task_queue_days']} days'"""
+    ),
+    (
+        'expired_tasks', 'task_queue (expired)',
+        """UPDATE task_queue
+              SET status = 'failed',
+                  error_message = 'Task expired (TTL exceeded)'
+            WHERE status IN ('pending', 'claimed')
+              AND expires_at IS NOT NULL
+              AND expires_at < now()"""
+    ),
+    (
+        'property_scrapes', 'property_scrapes',
+        f"""DELETE FROM property_scrapes
+            WHERE id IN (
+                SELECT id FROM (
+                    SELECT id, scraped_at,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY property_id
+                               ORDER BY scraped_at DESC
+                           ) AS row_num
+                    FROM property_scrapes
+                ) ranked
+                WHERE scraped_at < now() - interval '{RETENTION['property_scrapes_days']} days'
+                  AND row_num > {RETENTION['property_scrapes_keep_per_property']}
+            )"""
+    ),
+    (
+        'processed_events', 'processed_events',
+        f"""DELETE FROM processed_events
+            WHERE processed_at < now() - interval '{RETENTION['processed_events_days']} days'"""
+    ),
+    (
+        'sent_notifications', 'sent_notifications',
+        f"""DELETE FROM sent_notifications
+            WHERE sent_at < now() - interval '{RETENTION['sent_notifications_days']} days'"""
+    ),
+    (
+        'user_notifications', 'user_notifications',
+        f"""DELETE FROM user_notifications
+            WHERE sent_at < now() - interval '{RETENTION['user_notifications_days']} days'"""
+    ),
+    (
+        # Heaviest grower: full HTML body per notification batch.
+        # user_notifications.email_batch_id is ON DELETE SET NULL, so the
+        # per-user audit row survives; only the HTML payload drops.
+        'email_batches', 'email_batches',
+        f"""DELETE FROM email_batches
+            WHERE sent_at < now() - interval '{RETENTION['email_batches_days']} days'"""
+    ),
+]
+
+
+async def _run_step(conn: asyncpg.Connection, label: str, sql: str) -> Dict[str, Any]:
+    """Run one cleanup step in its own transaction. Returns affected-rows count."""
+    try:
+        async with conn.transaction():
+            result = await conn.execute(sql)
+        # asyncpg returns command tags like "DELETE 42" / "UPDATE 5"
+        affected = int(result.split()[-1]) if result and result.split()[-1].isdigit() else 0
+        print(f"[CLEANUP] {label}: {affected} rows")
+        return {'affected_rows': affected}
+    except Exception as e:
+        print(f"[CLEANUP] {label}: FAILED — {e}")
+        return {'error': str(e)}
+
+
+async def cleanup_handler(payload: Dict[str, Any], task_id: Optional[int] = None) -> Dict[str, Any]:
+    """
+    Nightly database housekeeping.
+
+    Walks the retention policy defined in RETENTION above, running each
+    DELETE/UPDATE in its own transaction so one failing step doesn't
+    block the rest.
+
+    Args:
+        payload: Optional toggles per step. Each key in _CLEANUP_STEPS may
+                 be set to False to skip that step. Unspecified keys default
+                 to True. Example: {'email_batches': False} skips just that.
+        task_id: Optional task ID (used for task chains)
+
+    Returns:
+        Dict mapping step key to result ({'affected_rows': N} or {'error': '...'}).
+    """
+    print("[CLEANUP HANDLER] Starting nightly housekeeping...")
+
+    results: Dict[str, Any] = {}
+    conn = await asyncpg.connect(**DB_CONFIG)
+    try:
+        for key, label, sql in _CLEANUP_STEPS:
+            if not payload.get(key, True):
+                print(f"[CLEANUP] {label}: skipped via payload")
+                results[key] = {'skipped': True}
+                continue
+            results[key] = await _run_step(conn, label, sql)
+    finally:
+        await conn.close()
+
+    # Trigger next task in chain if exists
+    if task_id:
+        from workers.scheduler import handle_task_completion
+        await handle_task_completion(task_id)
+
+    total_affected = sum(
+        r.get('affected_rows', 0) for r in results.values() if isinstance(r, dict)
+    )
+    print(f"[CLEANUP HANDLER] ✓ Done. Total rows touched: {total_affected}")
+
+    return {
+        'status': 'success',
+        'total_affected': total_affected,
+        'steps': results,
+    }
+
+
 # Export all handlers as a dict for easy registration
 TASK_HANDLERS = {
     'scraper': scraper_handler,
     'geocoding': geocoding_handler,
     'email': email_handler,
     'image': image_handler,
+    'cleanup': cleanup_handler,
 }
