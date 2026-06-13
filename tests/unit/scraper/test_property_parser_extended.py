@@ -335,17 +335,17 @@ class TestExtractDetailsDataFields:
 
     @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
     async def test_status_sold_stc_extracted(self, _cookies):
-        page = _make_page(status_eval_result={
-            "text": "SOLD STC", "selector": "span.ksc_lozenge",
-        })
+        page = _make_page(status_eval_result=[
+            {"text": "SOLD STC", "selector": "span.ksc_lozenge"},
+        ])
         data = await extract_property_details(page, URL)
         assert data["status"] == "SOLD STC"
 
     @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
     async def test_status_under_offer_extracted(self, _cookies):
-        page = _make_page(status_eval_result={
-            "text": "Under Offer", "selector": "span.ksc_lozenge",
-        })
+        page = _make_page(status_eval_result=[
+            {"text": "Under Offer", "selector": "span.ksc_lozenge"},
+        ])
         data = await extract_property_details(page, URL)
         assert data["status"] == "UNDER OFFER"
 
@@ -436,7 +436,7 @@ class TestStatusFalsePositives:
         one lives in a similar-properties subtree, get_status must return
         None - not extraction failure (so change detection doesn't see a
         phantom badge removal)."""
-        page = _make_page(status_eval_result=None)
+        page = _make_page(status_eval_result=[])
         data = await extract_property_details(page, URL)
         assert data["status"] is None
         assert data["status_extraction_failed"] is False
@@ -446,10 +446,10 @@ class TestStatusFalsePositives:
         """Even if a non-widget lozenge somehow returns long marketing text
         like 'Recently sold houses in your area', the Python exact-match
         filter must reject it."""
-        page = _make_page(status_eval_result={
+        page = _make_page(status_eval_result=[{
             "text": "Recently sold houses in your area",
             "selector": "span.ksc_lozenge",
-        })
+        }])
         data = await extract_property_details(page, URL)
         assert data["status"] is None
         assert data["status_extraction_failed"] is False
@@ -457,9 +457,9 @@ class TestStatusFalsePositives:
     @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
     async def test_lozenge_case_insensitive_exact_match(self, _cookies):
         """Lozenge text with mixed case still maps to the canonical form."""
-        page = _make_page(status_eval_result={
-            "text": "Sold STC", "selector": "span.ksc_lozenge",
-        })
+        page = _make_page(status_eval_result=[
+            {"text": "Sold STC", "selector": "span.ksc_lozenge"},
+        ])
         data = await extract_property_details(page, URL)
         assert data["status"] == "SOLD STC"
 
@@ -467,11 +467,26 @@ class TestStatusFalsePositives:
     async def test_unrelated_lozenge_text_returns_no_badge(self, _cookies):
         """Lozenge component is sometimes reused for non-status labels
         (e.g. 'FREEHOLD'). Must NOT be classified as a status badge."""
-        page = _make_page(status_eval_result={
-            "text": "FREEHOLD", "selector": "span.ksc_lozenge",
-        })
+        page = _make_page(status_eval_result=[
+            {"text": "FREEHOLD", "selector": "span.ksc_lozenge"},
+        ])
         data = await extract_property_details(page, URL)
         assert data["status"] is None
+        assert data["status_extraction_failed"] is False
+
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_status_found_after_non_status_lozenge(self, _cookies):
+        """Rightmove renders the main listing's tags side-by-side as multiple
+        lozenges (e.g. 'NEW HOME' followed by 'SOLD STC'). The scan must walk
+        past non-status lozenges and pick the valid status further in the
+        list - stopping at 'NEW HOME' downgrades the property to status=NULL
+        and produces a spurious BACK TO MARKET notification."""
+        page = _make_page(status_eval_result=[
+            {"text": "NEW HOME", "selector": "span.ksc_lozenge"},
+            {"text": "SOLD STC", "selector": "span.ksc_lozenge"},
+        ])
+        data = await extract_property_details(page, URL)
+        assert data["status"] == "SOLD STC"
         assert data["status_extraction_failed"] is False
 
     @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
