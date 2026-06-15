@@ -3,6 +3,20 @@ from scraper.utils import accept_cookies
 import re
 
 
+# Playwright crash markers. When one of these appears in an exception, the
+# browser tab is dead and there is no point retrying the next selector against
+# it - propagate the error so the outer scraper-service crash handler can
+# restart the browser. Kept in sync with scraper/services/scraper_service.py
+# (duplicated rather than imported to avoid a circular import).
+_CRASH_PHRASES = ("Page crashed", "Target crashed", "Target closed", "Browser closed")
+
+
+def _is_crash(exc: BaseException) -> bool:
+    """Return True if the exception text matches a known Playwright crash."""
+    msg = str(exc)
+    return any(phrase in msg for phrase in _CRASH_PHRASES)
+
+
 def parse_address(address_str: str) -> dict:
     """
     Parse address string into components
@@ -88,6 +102,11 @@ async def extract_property_details(page, url):  # noqa: C901
                     if text and text.strip():
                         return text.strip()
             except Exception as e:
+                # Short-circuit: a crashed tab will fail every subsequent
+                # selector with the same error - re-raise so the outer crash
+                # handler can restart the browser instead of logging 20 lines.
+                if _is_crash(e):
+                    raise
                 print(f"Error with selector '{selector}': {e}")
                 continue
 
@@ -137,6 +156,8 @@ async def extract_property_details(page, url):  # noqa: C901
                 return qualifier.strip()
             return None
         except Exception as e:
+            if _is_crash(e):
+                raise
             print(f"[WARNING] Failed to extract price qualifier: {e}")
             return None
 
@@ -207,6 +228,8 @@ async def extract_property_details(page, url):  # noqa: C901
                 return {"latitude": None, "longitude": None}
 
         except Exception as e:
+            if _is_crash(e):
+                raise
             print(f"[WARNING] Failed to extract coordinates: {e}")
             import traceback
             traceback.print_exc()
@@ -278,6 +301,8 @@ async def extract_property_details(page, url):  # noqa: C901
             if result and result.strip():
                 return result.strip()
         except Exception as e:
+            if _is_crash(e):
+                raise
             print(f"[DEBUG] Heading-based description extraction failed: {e}")
 
         # __PAGE_MODEL fallback: walk the packed data array for a "text"-style
@@ -311,6 +336,8 @@ async def extract_property_details(page, url):  # noqa: C901
             if result and result.strip():
                 return result.strip()
         except Exception as e:
+            if _is_crash(e):
+                raise
             print(f"[DEBUG] PAGE_MODEL description extraction failed: {e}")
 
         return None
@@ -416,9 +443,12 @@ async def extract_property_details(page, url):  # noqa: C901
         try:
             results = await page.evaluate(script)
         except Exception as e:
-            # The page itself could not be scanned (e.g. browser crashed) -
-            # report failure rather than claiming "no badge", which would
-            # look like a badge removal to the change-detection layer.
+            # A crashed tab should propagate immediately; the outer service
+            # handler restarts the browser. Other scan failures are reported
+            # as extraction_failed so change-detection doesn't treat them as
+            # a genuine badge removal.
+            if _is_crash(e):
+                raise
             print(f"[WARNING] Status scan failed: {e}")
             return None, True
 
@@ -495,9 +525,13 @@ async def extract_property_details(page, url):  # noqa: C901
                             date_str = date_match.group(1)
                             print(f"[DEBUG] Added on date found: {date_str}")
                             return date_str
-                except Exception:
+                except Exception as inner_e:
+                    if _is_crash(inner_e):
+                        raise
                     continue
         except Exception as e:
+            if _is_crash(e):
+                raise
             print(f"[DEBUG] Could not extract 'Added on' date: {e}")
         return None
 
@@ -543,9 +577,13 @@ async def extract_property_details(page, url):  # noqa: C901
                             date_str = date_match.group(1)
                             print(f"[DEBUG] Reduced on date found: {date_str}")
                             return date_str
-                except Exception:
+                except Exception as inner_e:
+                    if _is_crash(inner_e):
+                        raise
                     continue
         except Exception as e:
+            if _is_crash(e):
+                raise
             print(f"[DEBUG] Could not extract 'Reduced on' date: {e}")
         return None
 
@@ -575,9 +613,13 @@ async def extract_property_details(page, url):  # noqa: C901
                             size_int = int(size_str)
                             print(f"[DEBUG] Property size found: {size_int} (from '{text.strip()}')")
                             return size_int
-                except Exception:
+                except Exception as inner_e:
+                    if _is_crash(inner_e):
+                        raise
                     continue
         except Exception as e:
+            if _is_crash(e):
+                raise
             print(f"[DEBUG] Could not extract size: {e}")
         return None
 
@@ -606,9 +648,13 @@ async def extract_property_details(page, url):  # noqa: C901
                         elif 'leasehold' in text.lower():
                             print("[DEBUG] Tenure: Leasehold")
                             return 'Leasehold'
-                except Exception:
+                except Exception as inner_e:
+                    if _is_crash(inner_e):
+                        raise
                     continue
         except Exception as e:
+            if _is_crash(e):
+                raise
             print(f"[DEBUG] Could not extract tenure: {e}")
         return None
 
@@ -653,7 +699,9 @@ async def extract_property_details(page, url):  # noqa: C901
                                     print(f"[DEBUG] Council tax band found (parent check): {band}")
                                     return band
 
-                except Exception:
+                except Exception as inner_e:
+                    if _is_crash(inner_e):
+                        raise
                     continue
 
             # Strategy 2: Use JavaScript to search PAGE_MODEL
@@ -688,9 +736,13 @@ async def extract_property_details(page, url):  # noqa: C901
                     print(f"[DEBUG] Council tax band found via JavaScript: {band}")
                     return band
             except Exception as e:
+                if _is_crash(e):
+                    raise
                 print(f"[DEBUG] JavaScript council tax extraction failed: {e}")
 
         except Exception as e:
+            if _is_crash(e):
+                raise
             print(f"[DEBUG] Could not extract council tax band: {e}")
 
         return None
