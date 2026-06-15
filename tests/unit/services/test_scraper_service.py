@@ -380,5 +380,14 @@ class TestScraperService:
         assert args[0] == 'stuck_prop'
         assert 'watchdog' in args[1].lower()
 
+        # property_scrapes row written so the timeout is visible in the audit
+        # feed (this was the logging gap: previously only property_state was
+        # updated and "failed scrapes in the last hour" queries returned 0).
+        mock_property_scrapes_service.manager.record_scrape.assert_called()
+        scrape_call_kwargs = mock_property_scrapes_service.manager.record_scrape.call_args.kwargs
+        assert scrape_call_kwargs.get('property_id') == 'stuck_prop'
+        assert scrape_call_kwargs.get('scrape_status') == 'failed'
+        assert 'watchdog' in (scrape_call_kwargs.get('error_message') or '').lower()
+
         # Browser was restarted after the timeout because the page is poisoned
         on_browser_crash.assert_called_once()
