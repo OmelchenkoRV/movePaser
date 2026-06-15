@@ -21,7 +21,12 @@ class ScraperService:
     """
 
     PAGE_RECYCLE_INTERVAL = 10  # close and reopen the page every N properties
-    PER_PROPERTY_TIMEOUT_SECONDS = 90  # watchdog: cancel a property scrape after this many seconds
+    # Watchdog: cancel a property scrape after this many seconds. Bumped from
+    # 90s after several legitimately active, image-heavy Rightmove listings
+    # (verified via WebFetch as ACTIVE) were getting cancelled mid-render and
+    # eventually drained their 5-retry budget. 120s buys headroom for heavy
+    # pages without keeping a truly hung scrape alive much longer.
+    PER_PROPERTY_TIMEOUT_SECONDS = 120
 
     def __init__(
         self,
@@ -191,6 +196,11 @@ class ScraperService:
                     f"{self.PER_PROPERTY_TIMEOUT_SECONDS}s, marking failed"
                 )
                 await self.state_service.mark_failed(property_id, error_msg)
+                # Also persist a property_scrapes row. Without this the
+                # watchdog path is invisible to the audit feed and "what
+                # failed today" queries return empty even when the run had
+                # timeouts (the symptom that surfaced this gap).
+                await self.scrapes_service.record_error(property_id, error_msg)
                 if self.on_browser_crash:
                     try:
                         self.search_page, self.detail_page = await self.on_browser_crash()
