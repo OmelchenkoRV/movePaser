@@ -570,3 +570,58 @@ class TestDescriptionFallbacks:
         page = _make_page()
         data = await extract_property_details(page, URL)
         assert data["description"] is None
+
+
+# ---------------------------------------------------------------------------
+# Crash-phrase short-circuit
+# Previously a single "Target crashed" produced ~20 log lines because every
+# nested try/except in extract_property_details swallowed the error and
+# tried the next selector against a dead tab. The short-circuit re-raises
+# crash phrases so the outer scraper-service crash handler can swap in a
+# fresh browser without burning cycles.
+# ---------------------------------------------------------------------------
+
+
+class TestCrashPhraseShortCircuit:
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_target_crashed_propagates_from_get_text(self, _cookies):
+        """First selector call raises 'Target crashed' -> extract_property_details
+        must re-raise instead of trying selectors 2..N on a dead tab."""
+        page = _make_page()
+
+        async def crash(_selector):
+            raise Exception("Target crashed")
+
+        page.query_selector = AsyncMock(side_effect=crash)
+
+        with pytest.raises(Exception, match="Target crashed"):
+            await extract_property_details(page, URL)
+
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_non_crash_exception_still_swallowed(self, _cookies):
+        """Non-crash exceptions (e.g. selector syntax error) must still be
+        caught and skipped - only crash phrases short-circuit."""
+        page = _make_page()
+        call_count = {"n": 0}
+
+        async def selective_fail(_selector):
+            call_count["n"] += 1
+            raise Exception("Some unrelated selector error")
+
+        page.query_selector = AsyncMock(side_effect=selective_fail)
+        page.query_selector_all = AsyncMock(return_value=[])
+
+        # Should NOT raise; data extraction degrades gracefully.
+        data = await extract_property_details(page, URL)
+        assert data["property_id"] == "999"
+        # Multiple selectors were tried per get_text call - confirms swallow path.
+        assert call_count["n"] > 1
+
+    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
+    async def test_page_crashed_phrase_also_propagates(self, _cookies):
+        """All crash phrases short-circuit, not just 'Target crashed'."""
+        page = _make_page()
+        page.query_selector = AsyncMock(side_effect=Exception("Page crashed"))
+
+        with pytest.raises(Exception, match="Page crashed"):
+            await extract_property_details(page, URL)

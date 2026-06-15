@@ -391,3 +391,67 @@ class TestScraperService:
 
         # Browser was restarted after the timeout because the page is poisoned
         on_browser_crash.assert_called_once()
+
+    async def test_smart_scrape_target_crashed_records_to_property_scrapes(
+        self,
+        mock_search_results_page,
+        mock_property_detail_page,
+        mock_database,
+        mock_property_state_service,
+        mock_property_scrapes_service,
+    ):
+        """
+        Crash-path audit gap: when extract_details raises "Target crashed"
+        (Playwright tab died mid-extraction), the service must write a
+        property_scrapes row AS WELL AS update property_state. Without the
+        property_scrapes write the failure is invisible to "what failed
+        today" queries (the symptom that produced 0 rows even when crashes
+        had happened).
+        """
+        on_browser_crash = AsyncMock(
+            return_value=(mock_search_results_page, mock_property_detail_page)
+        )
+        service = ScraperService(
+            search_page=mock_search_results_page,
+            detail_page=mock_property_detail_page,
+            db=mock_database,
+            state_service=mock_property_state_service,
+            scrapes_service=mock_property_scrapes_service,
+            on_browser_crash=on_browser_crash,
+        )
+
+        async def raise_target_crashed(*args, **kwargs):
+            raise Exception("Target crashed")
+
+        mock_property_detail_page.load_property = AsyncMock()
+        mock_property_detail_page.is_removed = AsyncMock(return_value=False)
+        mock_property_detail_page.extract_details = AsyncMock(side_effect=raise_target_crashed)
+
+        mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
+            return_value=[{
+                'property_id': 'crashed_prop',
+                'url': 'https://test.url',
+                'scrape_hash': 'h',
+            }]
+        )
+        mock_property_state_service.manager.claim_property = AsyncMock(return_value=True)
+
+        result = await service.smart_scrape()
+
+        assert result['total_checked'] == 1
+        assert result['errors'] == 1
+
+        # property_state updated
+        mark_failed_args, _ = mock_property_state_service.manager.mark_failed.call_args
+        assert mark_failed_args[0] == 'crashed_prop'
+        assert 'target crashed' in mark_failed_args[1].lower()
+
+        # AND property_scrapes audit row written - this is what was missing
+        mock_property_scrapes_service.manager.record_scrape.assert_called()
+        scrape_kwargs = mock_property_scrapes_service.manager.record_scrape.call_args.kwargs
+        assert scrape_kwargs.get('property_id') == 'crashed_prop'
+        assert scrape_kwargs.get('scrape_status') == 'failed'
+        assert 'target crashed' in (scrape_kwargs.get('error_message') or '').lower()
+
+        # Browser restarted - the tab is poisoned
+        on_browser_crash.assert_called_once()

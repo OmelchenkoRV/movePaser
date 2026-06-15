@@ -277,9 +277,13 @@ class ScraperService:
             error_msg = str(e)
             # Playwright page/browser crashes cannot be recovered on the same page
             # instance – mark this property as failed first so it is not retried
-            # on the next run, then re-raise so the caller can restart the browser
-            if any(phrase in error_msg for phrase in ("Page crashed", "Target crashed", "Target closed", "Browser closed")):
+            # on the next run, then re-raise so the caller can restart the browser.
+            # Also persist a property_scrapes row so the crash appears in the audit
+            # feed; without this, "what failed today" SQL returns nothing for
+            # crashes (the same gap that previously hid watchdog timeouts).
+            if any(phrase in error_msg for phrase in CRASH_PHRASES):
                 await self.state_service.mark_failed(property_id, error_msg)
+                await self.scrapes_service.record_error(property_id, error_msg)
                 raise
             return await self._handle_error(property_id, error_msg)
 
