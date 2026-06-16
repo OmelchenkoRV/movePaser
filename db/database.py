@@ -864,7 +864,8 @@ class DatabaseConnector:
         self,
         building: Optional[str] = None,
         place_id: Optional[int] = None,
-        display_address: Optional[str] = None
+        display_address: Optional[str] = None,
+        coordinates: Optional[Dict] = None,
     ) -> Optional[int]:
         """
         Get or create an address
@@ -873,6 +874,11 @@ class DatabaseConnector:
             building: Building/street name (address_line1)
             place_id: Reference to place (usually locality or town)
             display_address: Full formatted address
+            coordinates: Optional dict with 'latitude'/'longitude' from the
+                scraped property. When present, used in step 3b to reuse an
+                existing geocoded canonical row at the same coordinates -
+                avoiding the INSERT-stub-then-geocoder-merges churn that the
+                async geocoder otherwise resolves post-hoc.
 
         Returns:
             Address ID or None if all fields are None
@@ -934,6 +940,30 @@ class DatabaseConnector:
                             r'\b' + re.escape(candidate['place_name']) + r'\b',
                             display_address, re.IGNORECASE)):
                     return candidate['id']
+
+            # 3b. Coordinate-based dedup. The geocoder runs the same logic
+            #     post-hoc (find_canonical_address_by_coordinates), which
+            #     inserts a stub here and then merges it into the canonical
+            #     row, moving properties.address_id, deleting the stub.
+            #     Catching it at insert time eliminates that churn for the
+            #     common case (~24% of geocoded addresses per nightly run).
+            #     Strict coord equality only - same as the geocoder's check.
+            if (coordinates
+                    and coordinates.get('latitude') is not None
+                    and coordinates.get('longitude') is not None):
+                canonical_id = await conn.fetchval(
+                    """SELECT a.id
+                       FROM addresses a
+                       JOIN properties p ON p.address_id = a.id
+                       WHERE p.latitude  = $1
+                         AND p.longitude = $2
+                         AND a.place_id IS NOT NULL
+                       LIMIT 1""",
+                    coordinates['latitude'],
+                    coordinates['longitude'],
+                )
+                if canonical_id:
+                    return canonical_id
 
             # 4. Create new address
             address_id = await conn.fetchval(
@@ -1167,11 +1197,15 @@ class DatabaseConnector:
                 postcode=None
             )
 
-            # Create address (references locality, not postcode)
+            # Create address (references locality, not postcode). Passing
+            # coordinates enables the step-3b coord-based dedup so we reuse
+            # an existing geocoded canonical row at the same lat/lon instead
+            # of inserting a stub the geocoder will later merge.
             address_id = await self.get_or_create_address(
                 building=address_line1,
                 place_id=locality_place_id,
-                display_address=full_address
+                display_address=full_address,
+                coordinates=coordinates,
             )
 
             # Backfill coordinates on older snapshots that are missing them
