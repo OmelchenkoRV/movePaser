@@ -35,57 +35,110 @@ class TestPropertyDetailPage:
         """No removal phrase in body text -> not removed."""
         mock_has_details.return_value = False
         detail_page = PropertyDetailPage(mock_page)
+        mock_page.query_selector = AsyncMock(return_value=None)
         mock_page.evaluate = AsyncMock(return_value="Normal property text")
 
         assert await detail_page.is_removed() is False
 
     @patch('scraper.pages.property_detail_page.has_property_details', new_callable=AsyncMock)
-    async def test_is_removed_short_circuits_when_details_present(self, mock_has_details, mock_page):
+    async def test_is_removed_tier1_semantic_selector_present(self, mock_has_details, mock_page):
         """
-        Regression: when has_property_details() reports a live page,
-        is_removed must return False even if removal-shaped text appears
-        in the body (cookie banner, footer, save-search prompt, etc.).
-        This is the SOLD-STC false-positive bug we shipped fixes for.
+        Tier 1: the `propertyUnpublished*` BEM wrapper is decisive on its
+        own. Mere existence wins - no need to read body text, no need to
+        consult has_property_details.
+        """
+        detail_page = PropertyDetailPage(mock_page)
+        mock_page.query_selector = AsyncMock(return_value="some-element-handle")
+
+        assert await detail_page.is_removed() is True
+        # Body text was never read.
+        mock_page.evaluate.assert_not_called()
+        # has_property_details was never consulted.
+        mock_has_details.assert_not_called()
+
+    @patch('scraper.pages.property_detail_page.has_property_details', new_callable=AsyncMock)
+    async def test_is_removed_tier2_strong_phrase_with_data_present(self, mock_has_details, mock_page):
+        """
+        Tier 2 / "blurred details" mode: PAGE_MODEL still ships data
+        (has_property_details=True), but the strong phrase is in the body.
+        This is the bug for property 171096207 - the old ordering returned
+        False here because has_property_details short-circuited.
         """
         mock_has_details.return_value = True
         detail_page = PropertyDetailPage(mock_page)
-        mock_page.evaluate = AsyncMock(return_value="property has been removed by the agent")
+        mock_page.query_selector = AsyncMock(return_value=None)
+        mock_page.evaluate = AsyncMock(return_value="This property has been removed by the agent.")
 
-        assert await detail_page.is_removed() is False
+        assert await detail_page.is_removed() is True
+        # has_property_details is not consulted in Tier 2.
+        mock_has_details.assert_not_called()
 
     @patch('scraper.pages.property_detail_page.has_property_details', new_callable=AsyncMock)
-    async def test_is_removed_phrase_and_no_details(self, mock_has_details, mock_page):
-        """Phrase present and no property details on the page -> removed."""
+    async def test_is_removed_tier2_strong_phrase_no_data(self, mock_has_details, mock_page):
+        """Strong phrase present, no PAGE_MODEL data -> removed (fully-gone)."""
         mock_has_details.return_value = False
         detail_page = PropertyDetailPage(mock_page)
+        mock_page.query_selector = AsyncMock(return_value=None)
         mock_page.evaluate = AsyncMock(return_value="property has been removed by the agent")
 
         assert await detail_page.is_removed() is True
 
     @patch('scraper.pages.property_detail_page.has_property_details', new_callable=AsyncMock)
-    async def test_is_removed_recognises_all_removal_phrases(self, mock_has_details, mock_page):
-        """is_removed fires for every phrase in REMOVED_PHRASES."""
+    async def test_is_removed_tier3_weak_phrase_recognised(self, mock_has_details, mock_page):
+        """Tier 3 weak phrases still fire when no property data is present."""
         mock_has_details.return_value = False
         detail_page = PropertyDetailPage(mock_page)
+        mock_page.query_selector = AsyncMock(return_value=None)
 
         for phrase in PropertyDetailPage.REMOVED_PHRASES:
             mock_page.evaluate = AsyncMock(return_value=phrase)
             assert await detail_page.is_removed() is True, f"Failed to detect: {phrase}"
 
     @patch('scraper.pages.property_detail_page.has_property_details', new_callable=AsyncMock)
+    async def test_is_removed_tier3_weak_phrase_blocked_by_data(self, mock_has_details, mock_page):
+        """
+        Tier 3 regression guard: weak phrases must NOT fire when
+        has_property_details() reports a live page. This is the SOLD-STC
+        false-positive class - a cookie banner or footer with "removed by
+        the agent" substring must not down-flag a live listing.
+        """
+        mock_has_details.return_value = True
+        detail_page = PropertyDetailPage(mock_page)
+        mock_page.query_selector = AsyncMock(return_value=None)
+        # Weak phrase only - the STRONG phrase is what would short-circuit
+        # at Tier 2; here we deliberately use a weaker substring.
+        mock_page.evaluate = AsyncMock(return_value="See properties removed by the agent recently")
+
+        assert await detail_page.is_removed() is False
+
+    @patch('scraper.pages.property_detail_page.has_property_details', new_callable=AsyncMock)
     async def test_off_the_market_alone_does_not_trigger_removed(self, mock_has_details, mock_page):
         """
         Regression: "off the market" appearing in body text alone (e.g. in a
         footer, FAQ, or 'similar properties off the market' widget) must
-        NOT mark a live property as removed. The phrase is no longer in
+        NOT mark a live property as removed. The phrase is not in
         REMOVED_PHRASES because Rightmove no longer surfaces a distinct
-        "off the market" state - any false positive would have been a bug.
+        "off the market" state.
         """
         mock_has_details.return_value = False
         detail_page = PropertyDetailPage(mock_page)
+        mock_page.query_selector = AsyncMock(return_value=None)
         mock_page.evaluate = AsyncMock(return_value="See properties currently off the market")
 
         assert await detail_page.is_removed() is False
+
+    @patch('scraper.pages.property_detail_page.has_property_details', new_callable=AsyncMock)
+    async def test_is_removed_tier1_selector_error_falls_through(self, mock_has_details, mock_page):
+        """If the Tier-1 query_selector raises (e.g. page crashed mid-
+        query), Tier 1 is skipped silently and the body-text tiers still
+        get a chance to detect."""
+        mock_has_details.return_value = False
+        detail_page = PropertyDetailPage(mock_page)
+        mock_page.query_selector = AsyncMock(side_effect=Exception("Target closed"))
+        mock_page.evaluate = AsyncMock(return_value="property has been removed by the agent")
+
+        # Tier 2 still catches it.
+        assert await detail_page.is_removed() is True
 
     @patch('scraper.pages.property_detail_page.extract_property_details')
     async def test_extract_details(self, mock_extract, mock_page, sample_property_data):
