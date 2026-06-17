@@ -211,6 +211,54 @@ async def _ensure_status(conn, name: str) -> int:
     )
 
 
+async def _properties_column_exists(conn, column_name: str) -> bool:
+    """Schema introspection. The properties table has had columns added
+    and dropped across migrations (e.g. `url`, `full_address`,
+    `address_line1`) and different deployments have different shapes -
+    this lets a single test work everywhere by only naming columns that
+    actually exist."""
+    return await conn.fetchval(
+        """SELECT EXISTS (
+              SELECT 1 FROM information_schema.columns
+              WHERE table_name = 'properties' AND column_name = $1
+           )""",
+        column_name,
+    )
+
+
+async def _insert_snapshot_pair(
+    conn,
+    property_id: str,
+    first_status_id,    # may be None for "available"
+    second_status_id,
+    first_created_at,
+    second_created_at,
+    has_url_column: bool,
+) -> None:
+    """Insert two snapshots for the same property at given timestamps.
+    Conditionally satisfies the `url NOT NULL` constraint when the
+    column exists in this deployment's schema."""
+    url = f"https://www.rightmove.co.uk/properties/{property_id}"
+    if has_url_column:
+        await conn.execute(
+            """INSERT INTO properties (id, property_id, url, status_id, price, created_at)
+               VALUES (gen_random_uuid(), $1, $2, $3, 300000, $4),
+                      (gen_random_uuid(), $1, $2, $5, 300000, $6)""",
+            property_id, url,
+            first_status_id, first_created_at,
+            second_status_id, second_created_at,
+        )
+    else:
+        await conn.execute(
+            """INSERT INTO properties (id, property_id, status_id, price, created_at)
+               VALUES (gen_random_uuid(), $1, $2, 300000, $3),
+                      (gen_random_uuid(), $1, $4, 300000, $5)""",
+            property_id,
+            first_status_id, first_created_at,
+            second_status_id, second_created_at,
+        )
+
+
 @pytest.mark.asyncio
 async def test_get_unsent_snapshots_suppresses_inactive_to_removed():
     """Regression guard for the email-suppression rule in
@@ -253,33 +301,23 @@ async def test_get_unsent_snapshots_suppresses_inactive_to_removed():
         sold_stc_id = await _ensure_status(conn, "SOLD STC")
         under_offer_id = await _ensure_status(conn, "UNDER OFFER")
         removed_id = await _ensure_status(conn, "removed")
+        has_url = await _properties_column_exists(conn, "url")
 
         now = datetime.now()
         old = now - timedelta(hours=2)
         recent = now - timedelta(hours=1)
 
         # SUPPRESS case 1: SOLD STC -> REMOVED
-        await conn.execute(
-            """INSERT INTO properties (id, property_id, status_id, price, created_at)
-               VALUES (gen_random_uuid(), $1, $2, 300000, $3),
-                      (gen_random_uuid(), $1, $4, 300000, $5)""",
-            pid_suppress_sold, sold_stc_id, old, removed_id, recent,
+        await _insert_snapshot_pair(
+            conn, pid_suppress_sold, sold_stc_id, removed_id, old, recent, has_url,
         )
-
         # SUPPRESS case 2: UNDER OFFER -> REMOVED
-        await conn.execute(
-            """INSERT INTO properties (id, property_id, status_id, price, created_at)
-               VALUES (gen_random_uuid(), $1, $2, 300000, $3),
-                      (gen_random_uuid(), $1, $4, 300000, $5)""",
-            pid_suppress_under, under_offer_id, old, removed_id, recent,
+        await _insert_snapshot_pair(
+            conn, pid_suppress_under, under_offer_id, removed_id, old, recent, has_url,
         )
-
-        # CONTROL: NULL -> REMOVED (agent withdrew, no prior sale)
-        await conn.execute(
-            """INSERT INTO properties (id, property_id, status_id, price, created_at)
-               VALUES (gen_random_uuid(), $1, NULL,    300000, $2),
-                      (gen_random_uuid(), $1, $3,      300000, $4)""",
-            pid_keep_available, old, removed_id, recent,
+        # CONTROL: NULL (available) -> REMOVED (agent withdrew, no prior sale)
+        await _insert_snapshot_pair(
+            conn, pid_keep_available, None, removed_id, old, recent, has_url,
         )
 
         repo = PropertyRepository(conn)
