@@ -380,6 +380,63 @@ async def cleanup_handler(payload: Dict[str, Any], task_id: Optional[int] = None
     }
 
 
+# ═══════════════════════════════════════════════════════════════
+# Freshness audit handler
+# ═══════════════════════════════════════════════════════════════
+
+
+async def freshness_audit_handler(
+    payload: Dict[str, Any], task_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Run the lightweight freshness audit (workers/freshness_audit.py).
+
+    Picks N oldest 'completed' properties, fetches each over plain HTTP,
+    and re-queues for Phase 2 anything that shows a removal banner or
+    price/status drift vs the latest snapshot. Closes the
+    Phase-1-stopped-seeing-it gap that strands removed and sold-STC
+    properties at their last-known-good snapshot forever.
+
+    Args:
+        payload: Optional knobs:
+            - batch_size: int (default 100) — properties checked per run
+            - concurrency: int (default 10) — in-flight HTTP requests cap
+        task_id: Optional task ID (used for task chains)
+
+    Returns:
+        Dict with keys: status, checked, re_queued_removed,
+        re_queued_drift, unchanged, errors.
+    """
+    batch_size = payload.get('batch_size', 100)
+    concurrency = payload.get('concurrency', 10)
+    print(f"[FRESHNESS HANDLER] Starting audit "
+          f"(batch_size={batch_size}, concurrency={concurrency})...")
+
+    try:
+        from workers.freshness_audit import run_freshness_audit
+        stats = await run_freshness_audit(
+            batch_size=batch_size, concurrency=concurrency,
+        )
+
+        print(f"[FRESHNESS HANDLER] ✓ Audit complete: "
+              f"{stats['re_queued_removed'] + stats['re_queued_drift']} re-queued, "
+              f"{stats['unchanged']} unchanged, "
+              f"{stats['errors']} errors")
+
+        # Trigger next task in chain if exists
+        if task_id:
+            from workers.scheduler import handle_task_completion
+            await handle_task_completion(task_id)
+
+        return {'status': 'success', **stats}
+
+    except Exception as e:
+        print(f"[FRESHNESS HANDLER] ✗ Audit failed: {e}")
+        import traceback
+        traceback.print_exc()
+        raise
+
+
 # Export all handlers as a dict for easy registration
 TASK_HANDLERS = {
     'scraper': scraper_handler,
@@ -387,4 +444,5 @@ TASK_HANDLERS = {
     'email': email_handler,
     'image': image_handler,
     'cleanup': cleanup_handler,
+    'freshness_audit': freshness_audit_handler,
 }

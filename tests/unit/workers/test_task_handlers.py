@@ -127,6 +127,7 @@ class TestTaskHandlersRegistry:
     def test_all_expected_keys_present(self):
         assert set(TASK_HANDLERS.keys()) == {
             "scraper", "geocoding", "email", "image", "cleanup",
+            "freshness_audit",
         }
 
     def test_scraper_key_points_to_scraper_handler(self):
