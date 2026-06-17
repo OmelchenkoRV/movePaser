@@ -122,18 +122,39 @@ class TestPrimaryBadgeRemoved:
         )
         assert snap.primary_badge is Badge.BACK_TO_MARKET
 
-    def test_new_property_with_status_removed_does_not_get_removed_badge(self):
+    def test_removed_outranks_new_branch_too(self):
         """A brand-new discovery flagged as 'removed' (rare; would happen
-        if Phase 1 discovered an already-withdrawn listing) goes through
-        the NEW branch, which doesn't have a REMOVED arm. It falls
-        through to Badge.NEW because the property is the user's first
-        notification about it - the email mentions 'removed' status text
-        in the card body anyway."""
+        if Phase 1 discovered an already-withdrawn listing) still gets
+        Badge.REMOVED, not Badge.NEW. There's nothing actionable about a
+        property that's already gone; the email shouldn't tempt the user
+        with a 'NEW' lozenge over a withdrawn listing.
+
+        This is also what makes Issue-1 (the bug shipped in this rev)
+        non-recurring: the precedence check sits above EVERY branch,
+        not just status_change. A removed snapshot whose price went NULL
+        and got classified as 'price_change' by the SQL still surfaces
+        as Badge.REMOVED rather than falling through to Badge.UPDATED.
+        """
         snap = _snapshot(
             change_type=ChangeType.NEW,
             status="removed",
         )
-        assert snap.primary_badge is Badge.NEW
+        assert snap.primary_badge is Badge.REMOVED
+
+    def test_removed_outranks_price_change_branch_with_null_price(self):
+        """Regression guard for the Issue-1 bug: a removed snapshot has
+        NULL price, the SQL change-type detector flags it as
+        'price_change' (NULL is DISTINCT from the previous price), and
+        before this fix Badge.PRICE_CHANGE arm fell through to
+        Badge.UPDATED because is_price_reduced/is_price_increased both
+        require price IS NOT NULL."""
+        snap = _snapshot(
+            change_type=ChangeType.PRICE_CHANGE,
+            status="removed",
+            price=None,
+            previous_price=300000,
+        )
+        assert snap.primary_badge is Badge.REMOVED
 
 
 # ---------------------------------------------------------------------------
