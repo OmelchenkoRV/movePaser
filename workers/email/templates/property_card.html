@@ -36,7 +36,14 @@
 
         {# --- Status change --- #}
         {% elif snapshot.change_type.value == 'status_change' %}
-            {% if snapshot.is_back_to_market %}
+            {# REMOVED outranks everything else: once a listing is withdrawn,
+               other status qualifiers are not actionable. Repository-layer
+               suppression already filters expected SOLD STC->REMOVED and
+               UNDER OFFER->REMOVED transitions, so anything reaching this
+               branch is genuinely worth a notification. #}
+            {% if snapshot.is_removed %}
+                <span style="background: #343a40; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">REMOVED</span>
+            {% elif snapshot.is_back_to_market %}
                 <span style="background: #28a745; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">BACK TO MARKET</span>
             {% elif snapshot.is_sold_stc %}
                 <span style="background: #dc3545; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">SOLD STC</span>

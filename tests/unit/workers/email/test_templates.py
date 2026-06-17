@@ -40,6 +40,14 @@ class MockSnapshot:
         self.change_type = kwargs.get('change_type', ChangeType.NEW)
         self.previous_price = kwargs.get('previous_price')
         self.previous_status = kwargs.get('previous_status')
+        # Badge predicates the template branches on. Default to False so
+        # callers only opt-in to the badge they want to render.
+        self.is_sold_stc = kwargs.get('is_sold_stc', False)
+        self.is_under_offer = kwargs.get('is_under_offer', False)
+        self.is_price_reduced = kwargs.get('is_price_reduced', False)
+        self.is_price_increased = kwargs.get('is_price_increased', False)
+        self.is_back_to_market = kwargs.get('is_back_to_market', False)
+        self.is_removed = kwargs.get('is_removed', False)
 
 
 def truncate_description(description: str, max_length: int = 500) -> str:
@@ -230,3 +238,45 @@ def test_template_filters():
 
     assert truncate_description(None) == "No description available"
     assert truncate_description('') == "No description available"
+
+
+def test_removed_badge_renders_in_property_card(jinja_env):
+    """A status-change snapshot with is_removed=True must render the
+    REMOVED badge (not fall through to the generic teal STATUS_CHANGE
+    badge or to BACK TO MARKET).
+    """
+    template = jinja_env.get_template('property_card.html')
+    snapshot = MockSnapshot(
+        property_id='999999',
+        change_type=ChangeType.STATUS_CHANGE,
+        status='removed',
+        previous_status='Available',
+        is_removed=True,
+    )
+    html = template.render(snapshot=snapshot)
+
+    assert 'REMOVED' in html
+    # The dark-slate background is the chosen REMOVED colour.
+    assert '#343a40' in html
+    # And it must NOT also render the generic STATUS_CHANGE teal banner.
+    assert 'STATUS: removed' not in html
+    assert '#17a2b8' not in html
+
+
+def test_removed_outranks_back_to_market_in_template(jinja_env):
+    """When both is_removed and is_back_to_market would match (REMOVED
+    is technically a status-change away from SOLD STC), the template
+    must pick REMOVED - matching primary_badge precedence in models.py.
+    """
+    template = jinja_env.get_template('property_card.html')
+    snapshot = MockSnapshot(
+        change_type=ChangeType.STATUS_CHANGE,
+        status='removed',
+        previous_status='SOLD STC',
+        is_removed=True,
+        is_back_to_market=True,  # shape-matches; REMOVED still wins
+    )
+    html = template.render(snapshot=snapshot)
+
+    assert 'REMOVED' in html
+    assert 'BACK TO MARKET' not in html

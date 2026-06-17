@@ -32,6 +32,7 @@ class Badge(str, Enum):
     PRICE_REDUCED = 'price_reduced'
     PRICE_INCREASED = 'price_increased'
     BACK_TO_MARKET = 'back_to_market'
+    REMOVED = 'removed'
     STATUS_CHANGE = 'status_change'
     UPDATED = 'updated'
 
@@ -102,6 +103,17 @@ class PropertySnapshot:
         )
 
     @property
+    def is_removed(self) -> bool:
+        """Property withdrawn by agent (or 410/404 on Rightmove).
+
+        The repository layer suppresses *expected* removals (SOLD STC ->
+        REMOVED, UNDER OFFER -> REMOVED), so any REMOVED snapshot that
+        reaches the email render is an unexpected withdrawal worth
+        notifying about.
+        """
+        return self.status is not None and 'REMOVED' in self.status.upper()
+
+    @property
     def primary_badge(self) -> Badge:
         """
         The single badge that best represents this snapshot for the summary.
@@ -131,6 +143,14 @@ class PropertySnapshot:
                 return Badge.PRICE_INCREASED
             return Badge.UPDATED
         if self.change_type == ChangeType.STATUS_CHANGE:
+            # REMOVED is terminal - outranks BACK TO MARKET / SOLD STC
+            # because once a property is withdrawn, no other status
+            # qualifier is actionable. Repository-layer suppression
+            # already filtered the "expected" SOLD STC -> REMOVED and
+            # UNDER OFFER -> REMOVED transitions, so anything reaching
+            # here is genuinely worth notifying.
+            if self.is_removed:
+                return Badge.REMOVED
             if self.is_back_to_market:
                 return Badge.BACK_TO_MARKET
             if self.is_sold_stc:
@@ -149,6 +169,7 @@ BADGE_SUMMARY_LABELS = [
     (Badge.PRICE_REDUCED, 'price reduced'),
     (Badge.PRICE_INCREASED, 'price increased'),
     (Badge.BACK_TO_MARKET, 'back to market'),
+    (Badge.REMOVED, 'removed'),
     (Badge.STATUS_CHANGE, 'status change'),
     (Badge.UPDATED, 'other'),
 ]

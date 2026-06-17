@@ -13,11 +13,24 @@ class PropertyDetailPage(BasePage):
     Encapsulates selectors and extraction logic
     """
 
-    # Specific Rightmove removal wording. Generic phrases such as
-    # "off the market" or "property you're looking for" are deliberately
-    # excluded - they appear in unrelated UI on live property pages.
+    # Tier 1 signal: stable BEM class Rightmove ships on the unpublished
+    # banner. Existence of any element matching this prefix is decisive -
+    # the wrapper is purpose-built for the removed state and never
+    # appears on live listings.
+    UNPUBLISHED_BANNER_SELECTOR = "div[class*='propertyUnpublished']"
+
+    # Tier 2 signal: exact wording Rightmove only renders on the agent-
+    # withdrawal banner, even in the "blurred details" mode where
+    # PAGE_MODEL still ships data alongside the banner. Safe to trust
+    # the phrase regardless of has_property_details.
+    STRONG_REMOVAL_PHRASE = "property has been removed by the agent"
+
+    # Tier 3 signals: generic removal-shaped wording that could appear on
+    # cookie banners or footer copy on live pages. Only trusted when no
+    # property data is detected. Generic phrases such as "off the market"
+    # or "property you're looking for" are deliberately excluded - they
+    # appear in unrelated UI on live property pages.
     REMOVED_PHRASES = (
-        "property has been removed by the agent",
         "removed by the agent",
         "couldn't find the property",
         "removed the details",
@@ -48,19 +61,40 @@ class PropertyDetailPage(BasePage):
 
     async def is_removed(self) -> bool:
         """
-        Check if property has been completely removed (no details available).
+        Three-tier removal detection, ordered most-specific to most-lenient.
 
-        Authoritative signal first: if real property data is present on the
-        page, it is not removed - regardless of any removal-shaped text
-        elsewhere in the DOM (cookie banners, save-search prompts, footer
-        copy, etc.). Only when no property data is detected do we fall back
-        to scanning for specific Rightmove removal phrases.
+        Tier 1: stable BEM class selector. Existence of any element
+        matching `div[class*='propertyUnpublished']` is decisive - the
+        wrapper is purpose-built for the removed state.
+
+        Tier 2: strong phrase in body text. Catches the "blurred details"
+        mode where Rightmove still ships PAGE_MODEL data alongside an
+        obfuscated-class banner. The phrase is specific to the agent-
+        withdrawal banner, so it's safe to trust even when
+        has_property_details() returns True - which is why the old
+        ordering (has_property_details first) silently missed this case.
+
+        Tier 3: weak phrases with no-data guard. Catches any 404-shaped
+        page that doesn't render either of the above signals; the no-data
+        guard prevents cookie-banner false positives on live pages.
         """
+        # Tier 1
+        try:
+            if await self.page.query_selector(self.UNPUBLISHED_BANNER_SELECTOR):
+                return True
+        except Exception:
+            pass
+
+        # Tier 2 + Tier 3 share one body-text read.
+        page_text = await self.evaluate("() => document.body.innerText")
+        page_text_lower = page_text.lower()
+
+        if self.STRONG_REMOVAL_PHRASE in page_text_lower:
+            return True
+
         if await has_property_details(self.page):
             return False
 
-        page_text = await self.evaluate("() => document.body.innerText")
-        page_text_lower = page_text.lower()
         return any(phrase in page_text_lower for phrase in self.REMOVED_PHRASES)
 
     async def extract_details(self) -> Dict:
