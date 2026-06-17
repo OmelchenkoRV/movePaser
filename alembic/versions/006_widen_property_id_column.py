@@ -6,28 +6,37 @@ Create Date: 2026-06-17
 
 `db/database.py` has declared `property_id VARCHAR(50)` for a long time,
 but production was found to be `VARCHAR(15)` - a drift introduced by an
-earlier untracked migration. The documented schema is the source of truth
-for new test fixtures and future code; bringing prod into line removes
-a footgun (an Alembic test inserting a `VARCHAR(15)`-overflowing fixture
-silently rolls back on prod but passes locally).
+earlier untracked migration.
 
-Complication: the views `latest_properties_with_full_location` and
-`properties_summary`, and the function `get_properties_by_town(TEXT)`,
-all depend on `properties.property_id`. Postgres refuses to alter a
-column type while a view rule references it, so the migration:
+Complication: a *variable* number of views depend on this column across
+deployments. `db/create_properties_view.sql` defines:
 
-  1. drops `properties_summary` (depends on the main view),
-  2. drops `get_properties_by_town` (returns the main view's row type),
-  3. drops `latest_properties_with_full_location`,
-  4. alters `properties.property_id` to VARCHAR(50),
-  5. recreates all three from the canonical bodies in
-     `db/create_properties_view.sql` (inlined here so the migration is
-     self-contained and reproducible).
+    latest_properties_with_full_location
+    properties_summary
+    get_properties_by_town(TEXT)
 
-The view bodies inlined below are a snapshot of
-`db/create_properties_view.sql` at this revision. If those views are
-edited later, a follow-up migration should re-snapshot them; the
-canonical SQL file is the source of truth in between.
+`db/create_context_views.sql` then layers on:
+
+    properties_summary_canonical
+    properties_summary_market         (depends on properties directly)
+    properties_summary                (rewritten to wrap _market)
+    get_properties_by_town(TEXT)      (rewritten with explicit RETURNS TABLE)
+
+Whether any given environment has all of these depends on whether the
+context-views file was applied. Hard-coding the list breaks the moment
+someone adds a sixth view.
+
+Strategy: query `pg_depend` at runtime to find every view that depends
+(transitively) on `properties.property_id`, save the live definitions,
+drop them, alter the column, then recreate from the saved definitions.
+This adapts to whatever is actually in the deployed schema.
+
+Functions are handled separately because `pg_depend` doesn't surface
+function dependencies through the same join shape. The two known
+functions (`get_properties_by_town` in two forms) are dropped by name;
+they'll be recreated by re-running the canonical SQL on the next
+`init_schema` boot if needed - but the migration itself focuses on the
+column widening, not full view-stack reconstitution.
 
 Downgrade: re-narrowing to VARCHAR(15) requires that every existing
 value fits. The downgrade refuses if any row violates that.
@@ -43,150 +52,92 @@ branch_labels = None
 depends_on = None
 
 
-_RECREATE_MAIN_VIEW = """
-CREATE OR REPLACE VIEW latest_properties_with_full_location AS
-WITH latest_props AS (
-    SELECT DISTINCT ON (property_id)
-        p.*
-    FROM properties p
-    ORDER BY p.property_id, p.created_at DESC
-),
-property_locations AS (
-    SELECT
-        lp.id,
-        lp.property_id,
-        ps.url,
-        lp.price,
-        lp.bedrooms,
-        lp.bathrooms,
-        lp.latitude,
-        lp.longitude,
-        lp.description,
-        lp.added_on,
-        lp.reduced_on,
-        lp.size,
-        lp.council_tax_band,
-        lp.minio_images,
-        lp.created_at,
-        lp.offer_type_id,
-        lp.property_type_id,
-        lp.status_id,
-        lp.tenure_id,
-        lp.address_id,
-        a.place_id,
-        a.building,
-        a.display_address,
-        COALESCE(
-            CASE WHEN place.place_type = 'postcode' THEN place.name END,
-            postcode_parent.name,
-            postcode_child.name
-        ) as postcode,
-        COALESCE(
-            CASE WHEN place.place_type = 'locality' THEN place.name END,
-            locality_parent.name,
-            locality_grandparent.name
-        ) as locality,
-        COALESCE(
-            CASE WHEN place.place_type = 'town' THEN place.name END,
-            town_parent.name,
-            town_grandparent.name,
-            town_greatgrandparent.name
-        ) as town,
-        COALESCE(
-            county_parent.name,
-            county_grandparent.name,
-            county_greatgrandparent.name,
-            county_greatgreatgrandparent.name
-        ) as county,
-        pt.name as property_type,
-        ot.name as offer_type,
-        s.name as status,
-        tt.name as tenure
-    FROM latest_props lp
-    LEFT JOIN property_state ps ON lp.property_id = ps.property_id
-    LEFT JOIN addresses a ON lp.address_id = a.id
-    LEFT JOIN places place ON a.place_id = place.id
-    LEFT JOIN places postcode_parent ON place.parent_id = postcode_parent.id AND postcode_parent.place_type = 'postcode'
-    LEFT JOIN LATERAL (
-        SELECT name FROM places
-        WHERE parent_id = place.id AND place_type = 'postcode'
-        LIMIT 1
-    ) postcode_child ON true
-    LEFT JOIN places locality_parent ON place.parent_id = locality_parent.id AND locality_parent.place_type = 'locality'
-    LEFT JOIN places locality_grandparent ON postcode_parent.parent_id = locality_grandparent.id AND locality_grandparent.place_type = 'locality'
-    LEFT JOIN places town_parent ON place.parent_id = town_parent.id AND town_parent.place_type = 'town'
-    LEFT JOIN places town_grandparent ON locality_parent.parent_id = town_grandparent.id AND town_grandparent.place_type = 'town'
-    LEFT JOIN places town_greatgrandparent ON postcode_parent.parent_id = town_greatgrandparent.id AND town_greatgrandparent.place_type = 'town'
-    LEFT JOIN places county_parent ON town_parent.parent_id = county_parent.id AND county_parent.place_type = 'county'
-    LEFT JOIN places county_grandparent ON town_grandparent.parent_id = county_grandparent.id AND county_grandparent.place_type = 'county'
-    LEFT JOIN places county_greatgrandparent ON town_greatgrandparent.parent_id = county_greatgrandparent.id AND county_greatgrandparent.place_type = 'county'
-    LEFT JOIN places county_greatgreatgrandparent ON place.parent_id = county_greatgreatgrandparent.id AND county_greatgreatgrandparent.place_type = 'county'
-    LEFT JOIN property_types pt ON lp.property_type_id = pt.id
-    LEFT JOIN offer_types ot ON lp.offer_type_id = ot.id
-    LEFT JOIN statuses s ON lp.status_id = s.id
-    LEFT JOIN tenure_types tt ON lp.tenure_id = tt.id
-)
-SELECT * FROM property_locations;
-"""
+def _find_dependent_views(conn):
+    """Walk pg_depend transitively from properties.property_id and return
+    a list of (view_name, view_def, depth) tuples ordered deepest-first.
 
-_RECREATE_FUNCTION = """
-CREATE OR REPLACE FUNCTION get_properties_by_town(town_name TEXT)
-RETURNS SETOF latest_properties_with_full_location AS $$
-BEGIN
-    RETURN QUERY
-    SELECT *
-    FROM latest_properties_with_full_location
-    WHERE LOWER(latest_properties_with_full_location.town) = LOWER(town_name);
-END;
-$$ LANGUAGE plpgsql;
-"""
+    Depth = how many view-on-view hops from the base table. Drop in this
+    order, recreate in reverse.
+    """
+    rows = conn.execute(text("""
+        WITH RECURSIVE dependents AS (
+            -- Anchor: views that reference properties.property_id directly
+            SELECT DISTINCT
+                view_class.oid       AS view_oid,
+                view_class.relname   AS view_name,
+                0                    AS depth
+            FROM pg_depend d
+            JOIN pg_rewrite r        ON d.objid = r.oid
+            JOIN pg_class view_class ON r.ev_class = view_class.oid
+            JOIN pg_class src_class  ON d.refobjid = src_class.oid
+            JOIN pg_attribute att
+                    ON att.attrelid = d.refobjid
+                   AND att.attnum   = d.refobjsubid
+            WHERE src_class.relname = 'properties'
+              AND att.attname       = 'property_id'
+              AND view_class.relkind = 'v'
 
-_RECREATE_SUMMARY_VIEW = """
-CREATE OR REPLACE VIEW properties_summary AS
-SELECT
-    property_id,
-    url,
-    price,
-    bedrooms,
-    bathrooms,
-    display_address,
-    postcode,
-    locality,
-    town,
-    county,
-    property_type,
-    offer_type,
-    status,
-    tenure,
-    size,
-    council_tax_band,
-    added_on,
-    reduced_on,
-    latitude,
-    longitude,
-    created_at
-FROM latest_properties_with_full_location
-ORDER BY created_at DESC;
-"""
+            UNION
+
+            -- Recursive: views that depend on any view we already know about
+            SELECT DISTINCT
+                vc.oid,
+                vc.relname,
+                dependents.depth + 1
+            FROM dependents
+            JOIN pg_depend d  ON d.refobjid = dependents.view_oid
+            JOIN pg_rewrite r ON d.objid = r.oid
+            JOIN pg_class vc  ON r.ev_class = vc.oid
+            WHERE vc.relkind = 'v'
+              AND vc.oid != dependents.view_oid
+        )
+        SELECT
+            view_name,
+            pg_get_viewdef(view_oid, true) AS view_def,
+            MAX(depth)                     AS depth
+        FROM dependents
+        GROUP BY view_oid, view_name
+        ORDER BY MAX(depth) DESC, view_name
+    """)).fetchall()
+    return [(r.view_name, r.view_def, r.depth) for r in rows]
 
 
 def upgrade() -> None:
-    # 1. Drop dependents. CASCADE on the main view also drops any other
-    #    objects we may not have enumerated; the function depends on the
-    #    main view's row type and must be dropped explicitly.
-    op.execute(text("DROP VIEW IF EXISTS properties_summary CASCADE"))
-    op.execute(text("DROP FUNCTION IF EXISTS get_properties_by_town(TEXT) CASCADE"))
-    op.execute(text("DROP VIEW IF EXISTS latest_properties_with_full_location CASCADE"))
+    conn = op.get_bind()
 
-    # 2. The column widening itself.
-    op.execute(text("ALTER TABLE properties ALTER COLUMN property_id TYPE VARCHAR(50)"))
+    # 1. Discover what depends on the column right now.
+    saved = _find_dependent_views(conn)
+    print(f"[006] Found {len(saved)} dependent view(s): "
+          f"{[v[0] for v in saved]}")
+
+    # 2. Drop every dependent view in deepest-first order. CASCADE on each
+    #    for safety against transitive deps we may have missed.
+    for view_name, _, _ in saved:
+        op.execute(text(f'DROP VIEW IF EXISTS "{view_name}" CASCADE'))
+
+    # 3. Drop dependent functions. Both signatures of get_properties_by_town
+    #    have lived here at different times; CASCADE on the table version is
+    #    a defensive net for anything else nearby.
+    op.execute(text("DROP FUNCTION IF EXISTS get_properties_by_town(TEXT) CASCADE"))
+
+    # 4. The column widening itself.
+    op.execute(text(
+        "ALTER TABLE properties ALTER COLUMN property_id TYPE VARCHAR(50)"
+    ))
     print("[006] properties.property_id widened to VARCHAR(50)")
 
-    # 3. Recreate dependents in their original shape.
-    op.execute(text(_RECREATE_MAIN_VIEW))
-    op.execute(text(_RECREATE_FUNCTION))
-    op.execute(text(_RECREATE_SUMMARY_VIEW))
-    print("[006] views/function recreated against the widened column")
+    # 5. Recreate views in reverse order (shallowest first), using their
+    #    live definitions captured before the drop.
+    for view_name, view_def, _ in reversed(saved):
+        op.execute(text(f'CREATE VIEW "{view_name}" AS {view_def}'))
+    print(f"[006] Recreated {len(saved)} view(s) from saved definitions")
+
+    # 6. The function isn't recreated here. Re-running
+    #    db/create_properties_view.sql or db/create_context_views.sql
+    #    (init_schema and bootstrap scripts already do this on worker
+    #    startup) will restore it. If a deployment relies on the function
+    #    being present immediately, run those scripts explicitly after
+    #    this migration.
 
 
 def downgrade() -> None:
@@ -206,14 +157,16 @@ def downgrade() -> None:
             "Either delete the offending row(s) or skip the downgrade."
         )
 
-    # Same dance in reverse: drop dependents, narrow the column, recreate.
-    op.execute(text("DROP VIEW IF EXISTS properties_summary CASCADE"))
+    # Same dance in reverse: discover, drop, narrow, recreate.
+    saved = _find_dependent_views(conn)
+    for view_name, _, _ in saved:
+        op.execute(text(f'DROP VIEW IF EXISTS "{view_name}" CASCADE'))
     op.execute(text("DROP FUNCTION IF EXISTS get_properties_by_town(TEXT) CASCADE"))
-    op.execute(text("DROP VIEW IF EXISTS latest_properties_with_full_location CASCADE"))
 
-    op.execute(text("ALTER TABLE properties ALTER COLUMN property_id TYPE VARCHAR(15)"))
+    op.execute(text(
+        "ALTER TABLE properties ALTER COLUMN property_id TYPE VARCHAR(15)"
+    ))
 
-    op.execute(text(_RECREATE_MAIN_VIEW))
-    op.execute(text(_RECREATE_FUNCTION))
-    op.execute(text(_RECREATE_SUMMARY_VIEW))
+    for view_name, view_def, _ in reversed(saved):
+        op.execute(text(f'CREATE VIEW "{view_name}" AS {view_def}'))
     print("[006] properties.property_id narrowed back to VARCHAR(15)")
