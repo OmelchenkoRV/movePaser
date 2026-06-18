@@ -289,7 +289,18 @@ class ScraperService:
 
     async def _handle_removed_property(self, property_id: str) -> Dict:
         """
-        Handle property that has been removed by agent
+        Handle property that has been removed by agent.
+
+        Inherits display fields from the last-known snapshot (price,
+        bedrooms, property_type, address, description, etc.) so the
+        notification email card stays recognisable. The REMOVED badge
+        alone signals the withdrawal; the rest of the card should show
+        what the property WAS, not a wall of "Price not available - N/A
+        bed Unknown type" placeholders.
+
+        Status is intentionally NOT inherited - we set it to 'removed'
+        so the snapshot's status_id points at the removed row, which is
+        what is_removed and the email suppression rule key off.
 
         Args:
             property_id: Property ID
@@ -299,12 +310,42 @@ class ScraperService:
         """
         print("  [REMOVED] Property has been removed - saving tracking record")
 
-        data = {
+        # Inherit from the most recent snapshot if one exists.
+        latest = await self.db.get_latest_snapshot(property_id)
+
+        data: Dict = {
             'property_id': property_id,
             'removed': True,
             'status': 'removed',
-            'description': 'Property removed by agent'
         }
+
+        if latest:
+            # Inherit scalar display fields when present.
+            for key in (
+                'price', 'bedrooms', 'bathrooms', 'description',
+                'added_on', 'reduced_on', 'size', 'council_tax_band',
+                'full_address',
+            ):
+                value = latest.get(key)
+                if value is not None:
+                    data[key] = value
+            # Coordinates expected as a dict by insert_property.
+            lat, lon = latest.get('latitude'), latest.get('longitude')
+            if lat is not None and lon is not None:
+                data['coordinates'] = {'latitude': lat, 'longitude': lon}
+            # Lookup NAMES so insert_property's get_or_create paths reuse
+            # the same rows. offer_type maps to price_qualifier on data.
+            if latest.get('property_type'):
+                data['property_type'] = latest['property_type']
+            if latest.get('offer_type'):
+                data['price_qualifier'] = latest['offer_type']
+            if latest.get('tenure'):
+                data['tenure'] = latest['tenure']
+        else:
+            # First-ever observation is already gone - we have no prior
+            # data to inherit. Fall back to the placeholder so the email
+            # has SOMETHING to render rather than NULLs everywhere.
+            data['description'] = 'Property removed by agent'
 
         success, _ = await self.db.insert_property(data)
 

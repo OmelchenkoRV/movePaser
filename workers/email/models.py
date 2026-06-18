@@ -125,7 +125,17 @@ class PropertySnapshot:
         Within NEW and PRICE_CHANGE, Sold STC / Under Offer outrank the price
         badge: once a property is sold its price movement is informational
         only, not a buying decision. A return to market is its own badge.
+
+        REMOVED outranks EVERY branch: when a listing is withdrawn the
+        scraper writes a snapshot with NULL price, which the SQL classifies
+        as 'price_change' (NULL is DISTINCT from the previous price). If we
+        only checked REMOVED inside the STATUS_CHANGE arm, withdrawn
+        properties would fall through to Badge.UPDATED for that case -
+        which is the bug we shipped a fix for in this revision.
         """
+        if self.is_removed:
+            return Badge.REMOVED
+
         if self.change_type == ChangeType.NEW:
             if self.is_sold_stc:
                 return Badge.SOLD_STC

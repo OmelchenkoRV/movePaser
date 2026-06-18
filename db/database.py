@@ -977,16 +977,39 @@ class DatabaseConnector:
             return address_id
 
     async def get_latest_snapshot(self, property_id: str) -> Optional[Dict]:
-        """Get the most recent snapshot for a property"""
+        """Get the most recent snapshot for a property.
+
+        Returns lookup IDs (status_id, property_type_id, etc.) AND their
+        resolved names (status, property_type, etc.) plus the joined
+        address display string. The names are needed by
+        `_handle_removed_property` to write an *inherited* removed
+        snapshot via insert_property's name->ID resolution; the legacy
+        has_changes() caller only consumes the IDs and ignores the new
+        columns.
+        """
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow("""
-                SELECT property_id, price, status_id, full_address,
-                       address_line1, bedrooms,
-                       property_type_id, description,
-                       latitude, longitude, offer_type_id, reduced_on, tenure_id
-                FROM properties
-                WHERE property_id = $1
-                ORDER BY created_at DESC
+                SELECT
+                    p.property_id, p.price, p.status_id,
+                    p.bedrooms, p.bathrooms,
+                    p.property_type_id, p.description,
+                    p.latitude, p.longitude,
+                    p.offer_type_id, p.reduced_on, p.added_on,
+                    p.size, p.council_tax_band, p.tenure_id,
+                    p.address_id,
+                    a.display_address           AS full_address,
+                    s.name                      AS status,
+                    pt.name                     AS property_type,
+                    ot.name                     AS offer_type,
+                    tt.name                     AS tenure
+                FROM properties p
+                LEFT JOIN addresses      a  ON a.id  = p.address_id
+                LEFT JOIN statuses       s  ON s.id  = p.status_id
+                LEFT JOIN property_types pt ON pt.id = p.property_type_id
+                LEFT JOIN offer_types    ot ON ot.id = p.offer_type_id
+                LEFT JOIN tenure_types   tt ON tt.id = p.tenure_id
+                WHERE p.property_id = $1
+                ORDER BY p.created_at DESC
                 LIMIT 1
             """, property_id)
             return dict(row) if row else None
