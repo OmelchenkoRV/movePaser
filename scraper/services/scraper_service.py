@@ -341,6 +341,16 @@ class ScraperService:
                 data['price_qualifier'] = latest['offer_type']
             if latest.get('tenure'):
                 data['tenure'] = latest['tenure']
+            # Inherit the address pointer directly. Without this, the
+            # downstream insert_property() call goes through
+            # get_or_create_address(building=None, place_id=None, ...),
+            # which returns None due to its early-out guard, and the
+            # snapshot ends up with address_id=NULL. The email then
+            # renders "Location not available" even though every other
+            # display field inherited correctly. (Bug observed for
+            # properties 171537146 / 171522491 / 171513197.)
+            if latest.get('address_id') is not None:
+                data['address_id'] = latest['address_id']
         else:
             # First-ever observation is already gone - we have no prior
             # data to inherit. Fall back to the placeholder so the email

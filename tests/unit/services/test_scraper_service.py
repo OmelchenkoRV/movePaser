@@ -455,3 +455,119 @@ class TestScraperService:
 
         # Browser restarted - the tab is poisoned
         on_browser_crash.assert_called_once()
+
+
+@pytest.mark.asyncio
+class TestHandleRemovedPropertyInheritance:
+    """Regression guard for the 'Location not available' bug shipped in
+    the first removed-inheritance pass.
+
+    Symptom: removed-property emails carried inherited price / bedrooms /
+    description but the address column rendered 'Location not available'.
+
+    Root cause: _handle_removed_property passed `full_address` (display
+    string) but not the `address_id` itself. db.insert_property then
+    routed through get_or_create_address(building=None, place_id=None,
+    display_address=...) which has an early-out returning None when both
+    building and place_id are absent - so the new removed snapshot's
+    address_id stayed NULL, the email's LEFT JOIN addresses returned
+    NULL, and the template fell through to 'Location not available'.
+
+    Fix: inherit address_id directly. The repository now also short-
+    circuits the resolver when address_id is pre-populated.
+    """
+
+    async def test_removed_property_inherits_address_id(
+        self,
+        mock_search_results_page,
+        mock_property_detail_page,
+        mock_database,
+        mock_property_state_service,
+        mock_property_scrapes_service,
+    ):
+        # Previous snapshot exists with a real address_id and the other
+        # inherited fields. _handle_removed_property must include all of
+        # them in the data dict passed to db.insert_property - and
+        # crucially must include address_id.
+        mock_database.get_latest_snapshot = AsyncMock(return_value={
+            'property_id': '171522491',
+            'price': 305000,
+            'bedrooms': '4',
+            'property_type': 'Terraced house',
+            'description': 'Offered to the market with no onward chain...',
+            'address_id': 1521,                # the canonical address row
+            'full_address': 'Catherine Street, Battle, Reading, Berkshire, RG30 1DE',
+            'latitude': 51.456,
+            'longitude': -0.978,
+            'added_on': '28/01/2026',
+            'reduced_on': None,
+            'bathrooms': '1',
+            'size': None,
+            'council_tax_band': 'C',
+            'offer_type': 'Guide Price',
+            'tenure': 'Freehold',
+            'status': 'Available',
+            'status_id': None,
+        })
+        mock_database.insert_property = AsyncMock(return_value=(True, 'inserted'))
+
+        service = ScraperService(
+            search_page=mock_search_results_page,
+            detail_page=mock_property_detail_page,
+            db=mock_database,
+            state_service=mock_property_state_service,
+            scrapes_service=mock_property_scrapes_service,
+        )
+
+        await service._handle_removed_property('171522491')
+
+        # The data dict passed to insert_property must carry address_id.
+        # That's the fix - without it, the resolver returns None and the
+        # snapshot ends up with NULL address_id.
+        insert_call = mock_database.insert_property.await_args
+        assert insert_call is not None, "_handle_removed_property must call insert_property"
+        data = insert_call.args[0]
+        assert data.get('address_id') == 1521, (
+            "address_id must be inherited so the removed snapshot points at "
+            "the same address row as the previous good snapshot"
+        )
+        # Sanity check the other display fields are still inherited too.
+        assert data.get('price') == 305000
+        assert data.get('bedrooms') == '4'
+        assert data.get('description', '').startswith('Offered to the market')
+        # Status is explicitly forced to 'removed' regardless of what the
+        # previous snapshot had.
+        assert data.get('status') == 'removed'
+        assert data.get('removed') is True
+
+    async def test_removed_property_with_no_history_falls_back_to_placeholder(
+        self,
+        mock_search_results_page,
+        mock_property_detail_page,
+        mock_database,
+        mock_property_state_service,
+        mock_property_scrapes_service,
+    ):
+        """First-ever observation of an already-withdrawn listing has no
+        previous snapshot to inherit from. The placeholder description
+        and a NULL address are acceptable - the email card will look
+        sparse, but it's the rare case (a property we never saw alive)."""
+        mock_database.get_latest_snapshot = AsyncMock(return_value=None)
+        mock_database.insert_property = AsyncMock(return_value=(True, 'inserted'))
+
+        service = ScraperService(
+            search_page=mock_search_results_page,
+            detail_page=mock_property_detail_page,
+            db=mock_database,
+            state_service=mock_property_state_service,
+            scrapes_service=mock_property_scrapes_service,
+        )
+
+        await service._handle_removed_property('never_seen')
+
+        data = mock_database.insert_property.await_args.args[0]
+        assert data.get('status') == 'removed'
+        # No address_id to inherit
+        assert 'address_id' not in data
+        # Falls back to the placeholder so the card has *something*
+        assert data.get('description') == 'Property removed by agent'
