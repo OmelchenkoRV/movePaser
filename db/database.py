@@ -1220,16 +1220,22 @@ class DatabaseConnector:
                 postcode=None
             )
 
-            # Create address (references locality, not postcode). Passing
-            # coordinates enables the step-3b coord-based dedup so we reuse
-            # an existing geocoded canonical row at the same lat/lon instead
-            # of inserting a stub the geocoder will later merge.
-            address_id = await self.get_or_create_address(
-                building=address_line1,
-                place_id=locality_place_id,
-                display_address=full_address,
-                coordinates=coordinates,
-            )
+            # Reuse a pre-resolved address_id when the caller supplied one
+            # (the removed-property inheritance path in
+            # ScraperService._handle_removed_property uses this so the
+            # withdrawn snapshot points at the same address row as the
+            # last good snapshot). Skip the get_or_create_address ladder
+            # for this case - it can't help when we already know the
+            # right row, and its early-out guard would return None if
+            # both building and place_id are absent.
+            address_id = data.get("address_id")
+            if address_id is None:
+                address_id = await self.get_or_create_address(
+                    building=address_line1,
+                    place_id=locality_place_id,
+                    display_address=full_address,
+                    coordinates=coordinates,
+                )
 
             # Backfill coordinates on older snapshots that are missing them
             # (handles rows created before coordinate extraction was working)
