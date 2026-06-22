@@ -26,6 +26,7 @@ from workers.freshness_audit import (
     extract_price_and_status,
     decide_and_apply,
     check_property,
+    fetch_candidates,
 )
 from workers.task_handlers import TASK_HANDLERS, freshness_audit_handler
 
@@ -186,10 +187,20 @@ class TestDecideAndApply:
 
         assert outcome == "re_queued_removed"
         sqls = _executed_sqls(conn)
-        assert any("scrape_status = 'idle'" in s for s in sqls)
+        assert any("scrape_status   = 'idle'" in s for s in sqls)
         # Property id was passed as the only positional arg to UPDATE.
         update_call = conn.execute.await_args_list[0]
         assert update_call.args[1] == "P1"
+        # Re-queue path must ALSO bump last_checked_at in the same
+        # UPDATE - otherwise re-queued properties linger in the
+        # "haven't been checked in 7 days" stale cohort until Phase 2
+        # catches them, which roughly halved the audit's effective
+        # drain rate in production (~37/day net vs 100/day configured).
+        assert any("last_checked_at = now()" in s for s in sqls), (
+            "Re-queue path must bump last_checked_at: the audit just "
+            "checked the property over HTTP, the re-queue only signals "
+            "Phase 2 should confirm."
+        )
 
     async def test_price_drift_marks_idle(self):
         conn = _capture_conn()
@@ -199,7 +210,10 @@ class TestDecideAndApply:
         outcome = await decide_and_apply(conn, candidate, signal)
 
         assert outcome == "re_queued_drift"
-        assert any("scrape_status = 'idle'" in s for s in _executed_sqls(conn))
+        sqls = _executed_sqls(conn)
+        assert any("scrape_status   = 'idle'" in s for s in sqls)
+        # Same invariant as the removal-signal case.
+        assert any("last_checked_at = now()" in s for s in sqls)
 
     async def test_price_match_does_not_mark_idle(self):
         conn = _capture_conn()
@@ -380,3 +394,52 @@ class TestHandlerRegistration:
     def test_freshness_audit_key_in_task_handlers(self):
         assert "freshness_audit" in TASK_HANDLERS
         assert TASK_HANDLERS["freshness_audit"] is freshness_audit_handler
+
+
+# ---------------------------------------------------------------------------
+# fetch_candidates SQL — exclude already-removed properties
+# ---------------------------------------------------------------------------
+
+
+class TestFetchCandidatesExcludesRemoved:
+    """Regression guard: fetch_candidates must NOT pull already-removed
+    properties into the audit batch.
+
+    Removal is terminal under the same property_id - Rightmove gives
+    re-listings new ids. Including removed properties burns audit
+    capacity (and one Rightmove HTTP request each) on confirming
+    something we already know.
+    """
+
+    async def test_query_filters_removed_status_name(self):
+        """Read-level assertion: the SQL contains the exclusion clause.
+        This is a syntactic guard - if someone rewrites the query and
+        drops the filter, this test catches it without needing a live DB."""
+        import inspect as _inspect
+        source = _inspect.getsource(fetch_candidates)
+        assert "removed" in source.lower(), (
+            "fetch_candidates must exclude already-removed properties; "
+            "expected 'removed' filter in the query"
+        )
+        # Specifically the LOWER comparison form we use.
+        assert "lower(latest_status_name)" in source.lower(), (
+            "fetch_candidates must use case-insensitive comparison "
+            "against 'removed' (statuses table holds it lowercase)"
+        )
+
+    async def test_call_executes_filtered_query_against_mock_conn(self):
+        """Behavioural assertion: call fetch_candidates with a mock conn
+        that records the SQL it was passed, and confirm the filter is
+        actually being sent to Postgres (not just present in source)."""
+        conn = MagicMock()
+        conn.fetch = AsyncMock(return_value=[])
+
+        await fetch_candidates(conn, batch_size=10)
+
+        conn.fetch.assert_awaited_once()
+        sql = conn.fetch.await_args.args[0]
+        # The filter must be in the WHERE clause that runs in production.
+        normalised = " ".join(sql.split()).lower()
+        assert "lower(latest_status_name) <> 'removed'" in normalised
+        # And it must still be ordered by last_checked_at NULLS first.
+        assert "last_checked_at nulls first" in normalised
