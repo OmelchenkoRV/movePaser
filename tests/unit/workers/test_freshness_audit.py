@@ -186,10 +186,20 @@ class TestDecideAndApply:
 
         assert outcome == "re_queued_removed"
         sqls = _executed_sqls(conn)
-        assert any("scrape_status = 'idle'" in s for s in sqls)
+        assert any("scrape_status   = 'idle'" in s for s in sqls)
         # Property id was passed as the only positional arg to UPDATE.
         update_call = conn.execute.await_args_list[0]
         assert update_call.args[1] == "P1"
+        # Re-queue path must ALSO bump last_checked_at in the same
+        # UPDATE - otherwise re-queued properties linger in the
+        # "haven't been checked in 7 days" stale cohort until Phase 2
+        # catches them, which roughly halved the audit's effective
+        # drain rate in production (~37/day net vs 100/day configured).
+        assert any("last_checked_at = now()" in s for s in sqls), (
+            "Re-queue path must bump last_checked_at: the audit just "
+            "checked the property over HTTP, the re-queue only signals "
+            "Phase 2 should confirm."
+        )
 
     async def test_price_drift_marks_idle(self):
         conn = _capture_conn()
@@ -199,7 +209,10 @@ class TestDecideAndApply:
         outcome = await decide_and_apply(conn, candidate, signal)
 
         assert outcome == "re_queued_drift"
-        assert any("scrape_status = 'idle'" in s for s in _executed_sqls(conn))
+        sqls = _executed_sqls(conn)
+        assert any("scrape_status   = 'idle'" in s for s in sqls)
+        # Same invariant as the removal-signal case.
+        assert any("last_checked_at = now()" in s for s in sqls)
 
     async def test_price_match_does_not_mark_idle(self):
         conn = _capture_conn()

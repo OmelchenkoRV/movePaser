@@ -258,11 +258,19 @@ def _normalise(s: Optional[str]) -> str:
 
 
 async def _mark_idle(conn: asyncpg.Connection, property_id: str) -> None:
+    # Also bumps last_checked_at. The audit HAS just checked this property
+    # over HTTP - the re-queue only signals that Phase 2 should confirm
+    # with Playwright. Without bumping the timestamp, re-queued rows
+    # linger in any "haven't been checked in 7 days" stale cohort until
+    # Phase 2 catches them, which caused the stale-count drain rate to
+    # be far below the audit's nominal capacity (~37/day net vs ~100/day
+    # configured).
     await conn.execute(
         """UPDATE property_state
-              SET scrape_status = 'idle',
-                  retry_count   = 0,
-                  last_error    = NULL
+              SET scrape_status   = 'idle',
+                  retry_count     = 0,
+                  last_error      = NULL,
+                  last_checked_at = now()
             WHERE property_id = $1""",
         property_id,
     )
