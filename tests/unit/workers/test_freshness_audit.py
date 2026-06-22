@@ -26,6 +26,7 @@ from workers.freshness_audit import (
     extract_price_and_status,
     decide_and_apply,
     check_property,
+    fetch_candidates,
 )
 from workers.task_handlers import TASK_HANDLERS, freshness_audit_handler
 
@@ -393,3 +394,52 @@ class TestHandlerRegistration:
     def test_freshness_audit_key_in_task_handlers(self):
         assert "freshness_audit" in TASK_HANDLERS
         assert TASK_HANDLERS["freshness_audit"] is freshness_audit_handler
+
+
+# ---------------------------------------------------------------------------
+# fetch_candidates SQL — exclude already-removed properties
+# ---------------------------------------------------------------------------
+
+
+class TestFetchCandidatesExcludesRemoved:
+    """Regression guard: fetch_candidates must NOT pull already-removed
+    properties into the audit batch.
+
+    Removal is terminal under the same property_id - Rightmove gives
+    re-listings new ids. Including removed properties burns audit
+    capacity (and one Rightmove HTTP request each) on confirming
+    something we already know.
+    """
+
+    async def test_query_filters_removed_status_name(self):
+        """Read-level assertion: the SQL contains the exclusion clause.
+        This is a syntactic guard - if someone rewrites the query and
+        drops the filter, this test catches it without needing a live DB."""
+        import inspect as _inspect
+        source = _inspect.getsource(fetch_candidates)
+        assert "removed" in source.lower(), (
+            "fetch_candidates must exclude already-removed properties; "
+            "expected 'removed' filter in the query"
+        )
+        # Specifically the LOWER comparison form we use.
+        assert "lower(latest_status_name)" in source.lower(), (
+            "fetch_candidates must use case-insensitive comparison "
+            "against 'removed' (statuses table holds it lowercase)"
+        )
+
+    async def test_call_executes_filtered_query_against_mock_conn(self):
+        """Behavioural assertion: call fetch_candidates with a mock conn
+        that records the SQL it was passed, and confirm the filter is
+        actually being sent to Postgres (not just present in source)."""
+        conn = MagicMock()
+        conn.fetch = AsyncMock(return_value=[])
+
+        await fetch_candidates(conn, batch_size=10)
+
+        conn.fetch.assert_awaited_once()
+        sql = conn.fetch.await_args.args[0]
+        # The filter must be in the WHERE clause that runs in production.
+        normalised = " ".join(sql.split()).lower()
+        assert "lower(latest_status_name) <> 'removed'" in normalised
+        # And it must still be ordered by last_checked_at NULLS first.
+        assert "last_checked_at nulls first" in normalised
