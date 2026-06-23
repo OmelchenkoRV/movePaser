@@ -225,20 +225,20 @@ async def fetch_candidates(
             ORDER BY p.property_id, p.created_at DESC
         ) latest
         WHERE latest_status_name IS NULL
-           OR LOWER(latest_status_name) <> 'removed'
+           OR LOWER(latest_status_name) <> 'off the market'
         ORDER BY last_checked_at NULLS FIRST
         LIMIT $1
         """,
         batch_size,
     )
     return [dict(r) for r in rows]
-    # NB: Already-removed properties are EXCLUDED from the audit pool.
-    # Removal is terminal - Rightmove gives re-listings new property_ids,
-    # so a property that's currently 'removed' will never legitimately
-    # transition back to 'available' under the same id. Including them
-    # burns audit capacity (and a Rightmove HTTP request per check) on
-    # confirming what we already know, which leaves less capacity for
-    # actually-stale on-sale properties.
+    # NB: Properties currently OFF THE MARKET are EXCLUDED from the audit
+    # pool. The terminal status covers withdrawn, sold-and-delisted, and
+    # re-listing - Rightmove gives re-listings new property_ids, so a
+    # property currently OFF THE MARKET will never legitimately transition
+    # back to 'available' under the same id. Including them burns audit
+    # capacity (and a Rightmove HTTP request per check) on confirming what
+    # we already know.
 
 
 # Status strings that Rightmove uses to mean "no special badge / available".

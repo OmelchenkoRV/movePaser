@@ -5,7 +5,7 @@
 ![python](https://img.shields.io/badge/python-3.12-blue)
 ![postgres](https://img.shields.io/badge/postgres-15-336791)
 ![playwright](https://img.shields.io/badge/playwright-chromium-2eaa4a)
-![tests](https://img.shields.io/badge/tests-460%20unit-success)
+![tests](https://img.shields.io/badge/tests-527%20unit-success)
 ![ci](https://img.shields.io/badge/ci-github%20actions-2088ff)
 
 The system scrapes configurable Rightmove search URLs, normalises property data into a hierarchical geographic schema, only writes a snapshot when something actually changed, geocodes addresses to enrich partial postcodes, and emails interested users when a property they're watching changes. It runs unattended via a built-in PostgreSQL cron-style scheduler, ships to an IONOS VPS over GitHub Actions, and survives Playwright/browser crashes mid-batch.
@@ -18,9 +18,10 @@ The system scrapes configurable Rightmove search URLs, normalises property data 
 - **Two-phase hash-based scraping** — Phase 1 discovers URLs and hashes each search-result card; Phase 2 only fetches detail pages whose card hash changed. Cuts detail-page traffic by ~10× and keeps the scraper polite.
 - **Immutable snapshot history** — the `properties` table is append-only. A new row is written only when meaningful fields differ from the latest snapshot, giving a full audit trail of price drops, status changes, and re-listings.
 - **Hierarchical places, recursive-CTE friendly** — county → town → locality → postcode in one self-referential table, backfilled from coordinates via Postcodes.io. Geographic queries are clean.
-- **460 unit tests, PR-gated CI, self-gated deploy** — GitHub Actions runs lint + unit + integration on every PR; the production deploy workflow has its own unit-test gate before SSH-deploying via Docker Compose. E2E runs nightly on schedule, not on every PR, to keep Actions minutes under control on the free plan.
+- **527 unit tests, PR-gated CI, self-gated deploy** — GitHub Actions runs lint + unit + integration on every PR; the production deploy workflow has its own unit-test gate before SSH-deploying via Docker Compose. E2E runs nightly on schedule, not on every PR, to keep Actions minutes under control on the free plan.
 - **Per-property watchdog with restart** — every detail-page scrape is wrapped in an `asyncio.wait_for(..., 120s)`. On timeout, the property is marked failed, the Playwright browser is restarted (the tab is poisoned), and the loop continues with the next property — silent Playwright hangs can't take the whole batch down.
 - **Nightly database housekeeping** — a `cleanup` task type runs at 03:00 against a retention policy in code (`workers/task_handlers.py::RETENTION`). Walks `task_queue`, `property_scrapes`, `processed_events`, `sent_notifications`, `user_notifications`, and `email_batches`; each step runs in its own transaction so one failure doesn't roll back the rest.
+- **Daily freshness audit** — a lightweight HTTP-only `freshness_audit` task runs at 08:00, walks the 100 oldest `completed` properties (skipping already off-the-market ones), parses Rightmove's SSR `__PAGE_MODEL`, and re-queues for Phase 2 anything showing a removal banner or price/status drift vs the latest snapshot. Closes the gap where Phase 1's card-hash check stops seeing a property once it leaves the searchable pages — without this, removed and sold-STC properties stayed frozen at their last-known-good snapshot forever.
 
 ---
 
@@ -146,11 +147,21 @@ Removed-detection short-circuits to "not removed" the moment any of those say "l
 
 Every `await page.query_selector` / `await page.evaluate` inside the parser sat under its own `except Exception` that swallowed and continued. When Playwright's `Target crashed`, that meant ~20 lines of identical error logs per property as each selector attempt failed against a dead tab. Helpers (`get_text`, `get_status`, `get_description`, `get_added_on`, `get_reduced_on`, `get_size`, `get_tenure`, `get_council_tax_band`) now check `_is_crash(e)` and re-raise so the outer service handler restarts the browser immediately — one propagated `Target crashed` line per failure instead of twenty.
 
+### 11. Freshness audit + removed-snapshot inheritance + OFF THE MARKET consolidation
+
+The two-phase pipeline only re-scrapes a property when Phase 1 sees its search-result card with a changed hash. Once a listing falls off the searchable pages (removed, sold-and-delisted, search sort pushes it out), it's frozen at its last snapshot indefinitely — a SQL audit found 666 stale-but-marked-active properties.
+
+`workers/freshness_audit.py` runs daily at 08:00, walks the 100 oldest `completed` properties (excluding already-OFF-THE-MARKET — terminal state, never legitimately reverts), fetches each over plain HTTP with a browser UA, and re-queues for Phase 2 anything showing a removal banner (BEM `propertyUnpublished*` selector OR strong phrase) or price/status drift vs the latest stored snapshot. No Playwright = ~30 seconds for the batch.
+
+When the scraper writes a removed snapshot it now *inherits* display fields (price, bedrooms, address, description, coordinates) from the previous good snapshot via `get_latest_snapshot()` and `data['address_id'] = latest['address_id']` — without inheritance the email card rendered "Price not available / Location not available / Unknown type". `insert_property()` short-circuits the address-resolution ladder when a pre-resolved `address_id` is passed.
+
+Status taxonomy: the previously separate `'removed'` (agent withdrawal) and `'OFF THE MARKET'` (legacy detector) rows were collapsed into a single `OFF THE MARKET` umbrella in Alembic `007`. Email suppression rule means SOLD STC → OFF THE MARKET transitions don't trigger a follow-up email (the SOLD STC notification already conveyed the actionable signal); available → OFF THE MARKET still notifies because that's an agent withdrawing without a sale.
+
 ---
 
 ## Quality & CI/CD
 
-- **460 unit tests** in `tests/unit/`, pytest + pytest-asyncio, deterministic mocks.
+- **527 unit tests** in `tests/unit/`, pytest + pytest-asyncio, deterministic mocks.
 - **Integration tests** spin up Postgres in-job and exercise the real DB layer.
 - **E2E** runs Playwright against a sandbox URL — nightly, not per-PR.
 - **CI** (`.github/workflows/ci.yml`): every PR runs `Linting`, `Unit Tests`, `Integration Tests`. Concurrency cancels superseded runs; `paths-ignore` skips docs/markdown changes.
@@ -172,7 +183,7 @@ Tests:
 
 ```bash
 pip install -r requirements-test.txt
-pytest tests/unit/ -q                       # 460 unit tests, ~5s
+pytest tests/unit/ -q                       # 527 unit tests, ~5s
 pytest tests/integration/ -q                # requires Postgres
 ```
 
@@ -203,12 +214,15 @@ movePaser/
 │   └── property_scrapes.py          # per-attempt audit trail
 │
 ├── alembic/
-│   └── versions/                    # 001-004: hierarchy, cleanup schedule, FK CASCADE
+│   └── versions/                    # 001-007: hierarchy, cleanup schedule,
+│                                    # FK CASCADE, freshness-audit schedule,
+│                                    # property_id widen, statuses consolidation
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner
 │   ├── scheduler.py                 # in-DB cron
-│   ├── task_handlers.py             # scraper/geocoding/email/image/cleanup dispatch
+│   ├── task_handlers.py             # scraper/geocoding/email/image/cleanup/freshness_audit dispatch
+│   ├── freshness_audit.py           # HTTP-only daily check for stale completed properties
 │   ├── email/
 │   │   ├── models.py                # Badge enum + summarize_badges()
 │   │   ├── notification_service.py  # subject + recipients
@@ -255,6 +269,10 @@ Each item below was a real production bug, traced to root cause, fixed, and guar
 - **Obfuscated CSS classes rotated mid-deploy and ate the description field**. The four `data-testid` + obfuscated-class selectors for the description block all missed on a freshly-listed property; the email shipped with an empty body. Resolution: add a heading-based JS fallback (`<h3>Description</h3>` then walk siblings for a >80-char text block) and a `__PAGE_MODEL.data` walk for `description`/`text`/`summary` pointers. Selectors first, structural fallbacks second.
 - **Non-success scrape outcomes were invisible to SQL**. Watchdog timeouts only updated `property_state.scrape_status`; the same applied to `Target crashed`. `SELECT * FROM property_scrapes WHERE scrape_status='failed' AND scraped_at > now() - interval '7 days'` returned zero rows on days when both had fired. Resolution: write a `property_scrapes` row from both paths so the audit feed groups cleanly by error category (decision #9).
 - **Nightly cleanup blocked by orphaned `task_chains` rows**. The first cleanup run logged `FAILED — task_chains_parent_task_id_fkey ... Key (id)=(312) is still referenced from table "task_chains"`. Tasks that crash before `handle_task_completion()` leak their chain row, and the FK with no `ON DELETE` clause turns them into a permanent block. Resolution: migrate the FK to `ON DELETE CASCADE` (Alembic `004`). Per-step transaction isolation in the handler meant only this one step rolled back; the other six tables purged cleanly.
+- **Removed properties stuck at last-known-good snapshot forever**. The two-phase pipeline only re-scrapes when Phase 1 sees a changed card hash — but Rightmove drops removed listings from search results, so they never trip Phase 1. A SQL audit found 666 "ON SALE in DB" properties with `last_checked_at` >7 days old; a sample of three included two actually-removed and one actually-SOLD STC. Resolution: a separate `freshness_audit` worker that walks the oldest `completed` properties daily via plain HTTP and re-queues anything that drifted (decision #11).
+- **Removed-snapshot card rendered "Location not available"**. `_handle_removed_property` inherited `full_address` but not `address_id`, and `get_or_create_address(building=None, place_id=None, display_address=...)` has an early-out that returns None when both `building` and `place_id` are absent — so the snapshot was written with `address_id=NULL`, the email's `LEFT JOIN addresses` returned NULL, and the template fell through to "Location not available". Resolution: inherit `address_id` directly and let `insert_property()` short-circuit the resolver when a pre-resolved id is in the data dict.
+- **`Badge.REMOVED` only fired on 1 of 6 cards in the same email batch**. Removed snapshots have `price=NULL`, which the SQL change_type classifier flags as `'price_change'` (`NULL IS DISTINCT FROM previous_price`). The PRICE_CHANGE branch had no REMOVED arm, so 5 of 6 cards fell through to `Badge.UPDATED` (which the template doesn't render). Resolution: move the `is_off_the_market` check above EVERY change_type branch — terminal status outranks everything else. The misnamed `is_removed` was later renamed to `is_off_the_market` in the statuses consolidation.
+- **Two near-synonym status rows accumulated**. `statuses` had both `'removed'` (set by the scraper) and `'OFF THE MARKET'` (set by a legacy detector removed in commit `94ffbca` but the row was orphaned). Resolution: Alembic `007` redirects properties from id=5 to id=4, renames id=4 to `OFF THE MARKET`, deletes id=5. Application code, badge styles, template, suppression SQL, and tests all updated to the single canonical name.
 
 ---
 
@@ -264,8 +282,9 @@ Honest priorities, given more time:
 
 - **Split `db/database.py`** (~1,300 lines, ~50 methods) into focused repositories matching the existing `workers/email/` and `workers/geocoding/` patterns. Today it's the project's heaviest "god class" — works fine, but tests would be cheaper and changes would be lower-risk.
 - **Replace `print()` with `structlog`** end-to-end. Logging is currently functional but unstructured; correlation IDs and level-based filtering would pay off on the IONOS box.
-- **Add a small "page version" probe** that diffs scraped DOM signals against a recorded baseline once a day. The scope-aware status scan and the heading-based description fallback (decisions #7, partly the description fix in *Lessons learned*) cover today's known rotations, but a probe would catch the *next* rotation before it triggers a wave of false-positive emails. Today the audit feed (decision #9) makes that detectable in SQL after the fact; a probe would make it preventable.
+- **Add a small "page version" probe** that diffs scraped DOM signals against a recorded baseline once a day. The freshness audit (decision #11) already detects status/price drift via HTTP; extending it to flag PAGE_MODEL schema changes would catch a Rightmove DOM rename before it triggers a wave of false-positive notifications.
 - **Bot-resilience layer**: when a detail-page scrape returns less data than the scraper saw an hour ago, treat as a transient failure with backoff instead of writing a snapshot. Easier to add now that `has_property_details()` is the single gate.
+- **Proactive cross-town merge audit**. The single-canonical-row fallback in `get_or_create_address` was guarded after the Lincoln Road incident (decision in *Lessons learned*), but historical merges from before the guard still surface one at a time as users notice ("this Reading property shows a Stevenage address"). A weekly job that fetches a sample URL per multi-property `address_id` and compares the rendered address to the stored `display_address` would find them all in one pass.
 - **Self-host the e2e nightly** against a tiny fixture page rather than the live site, so CI doesn't depend on Rightmove's uptime.
 
 ---

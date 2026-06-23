@@ -316,7 +316,10 @@ class ScraperService:
         data: Dict = {
             'property_id': property_id,
             'removed': True,
-            'status': 'removed',
+            # Canonical name in DB is 'OFF THE MARKET' since Alembic 007.
+            # 'removed' is the Rightmove-side label we detect; internally
+            # we collapse it into the broader OFF THE MARKET status.
+            'status': 'OFF THE MARKET',
         }
 
         if latest:
@@ -355,7 +358,7 @@ class ScraperService:
             # First-ever observation is already gone - we have no prior
             # data to inherit. Fall back to the placeholder so the email
             # has SOMETHING to render rather than NULLs everywhere.
-            data['description'] = 'Property removed by agent'
+            data['description'] = 'Property off the market'
 
         success, _ = await self.db.insert_property(data)
 

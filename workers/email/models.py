@@ -32,7 +32,7 @@ class Badge(str, Enum):
     PRICE_REDUCED = 'price_reduced'
     PRICE_INCREASED = 'price_increased'
     BACK_TO_MARKET = 'back_to_market'
-    REMOVED = 'removed'
+    OFF_THE_MARKET = 'off_the_market'
     STATUS_CHANGE = 'status_change'
     UPDATED = 'updated'
 
@@ -103,15 +103,17 @@ class PropertySnapshot:
         )
 
     @property
-    def is_removed(self) -> bool:
-        """Property withdrawn by agent (or 410/404 on Rightmove).
+    def is_off_the_market(self) -> bool:
+        """Property no longer for sale on Rightmove.
 
-        The repository layer suppresses *expected* removals (SOLD STC ->
-        REMOVED, UNDER OFFER -> REMOVED), so any REMOVED snapshot that
-        reaches the email render is an unexpected withdrawal worth
-        notifying about.
+        Umbrella status: covers withdrawn-by-agent ('removed' on the
+        Rightmove page), re-listing, and any other "not actively for
+        sale" reason. The repository layer suppresses *expected*
+        transitions (SOLD STC -> OFF THE MARKET, UNDER OFFER -> OFF
+        THE MARKET), so any snapshot reaching the email render is an
+        unexpected change worth notifying about.
         """
-        return self.status is not None and 'REMOVED' in self.status.upper()
+        return self.status is not None and 'OFF THE MARKET' in self.status.upper()
 
     @property
     def primary_badge(self) -> Badge:
@@ -126,15 +128,16 @@ class PropertySnapshot:
         badge: once a property is sold its price movement is informational
         only, not a buying decision. A return to market is its own badge.
 
-        REMOVED outranks EVERY branch: when a listing is withdrawn the
-        scraper writes a snapshot with NULL price, which the SQL classifies
-        as 'price_change' (NULL is DISTINCT from the previous price). If we
-        only checked REMOVED inside the STATUS_CHANGE arm, withdrawn
-        properties would fall through to Badge.UPDATED for that case -
-        which is the bug we shipped a fix for in this revision.
+        OFF_THE_MARKET outranks EVERY branch: when a listing is taken
+        off the market the scraper writes a snapshot with NULL price,
+        which the SQL classifies as 'price_change' (NULL is DISTINCT from
+        the previous price). If we only checked OFF_THE_MARKET inside the
+        STATUS_CHANGE arm, off-market properties would fall through to
+        Badge.UPDATED for that case - which is the bug we shipped a fix
+        for in a previous revision.
         """
-        if self.is_removed:
-            return Badge.REMOVED
+        if self.is_off_the_market:
+            return Badge.OFF_THE_MARKET
 
         if self.change_type == ChangeType.NEW:
             if self.is_sold_stc:
@@ -153,14 +156,14 @@ class PropertySnapshot:
                 return Badge.PRICE_INCREASED
             return Badge.UPDATED
         if self.change_type == ChangeType.STATUS_CHANGE:
-            # REMOVED is terminal - outranks BACK TO MARKET / SOLD STC
-            # because once a property is withdrawn, no other status
-            # qualifier is actionable. Repository-layer suppression
-            # already filtered the "expected" SOLD STC -> REMOVED and
-            # UNDER OFFER -> REMOVED transitions, so anything reaching
-            # here is genuinely worth notifying.
-            if self.is_removed:
-                return Badge.REMOVED
+            # OFF_THE_MARKET is terminal - outranks BACK TO MARKET / SOLD
+            # STC because once a property is off the market, no other
+            # status qualifier is actionable. Repository-layer suppression
+            # already filtered the "expected" SOLD STC -> OFF THE MARKET
+            # and UNDER OFFER -> OFF THE MARKET transitions, so anything
+            # reaching here is genuinely worth notifying.
+            if self.is_off_the_market:
+                return Badge.OFF_THE_MARKET
             if self.is_back_to_market:
                 return Badge.BACK_TO_MARKET
             if self.is_sold_stc:
@@ -179,7 +182,7 @@ BADGE_SUMMARY_LABELS = [
     (Badge.PRICE_REDUCED, 'price reduced'),
     (Badge.PRICE_INCREASED, 'price increased'),
     (Badge.BACK_TO_MARKET, 'back to market'),
-    (Badge.REMOVED, 'removed'),
+    (Badge.OFF_THE_MARKET, 'off the market'),
     (Badge.STATUS_CHANGE, 'status change'),
     (Badge.UPDATED, 'other'),
 ]
