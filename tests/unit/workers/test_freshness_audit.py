@@ -411,20 +411,20 @@ class TestFetchCandidatesExcludesRemoved:
     something we already know.
     """
 
-    async def test_query_filters_removed_status_name(self):
+    async def test_query_filters_off_the_market_status_name(self):
         """Read-level assertion: the SQL contains the exclusion clause.
         This is a syntactic guard - if someone rewrites the query and
         drops the filter, this test catches it without needing a live DB."""
         import inspect as _inspect
         source = _inspect.getsource(fetch_candidates)
-        assert "removed" in source.lower(), (
-            "fetch_candidates must exclude already-removed properties; "
-            "expected 'removed' filter in the query"
+        assert "off the market" in source.lower(), (
+            "fetch_candidates must exclude already-OFF-THE-MARKET "
+            "properties; expected 'off the market' filter in the query"
         )
         # Specifically the LOWER comparison form we use.
         assert "lower(latest_status_name)" in source.lower(), (
             "fetch_candidates must use case-insensitive comparison "
-            "against 'removed' (statuses table holds it lowercase)"
+            "against 'off the market'"
         )
 
     async def test_call_executes_filtered_query_against_mock_conn(self):
@@ -440,6 +440,6 @@ class TestFetchCandidatesExcludesRemoved:
         sql = conn.fetch.await_args.args[0]
         # The filter must be in the WHERE clause that runs in production.
         normalised = " ".join(sql.split()).lower()
-        assert "lower(latest_status_name) <> 'removed'" in normalised
+        assert "lower(latest_status_name) <> 'off the market'" in normalised
         # And it must still be ordered by last_checked_at NULLS first.
         assert "last_checked_at nulls first" in normalised

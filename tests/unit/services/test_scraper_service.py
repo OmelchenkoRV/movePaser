@@ -535,9 +535,9 @@ class TestHandleRemovedPropertyInheritance:
         assert data.get('price') == 305000
         assert data.get('bedrooms') == '4'
         assert data.get('description', '').startswith('Offered to the market')
-        # Status is explicitly forced to 'removed' regardless of what the
-        # previous snapshot had.
-        assert data.get('status') == 'removed'
+        # Status is explicitly forced to 'OFF THE MARKET' regardless of
+        # what the previous snapshot had.
+        assert data.get('status') == 'OFF THE MARKET'
         assert data.get('removed') is True
 
     async def test_removed_property_with_no_history_falls_back_to_placeholder(
@@ -566,8 +566,8 @@ class TestHandleRemovedPropertyInheritance:
         await service._handle_removed_property('never_seen')
 
         data = mock_database.insert_property.await_args.args[0]
-        assert data.get('status') == 'removed'
+        assert data.get('status') == 'OFF THE MARKET'
         # No address_id to inherit
         assert 'address_id' not in data
         # Falls back to the placeholder so the card has *something*
-        assert data.get('description') == 'Property removed by agent'
+        assert data.get('description') == 'Property off the market'

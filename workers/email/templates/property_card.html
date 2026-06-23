@@ -6,13 +6,14 @@
     {% if snapshot.change_type %}
     <div style="margin-bottom: 10px; display: flex; flex-wrap: wrap; gap: 6px;">
 
-        {# REMOVED is terminal and outranks every other badge. Checked first
-           so a withdrawn listing renders as REMOVED regardless of which
-           change_type the SQL classifier picked (a NULL price on the
-           withdrawn snapshot can flip change_type to 'price_change',
-           which would otherwise fall through to UPDATED). #}
-        {% if snapshot.is_removed %}
-            <span style="background: #343a40; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">REMOVED</span>
+        {# OFF THE MARKET is terminal and outranks every other badge.
+           Checked first so an off-market listing renders as OFF THE
+           MARKET regardless of which change_type the SQL classifier
+           picked (a NULL price on the off-market snapshot can flip
+           change_type to 'price_change', which would otherwise fall
+           through to UPDATED). #}
+        {% if snapshot.is_off_the_market %}
+            <span style="background: #343a40; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">OFF THE MARKET</span>
 
         {# --- NEW or sold/under-offer status for first snapshot --- #}
         {% elif snapshot.change_type.value == 'new' %}

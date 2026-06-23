@@ -1,11 +1,12 @@
 """
 Unit tests for workers/email/models.py.
 
-Focuses on the new `Badge.REMOVED` work:
-  - PropertySnapshot.is_removed property
-  - PropertySnapshot.primary_badge precedence (REMOVED outranks BACK TO
-    MARKET / SOLD STC / UNDER OFFER inside a status_change)
-  - summarize_badges includes 'removed' in the summary string
+Focuses on `Badge.OFF_THE_MARKET` (previously Badge.REMOVED, renamed in
+the statuses consolidation):
+  - PropertySnapshot.is_off_the_market property
+  - PropertySnapshot.primary_badge precedence (OFF THE MARKET outranks
+    BACK TO MARKET / SOLD STC / UNDER OFFER and every change_type)
+  - summarize_badges includes 'off the market' in the summary string
   - Existing badges unchanged (regression guard)
 """
 from datetime import datetime
@@ -47,28 +48,39 @@ def _snapshot(**overrides) -> PropertySnapshot:
 
 
 # ---------------------------------------------------------------------------
-# is_removed
+# is_off_the_market
 # ---------------------------------------------------------------------------
 
 
-class TestIsRemoved:
-    def test_status_removed_uppercase(self):
-        snap = _snapshot(status="REMOVED")
-        assert snap.is_removed is True
+class TestIsOffTheMarket:
+    def test_status_off_the_market_uppercase(self):
+        snap = _snapshot(status="OFF THE MARKET")
+        assert snap.is_off_the_market is True
 
-    def test_status_removed_lowercase(self):
-        # Scraper writes 'removed' (lowercase) via _handle_removed_property.
-        snap = _snapshot(status="removed")
-        assert snap.is_removed is True
+    def test_status_off_the_market_mixed_case(self):
+        # Scraper writes 'OFF THE MARKET' canonically, but the check is
+        # case-insensitive so any spelling Rightmove or the parser
+        # produces still matches.
+        snap = _snapshot(status="Off The Market")
+        assert snap.is_off_the_market is True
 
     def test_status_none_returns_false(self):
-        assert _snapshot(status=None).is_removed is False
+        assert _snapshot(status=None).is_off_the_market is False
 
     def test_status_for_sale_returns_false(self):
-        assert _snapshot(status="Available").is_removed is False
+        assert _snapshot(status="Available").is_off_the_market is False
 
     def test_status_sold_stc_returns_false(self):
-        assert _snapshot(status="SOLD STC").is_removed is False
+        assert _snapshot(status="SOLD STC").is_off_the_market is False
+
+    def test_legacy_removed_string_no_longer_matches(self):
+        """After the statuses-consolidation migration, the canonical name
+        is 'OFF THE MARKET'. Snapshots still carrying the legacy 'removed'
+        text (only possible in pre-migration historical batches) are NOT
+        recognised by the new check, which is fine - the migration also
+        rewrites those rows."""
+        snap = _snapshot(status="removed")
+        assert snap.is_off_the_market is False
 
 
 # ---------------------------------------------------------------------------
@@ -76,35 +88,33 @@ class TestIsRemoved:
 # ---------------------------------------------------------------------------
 
 
-class TestPrimaryBadgeRemoved:
-    def test_status_change_to_removed_wins(self):
+class TestPrimaryBadgeOffTheMarket:
+    def test_status_change_to_off_the_market_wins(self):
         snap = _snapshot(
             change_type=ChangeType.STATUS_CHANGE,
-            status="removed",
+            status="OFF THE MARKET",
             previous_status=None,
         )
-        assert snap.primary_badge is Badge.REMOVED
+        assert snap.primary_badge is Badge.OFF_THE_MARKET
 
-    def test_removed_outranks_back_to_market(self):
-        """If by some quirk a snapshot is both REMOVED and matches the
-        back-to-market shape (previous was SOLD STC, current is REMOVED -
-        but is_back_to_market would require current NOT to be sold/under
-        offer, which REMOVED satisfies), REMOVED still wins."""
+    def test_off_the_market_outranks_back_to_market(self):
+        """If by some quirk a snapshot is both OFF THE MARKET and matches
+        the back-to-market shape (previous was SOLD STC, current is OFF
+        THE MARKET - but is_back_to_market would require current NOT to
+        be sold/under offer, which OFF THE MARKET satisfies), OFF THE
+        MARKET still wins because it's checked first."""
         snap = _snapshot(
             change_type=ChangeType.STATUS_CHANGE,
-            status="removed",
+            status="OFF THE MARKET",
             previous_status="SOLD STC",
         )
-        # is_back_to_market checks: previous had SOLD/UNDER OFFER AND
-        # current is not SOLD STC AND not UNDER OFFER. REMOVED satisfies
-        # both NOTs, so back_to_market would be True - but REMOVED still
-        # wins because it's checked first.
-        assert snap.is_back_to_market is True   # the shape matches
-        assert snap.is_removed is True
-        assert snap.primary_badge is Badge.REMOVED   # but REMOVED wins
+        assert snap.is_back_to_market is True
+        assert snap.is_off_the_market is True
+        assert snap.primary_badge is Badge.OFF_THE_MARKET
 
     def test_status_change_to_sold_still_returns_sold(self):
-        """Regression: REMOVED-aware precedence must not break SOLD STC."""
+        """Regression: OFF_THE_MARKET-aware precedence must not break
+        SOLD STC."""
         snap = _snapshot(
             change_type=ChangeType.STATUS_CHANGE,
             status="SOLD STC",
@@ -114,7 +124,7 @@ class TestPrimaryBadgeRemoved:
 
     def test_status_change_to_back_to_market_returns_back_to_market(self):
         """Regression: BACK TO MARKET still works when status is neither
-        REMOVED nor an inactive badge."""
+        OFF THE MARKET nor an inactive badge."""
         snap = _snapshot(
             change_type=ChangeType.STATUS_CHANGE,
             status="Available",
@@ -122,39 +132,33 @@ class TestPrimaryBadgeRemoved:
         )
         assert snap.primary_badge is Badge.BACK_TO_MARKET
 
-    def test_removed_outranks_new_branch_too(self):
-        """A brand-new discovery flagged as 'removed' (rare; would happen
-        if Phase 1 discovered an already-withdrawn listing) still gets
-        Badge.REMOVED, not Badge.NEW. There's nothing actionable about a
-        property that's already gone; the email shouldn't tempt the user
-        with a 'NEW' lozenge over a withdrawn listing.
-
-        This is also what makes Issue-1 (the bug shipped in this rev)
-        non-recurring: the precedence check sits above EVERY branch,
-        not just status_change. A removed snapshot whose price went NULL
-        and got classified as 'price_change' by the SQL still surfaces
-        as Badge.REMOVED rather than falling through to Badge.UPDATED.
-        """
+    def test_off_the_market_outranks_new_branch(self):
+        """A brand-new discovery flagged as OFF THE MARKET (rare; would
+        happen if Phase 1 discovered an already-withdrawn listing) still
+        gets Badge.OFF_THE_MARKET, not Badge.NEW. There's nothing
+        actionable about a property that's already gone; the email
+        shouldn't tempt the user with a 'NEW' lozenge over it."""
         snap = _snapshot(
             change_type=ChangeType.NEW,
-            status="removed",
+            status="OFF THE MARKET",
         )
-        assert snap.primary_badge is Badge.REMOVED
+        assert snap.primary_badge is Badge.OFF_THE_MARKET
 
-    def test_removed_outranks_price_change_branch_with_null_price(self):
-        """Regression guard for the Issue-1 bug: a removed snapshot has
-        NULL price, the SQL change-type detector flags it as
-        'price_change' (NULL is DISTINCT from the previous price), and
-        before this fix Badge.PRICE_CHANGE arm fell through to
-        Badge.UPDATED because is_price_reduced/is_price_increased both
-        require price IS NOT NULL."""
+    def test_off_the_market_outranks_price_change_branch_with_null_price(self):
+        """Regression guard for the bug that motivated moving the
+        is_off_the_market check above the change_type branches: an
+        off-market snapshot has NULL price, the SQL change-type detector
+        flags it as 'price_change' (NULL is DISTINCT from the previous
+        price), and the PRICE_CHANGE arm would otherwise fall through
+        to Badge.UPDATED because is_price_reduced / is_price_increased
+        both require price IS NOT NULL."""
         snap = _snapshot(
             change_type=ChangeType.PRICE_CHANGE,
-            status="removed",
+            status="OFF THE MARKET",
             price=None,
             previous_price=300000,
         )
-        assert snap.primary_badge is Badge.REMOVED
+        assert snap.primary_badge is Badge.OFF_THE_MARKET
 
 
 # ---------------------------------------------------------------------------
@@ -163,37 +167,37 @@ class TestPrimaryBadgeRemoved:
 
 
 class TestSummarizeBadges:
-    def test_removed_appears_in_summary(self):
-        snap_removed = _snapshot(
+    def test_off_the_market_appears_in_summary(self):
+        snap_off = _snapshot(
             change_type=ChangeType.STATUS_CHANGE,
-            status="removed",
-            previous_status="Available",   # not in the suppressed set
+            status="OFF THE MARKET",
+            previous_status="Available",
         )
         snap_new = _snapshot(change_type=ChangeType.NEW)
 
-        summary = summarize_badges([snap_removed, snap_new])
+        summary = summarize_badges([snap_off, snap_new])
 
-        assert "1 removed" in summary
+        assert "1 off the market" in summary
         assert "1 new" in summary
 
-    def test_removed_counted_correctly_with_multiple(self):
+    def test_off_the_market_counted_correctly_with_multiple(self):
         snaps = [
             _snapshot(
                 change_type=ChangeType.STATUS_CHANGE,
-                status="removed",
+                status="OFF THE MARKET",
                 previous_status="Available",
             )
             for _ in range(3)
         ]
         summary = summarize_badges(snaps)
-        assert "3 removed" in summary
+        assert "3 off the market" in summary
 
     def test_empty_list_returns_empty_string(self):
         assert summarize_badges([]) == ""
 
     def test_existing_badges_unchanged(self):
-        """Regression: adding REMOVED must not break the existing summary
-        format. A NEW + SOLD STC mix still reads as it did before."""
+        """Regression: adding OFF THE MARKET must not break the existing
+        summary format."""
         snaps = [
             _snapshot(change_type=ChangeType.NEW),
             _snapshot(

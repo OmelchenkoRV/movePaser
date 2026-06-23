@@ -55,12 +55,13 @@ BADGE_STYLES = {
         'color': 'white',
         'text': 'BACK TO MARKET'
     },
-    'removed': {
-        # Dark slate - signals "off the market, not actionable" without
-        # the urgency of red (which is reserved for SOLD STC).
+    'off_the_market': {
+        # Dark slate - signals "no longer for sale, not actionable"
+        # without the urgency of red (which is reserved for SOLD STC).
+        # Covers withdrawn, sold-and-delisted, and re-listing.
         'background': '#343a40',
         'color': 'white',
-        'text': 'REMOVED'
+        'text': 'OFF THE MARKET'
     },
     'updated': {
         'background': '#6c757d',

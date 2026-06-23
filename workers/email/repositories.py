@@ -90,15 +90,16 @@ class PropertyRepository:
 
             WHERE un.user_id IS NULL  -- Not yet notified
               AND p.created_at >= $2
-              -- Suppress expected-removal notifications: once the user has
-              -- received a SOLD STC / UNDER OFFER / LET AGREED / RESERVED
-              -- badge for a property, the subsequent REMOVED snapshot is
-              -- the expected end of that lifecycle, not new information.
-              -- An available -> REMOVED transition (no prior inactive
-              -- badge) still notifies, because that's the agent
-              -- withdrawing a listing without a sale - genuinely useful.
+              -- Suppress expected OFF THE MARKET notifications: once the
+              -- user has received a SOLD STC / UNDER OFFER / LET AGREED /
+              -- RESERVED badge for a property, the subsequent OFF THE
+              -- MARKET snapshot is the expected end of that lifecycle,
+              -- not new information. An available -> OFF THE MARKET
+              -- transition (no prior inactive badge) still notifies,
+              -- because that's the agent withdrawing a listing without
+              -- a sale - genuinely useful.
               AND NOT (
-                  UPPER(COALESCE(st.name, '')) = 'REMOVED'
+                  UPPER(COALESCE(st.name, '')) = 'OFF THE MARKET'
                   AND prev_st.name IS NOT NULL
                   AND UPPER(prev_st.name) IN (
                       'SOLD STC', 'SSTC', 'SOLD',
