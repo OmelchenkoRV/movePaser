@@ -288,7 +288,21 @@ class TestEmailHandlerIntegration:
 class TestScraperHandlerIntegration:
     async def test_enqueues_geocoding_task_in_real_db(self, db_conn):
         """After scraping, a geocoding task should appear in task_queue."""
-        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock):
+        # Pre-clean: enqueue_task() does duplicate detection on pending
+        # tasks of the same type. A leftover 'geocoding' row from a
+        # prior aborted test run (or another CI job) would cause this
+        # call to return None and the test to fail with 'assert None is
+        # not None'. Clear those before we start.
+        await db_conn.execute(
+            "DELETE FROM task_queue WHERE task_type = 'geocoding' "
+            "AND status IN ('pending', 'claimed')"
+        )
+
+        # `scraper_main` must return a DICT (scrape stats) per the handler's
+        # contract - the handler spreads it via `**(scrape_stats or {})`. A
+        # bare AsyncMock() return value defeats `**` because AsyncMock.keys()
+        # returns a coroutine, not an iterable.
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock, return_value={}):
             result = await scraper_handler({"auto_trigger_geocoding": True})
 
         geocoding_task_id = result.get("geocoding_task_id")
@@ -310,7 +324,7 @@ class TestScraperHandlerIntegration:
             "SELECT COUNT(*) FROM task_queue WHERE task_type = 'geocoding'"
         )
 
-        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock):
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock, return_value={}):
             await scraper_handler({"auto_trigger_geocoding": False})
 
         after = await db_conn.fetchval(

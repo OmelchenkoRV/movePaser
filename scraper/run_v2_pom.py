@@ -40,11 +40,13 @@ async def main(max_properties: int = None):
         print(f"  {i}. {config.get('description', 'No description')}")
     print("=" * 80)
 
-    # Initialize database
+    # Initialize database. Schema is owned by Alembic now (consolidated
+    # baseline in alembic/versions/012); the worker just connects and
+    # trusts the schema is already up-to-date. CI/CD runs
+    # `alembic upgrade head` before the worker starts.
     db = DatabaseConnector()
     try:
         await db.connect(**DB_CONFIG)
-        await db.init_schema()
         print("[OK] Database connected")
     except Exception as e:
         print(f"[ERROR] Database connection failed: {e}")

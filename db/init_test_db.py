@@ -1,12 +1,31 @@
 #!/usr/bin/env python3
 """
-Initialize test database with schema and seed data for CI
+Initialize test database with schema and seed data for CI.
 
 Usage:
     python db/init_test_db.py
 
 Environment variables:
     DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD
+
+Schema is owned by Alembic - the previous direct call to
+DatabaseConnector.init_schema() was removed (Alembic 012 captures the
+full baseline). The script:
+  1. Marks the empty DB as "already at revision 011" via `alembic stamp`,
+     so the chain of migrations 001-011 (which only ADD/ALTER/DROP and
+     would all fail against an empty DB) is skipped.
+  2. Runs `alembic upgrade head`, which applies 012 - the comprehensive
+     CREATE TABLE / CREATE INDEX / function / trigger / seed-row
+     baseline (idempotent, uses IF NOT EXISTS / OR REPLACE / ON CONFLICT).
+  3. Seeds the test data needed by email integration tests.
+
+Implementation note: Alembic's Python API (`command.stamp`,
+`command.upgrade`) is SYNC, but our alembic/env.py wraps the migration
+run in `asyncio.run(...)`. If init_test_db.py itself runs inside an
+event loop (e.g. via `asyncio.run(main())`), Alembic's inner
+`asyncio.run` raises "cannot be called from a running event loop". So
+the Alembic calls happen synchronously here, then asyncio is started
+only for the asyncpg seed step at the end.
 """
 import asyncio
 import asyncpg
@@ -16,78 +35,70 @@ from pathlib import Path
 # Add project root to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from db.database import DatabaseConnector  # noqa: E402
+from alembic import command  # noqa: E402
+from alembic.config import Config  # noqa: E402
+
 from db.config import DB_CONFIG  # noqa: E402
 
 
-async def run_sql_file(conn: asyncpg.Connection, file_path: Path, description: str):
-    """Run SQL file"""
-    print(f"  ▶ {description}")
+def _alembic_config() -> Config:
+    """Build an Alembic Config pointed at the repo's alembic.ini."""
+    ini = Path(__file__).parent.parent / "alembic.ini"
+    cfg = Config(str(ini))
+    # alembic/env.py reads DB_CONFIG from db.config, so no URL override
+    # needed here - the same env vars CI sets for asyncpg cover Alembic.
+    return cfg
+
+
+async def _seed(seed_file: Path) -> None:
+    """Apply seed_test_data.sql via asyncpg."""
+    conn = await asyncpg.connect(**DB_CONFIG)
     try:
-        sql = file_path.read_text(encoding='utf-8')
+        sql = seed_file.read_text(encoding="utf-8")
         await conn.execute(sql)
-        print("    ✓ Success")
-    except Exception as e:
-        print(f"    ❌ Failed: {e}")
-        raise
+    finally:
+        await conn.close()
 
 
-async def main():
-    """Initialize test database"""
-    print("🔧 Initializing test database...")
+def main() -> None:
+    print("Initializing test database via Alembic...")
     print(f"Database: {DB_CONFIG['database']}")
-    print(f"Host: {DB_CONFIG['host']}:{DB_CONFIG['port']}")
-    print(f"User: {DB_CONFIG['user']}")
+    print(f"Host:     {DB_CONFIG['host']}:{DB_CONFIG['port']}")
+    print(f"User:     {DB_CONFIG['user']}")
     print()
 
-    # Connect to database
-    db = DatabaseConnector()
-    await db.connect()
+    cfg = _alembic_config()
 
-    try:
-        # Initialize schema (creates all tables)
-        print("📦 Creating database schema...")
-        await db.init_schema()
-        print("  ✓ Schema initialized")
-        print()
+    # Step 1: mark the empty DB as "already at 011" so the chain of
+    # migrations 001-011 (which ALTER/ADD/DROP and would fail on an
+    # empty database) is skipped. Migration 012 then runs on top and
+    # creates the entire baseline schema.
+    print("[1/3] alembic stamp 011 (skip the pre-baseline migration chain)")
+    command.stamp(cfg, "011")
+    print("    [OK]")
+    print()
 
-        # Run migrations
-        print("📦 Running migrations...")
-        db_dir = Path(__file__).parent
+    # Step 2: alembic upgrade head - runs the consolidated baseline 012
+    # (idempotent CREATE TABLE IF NOT EXISTS / OR REPLACE / ON CONFLICT).
+    print("[2/3] alembic upgrade head (apply baseline schema)")
+    command.upgrade(cfg, "head")
+    print("    [OK]")
+    print()
 
-        async with db.pool.acquire() as conn:
-            # Run required migrations for email tests (in dependency order)
-            migrations = [
-                (db_dir / "migrate_add_users.sql", "Creating users table"),
-                (db_dir / "migrate_add_send_notification.sql", "Adding send_notification column to users"),
-                (db_dir / "migrate_add_user_notifications.sql", "Creating user_notifications table"),
-                (db_dir / "migrate_add_email_batches.sql", "Creating email_batches table"),
-            ]
+    # Step 3: seed test data for email integration tests. Wraps the
+    # asyncpg call in its own event loop so it doesn't collide with
+    # the one Alembic's env.py uses internally.
+    print("[3/3] Seeding test data...")
+    seed_file = Path(__file__).parent / "seed_test_data.sql"
+    if not seed_file.exists():
+        raise FileNotFoundError(f"Seed file not found: {seed_file}")
+    asyncio.run(_seed(seed_file))
+    print("    [OK]")
+    print()
 
-            for migration_file, description in migrations:
-                if migration_file.exists():
-                    await run_sql_file(conn, migration_file, description)
-                else:
-                    print(f"  ⚠ Skipping (not found): {migration_file.name}")
-
-            print()
-
-            # Seed test data
-            print("🌱 Seeding test data...")
-            seed_file = db_dir / "seed_test_data.sql"
-            if seed_file.exists():
-                await run_sql_file(conn, seed_file, "Inserting test data for email tests")
-            else:
-                print(f"  ❌ Seed file not found: {seed_file}")
-                raise FileNotFoundError(f"Seed file not found: {seed_file}")
-
-        print()
-        print("✅ Test database initialized successfully!")
-        print()
-
-    finally:
-        await db.disconnect()
+    print("[OK] Test database initialized successfully")
+    print()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
