@@ -45,15 +45,6 @@ class DatabaseConnector:
     async def init_schema(self):
         """Create the properties, towns, offer_types, and hierarchical places tables if they don't exist"""
         async with self.pool.acquire() as conn:
-            # Create towns table first (referenced by properties - kept for backward compatibility)
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS towns (
-                    id SERIAL PRIMARY KEY,
-                    name VARCHAR(100) UNIQUE NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-
             # Create offer_types table
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS offer_types (
@@ -86,24 +77,6 @@ class DatabaseConnector:
                 CREATE TABLE IF NOT EXISTS tenure_types (
                     id SERIAL PRIMARY KEY,
                     name VARCHAR(50) UNIQUE NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-
-            # Create counties table
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS counties (
-                    id SERIAL PRIMARY KEY,
-                    name VARCHAR(100) UNIQUE NOT NULL,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-
-            # Create postcodes table
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS postcodes (
-                    id SERIAL PRIMARY KEY,
-                    postcode VARCHAR(20) UNIQUE NOT NULL,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
@@ -222,22 +195,6 @@ class DatabaseConnector:
                         CHECK (role IN ('user', 'admin', 'moderator')),
                     preferences JSONB DEFAULT '{}'::jsonb,
                     deactivated_at TIMESTAMPTZ
-                )
-            """)
-
-            # Create sent_notifications table for notification tracking
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS sent_notifications (
-                    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                    property_id TEXT NOT NULL,
-                    template TEXT NOT NULL,
-                    trigger_event_id UUID,
-                    sent_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    delivery_status TEXT DEFAULT 'sent'
-                        CHECK (delivery_status IN ('sent', 'delivered', 'failed', 'bounced')),
-                    delivery_metadata JSONB,
-                    content JSONB,
-                    PRIMARY KEY (user_id, property_id, template)
                 )
             """)
 
@@ -468,44 +425,6 @@ class DatabaseConnector:
                 EXECUTE FUNCTION update_users_updated_at()
             """)
 
-            # Create indices for sent_notifications table
-            await conn.execute("""
-                CREATE INDEX IF NOT EXISTS idx_sent_notifications_user_id
-                ON sent_notifications(user_id)
-            """)
-
-            await conn.execute("""
-                CREATE INDEX IF NOT EXISTS idx_sent_notifications_property_id
-                ON sent_notifications(property_id)
-            """)
-
-            await conn.execute("""
-                CREATE INDEX IF NOT EXISTS idx_sent_notifications_sent_at
-                ON sent_notifications(sent_at DESC)
-            """)
-
-            await conn.execute("""
-                CREATE INDEX IF NOT EXISTS idx_sent_notifications_template
-                ON sent_notifications(template)
-            """)
-
-            await conn.execute("""
-                CREATE INDEX IF NOT EXISTS idx_sent_notifications_user_time
-                ON sent_notifications(user_id, sent_at DESC)
-            """)
-
-            await conn.execute("""
-                CREATE INDEX IF NOT EXISTS idx_sent_notifications_trigger_event
-                ON sent_notifications(trigger_event_id)
-                WHERE trigger_event_id IS NOT NULL
-            """)
-
-            await conn.execute("""
-                CREATE INDEX IF NOT EXISTS idx_sent_notifications_failed
-                ON sent_notifications(sent_at DESC)
-                WHERE delivery_status = 'failed'
-            """)
-
             # Create indices for property_types table
             await conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_property_types_name
@@ -518,38 +437,12 @@ class DatabaseConnector:
                 ON statuses(name)
             """)
 
-            # Create indices for counties table
-            await conn.execute("""
-                CREATE INDEX IF NOT EXISTS idx_counties_name
-                ON counties(name)
-            """)
-
             print(
-                "[OK] Database schema initialized (snapshot mode with hierarchical places "
-                "including postcodes, normalized towns, offer types, property types, statuses, "
-                "counties, coordinates, property_state tracking, property_scrapes history, "
-                "processed_events deduplication, users authentication, and sent_notifications tracking)"
+                "[OK] Database schema initialized (snapshot mode with hierarchical "
+                "places including postcodes, offer types, property types, statuses, "
+                "coordinates, property_state tracking, property_scrapes history, "
+                "processed_events deduplication, and users authentication)"
             )
-
-    async def get_or_create_town(self, town_name: str) -> int:
-        """Get town ID, creating it if it doesn't exist"""
-        async with self.pool.acquire() as conn:
-            # Try to get existing town
-            town_id = await conn.fetchval(
-                "SELECT id FROM towns WHERE name = $1",
-                town_name
-            )
-
-            if town_id:
-                return town_id
-
-            # Create new town
-            town_id = await conn.fetchval(
-                "INSERT INTO towns (name) VALUES ($1) RETURNING id",
-                town_name
-            )
-            print(f"[NEW TOWN] Created: {town_name} (ID: {town_id})")
-            return town_id
 
     async def get_or_create_offer_type(self, offer_type_name: str) -> Optional[int]:
         """Get offer type ID, creating it if it doesn't exist. Returns None if offer_type_name is None"""
@@ -642,55 +535,6 @@ class DatabaseConnector:
             )
             print(f"[NEW TENURE TYPE] Created: {tenure_name} (ID: {tenure_type_id})")
             return tenure_type_id
-
-    async def get_or_create_county(self, county_name: str) -> Optional[int]:
-        """Get county ID, creating it if it doesn't exist. Returns None if county_name is None"""
-        if not county_name:
-            return None
-
-        async with self.pool.acquire() as conn:
-            # Try to get existing county
-            county_id = await conn.fetchval(
-                "SELECT id FROM counties WHERE name = $1",
-                county_name
-            )
-
-            if county_id:
-                return county_id
-
-            # Create new county
-            county_id = await conn.fetchval(
-                "INSERT INTO counties (name) VALUES ($1) RETURNING id",
-                county_name
-            )
-            print(f"[NEW COUNTY] Created: {county_name} (ID: {county_id})")
-            return county_id
-
-    async def get_or_create_postcode(self, postcode: str) -> Optional[int]:
-        """Get postcode ID, creating it if it doesn't exist. Returns None if postcode is None"""
-        if not postcode:
-            return None
-
-        # Normalize postcode (uppercase, strip whitespace)
-        postcode = postcode.strip().upper()
-
-        async with self.pool.acquire() as conn:
-            # Try to get existing postcode
-            postcode_id = await conn.fetchval(
-                "SELECT id FROM postcodes WHERE postcode = $1",
-                postcode
-            )
-
-            if postcode_id:
-                return postcode_id
-
-            # Create new postcode
-            postcode_id = await conn.fetchval(
-                "INSERT INTO postcodes (postcode) VALUES ($1) RETURNING id",
-                postcode
-            )
-            print(f"[NEW POSTCODE] Created: {postcode} (ID: {postcode_id})")
-            return postcode_id
 
     async def get_or_create_place(
         self,
@@ -1123,9 +967,6 @@ class DatabaseConnector:
         try:
             property_id = data.get("property_id")
 
-            # town_id will be determined from postcode later (or from town_name as fallback)
-            town_id = None
-
             # Get or create offer type (if present)
             price_qualifier = data.get("price_qualifier")
             offer_type_id = await self.get_or_create_offer_type(price_qualifier)
@@ -1173,13 +1014,13 @@ class DatabaseConnector:
             full_address = data.get("full_address")
 
             # IMPORTANT: Derive town from postcode (not search URL!)
-            # This ensures town_id is based on property's actual location
+            # This ensures the town used for the hierarchical-places build
+            # below reflects the property's actual location, not whatever
+            # search URL surfaced it.
             derived_town_name = None
             if postcode_value:
-                # Try to get town from existing postcode in hierarchy
                 derived_town_id = await self.get_town_id_from_postcode(postcode_value)
                 if derived_town_id:
-                    # Get the town name for hierarchy creation
                     async with self.pool.acquire() as conn:
                         town_row = await conn.fetchrow(
                             "SELECT name FROM places WHERE id = $1",
@@ -1187,20 +1028,19 @@ class DatabaseConnector:
                         )
                         if town_row:
                             derived_town_name = town_row['name']
-                            town_id = derived_town_id
-                            print(f"[TOWN] Derived from postcode {postcode_value}: {derived_town_name} (ID: {town_id})")
+                            print(f"[TOWN] Derived from postcode {postcode_value}: "
+                                  f"{derived_town_name} (place id {derived_town_id})")
 
-            # Fall back to town_name if no postcode-based town found
-            if not town_id and town_name:
-                town_id = await self.get_or_create_town(town_name)
+            # Fall back to the search-URL town name when no postcode-based
+            # match was found. We only need the NAME for the hierarchy
+            # build below; the legacy towns.id lookup was removed when
+            # the vestigial `towns` table was dropped (Alembic 009).
+            if not derived_town_name and town_name:
                 derived_town_name = town_name
-                print(f"[TOWN] Using search URL town: {town_name} (ID: {town_id})")
+                print(f"[TOWN] Using search URL town: {town_name}")
 
             # Use derived town name for hierarchical places (or fall back to town_name)
             town_for_hierarchy = derived_town_name or town_name
-
-            # Get or create county
-            await self.get_or_create_county(county)
 
             # Create hierarchical places (county -> town -> locality -> postcode)
             # This creates all levels and returns the most specific (postcode if provided)

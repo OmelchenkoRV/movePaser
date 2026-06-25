@@ -253,7 +253,6 @@ RETENTION = {
     'property_scrapes_days': 90,
     'property_scrapes_keep_per_property': 5,
     'processed_events_days': 90,
-    'sent_notifications_days': 90,
     'user_notifications_days': 365,
     'email_batches_days': 90,
 }
@@ -296,11 +295,6 @@ _CLEANUP_STEPS = [
         'processed_events', 'processed_events',
         f"""DELETE FROM processed_events
             WHERE processed_at < now() - interval '{RETENTION['processed_events_days']} days'"""
-    ),
-    (
-        'sent_notifications', 'sent_notifications',
-        f"""DELETE FROM sent_notifications
-            WHERE sent_at < now() - interval '{RETENTION['sent_notifications_days']} days'"""
     ),
     (
         'user_notifications', 'user_notifications',
