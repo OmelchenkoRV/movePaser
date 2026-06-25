@@ -31,10 +31,10 @@ def mock_element():
 
 @pytest.fixture
 def mock_database():
-    """Mock DatabaseConnector"""
+    """Mock DatabaseConnector. init_schema was removed (Alembic owns the
+    schema now); no mock for it here either."""
     db = AsyncMock()
     db.connect = AsyncMock()
-    db.init_schema = AsyncMock()
     db.disconnect = AsyncMock()
     db.insert_property = AsyncMock(return_value=(True, 'inserted'))
     return db
