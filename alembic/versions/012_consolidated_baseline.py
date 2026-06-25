@@ -615,6 +615,51 @@ WHERE schedule_type = 'cron'
 """
 
 
+def _split_statements(sql: str) -> list[str]:
+    """Split a multi-statement SQL string into individual statements.
+
+    asyncpg's prepared-statement protocol rejects multi-statement SQL,
+    so we can't pass a whole block to `conn.execute(text(...))` - each
+    CREATE / INSERT must go through SQLAlchemy as its own statement.
+
+    Handles `$$ ... $$` dollar-quoted function bodies correctly: a `;`
+    inside a function body must NOT split the statement. Tracks an
+    in-body flag by counting `$$` occurrences per line (every odd
+    count toggles the flag). We don't use named-tag dollar quotes
+    ($tag$ ... $tag$) anywhere in this migration, so the simple `$$`
+    tracker is sufficient.
+
+    Comments (-- lines) inside a multi-line statement are preserved.
+    """
+    statements: list[str] = []
+    buffer: list[str] = []
+    in_function_body = False
+
+    for line in sql.split('\n'):
+        # Toggle for each pair of $$; an odd count on a single line
+        # flips the in-body state.
+        if line.count('$$') % 2 == 1:
+            in_function_body = not in_function_body
+
+        buffer.append(line)
+
+        # Statement ends only when we see a trailing ';' AND we're not
+        # currently inside a $$ ... $$ function body.
+        if not in_function_body and line.rstrip().endswith(';'):
+            stmt = '\n'.join(buffer).strip()
+            if stmt:
+                statements.append(stmt)
+            buffer = []
+
+    # Trailing content with no closing semicolon (shouldn't happen for
+    # us, but harmless to handle).
+    trailing = '\n'.join(buffer).strip()
+    if trailing:
+        statements.append(trailing)
+
+    return statements
+
+
 def upgrade() -> None:
     conn = op.get_bind()
     for block_name, sql in (
@@ -625,8 +670,10 @@ def upgrade() -> None:
         ('functions_and_triggers', _FUNCTIONS_AND_TRIGGERS),
         ('scheduled_tasks_seed', _SCHEDULED_TASKS_SEED),
     ):
-        conn.execute(text(sql))
-        print(f"[012] applied {block_name} block")
+        statements = _split_statements(sql)
+        for stmt in statements:
+            conn.execute(text(stmt))
+        print(f"[012] applied {block_name} block ({len(statements)} statements)")
 
 
 def downgrade() -> None:
