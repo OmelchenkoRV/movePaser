@@ -53,8 +53,8 @@ class TaskScheduler:
             """)
 
             if not exists:
-                logger.error("scheduled_tasks table does not exist! Run migration first.")
-                logger.error("Execute: psql -U postgres -d rightmove_scraper -f db/migrate_add_scheduler.sql")
+                logger.error("scheduled_tasks table does not exist! Run migrations first.")
+                logger.error("Execute: alembic upgrade head")
                 return
 
         self.running = True

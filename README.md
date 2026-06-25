@@ -5,7 +5,7 @@
 ![python](https://img.shields.io/badge/python-3.12-blue)
 ![postgres](https://img.shields.io/badge/postgres-15-336791)
 ![playwright](https://img.shields.io/badge/playwright-chromium-2eaa4a)
-![tests](https://img.shields.io/badge/tests-527%20unit-success)
+![tests](https://img.shields.io/badge/tests-535%20unit-success)
 ![ci](https://img.shields.io/badge/ci-github%20actions-2088ff)
 
 The system scrapes configurable Rightmove search URLs, normalises property data into a hierarchical geographic schema, only writes a snapshot when something actually changed, geocodes addresses to enrich partial postcodes, and emails interested users when a property they're watching changes. It runs unattended via a built-in PostgreSQL cron-style scheduler, ships to an IONOS VPS over GitHub Actions, and survives Playwright/browser crashes mid-batch.
@@ -18,10 +18,11 @@ The system scrapes configurable Rightmove search URLs, normalises property data 
 - **Two-phase hash-based scraping** — Phase 1 discovers URLs and hashes each search-result card; Phase 2 only fetches detail pages whose card hash changed. Cuts detail-page traffic by ~10× and keeps the scraper polite.
 - **Immutable snapshot history** — the `properties` table is append-only. A new row is written only when meaningful fields differ from the latest snapshot, giving a full audit trail of price drops, status changes, and re-listings.
 - **Hierarchical places, recursive-CTE friendly** — county → town → locality → postcode in one self-referential table, backfilled from coordinates via Postcodes.io. Geographic queries are clean.
-- **527 unit tests, PR-gated CI, self-gated deploy** — GitHub Actions runs lint + unit + integration on every PR; the production deploy workflow has its own unit-test gate before SSH-deploying via Docker Compose. E2E runs nightly on schedule, not on every PR, to keep Actions minutes under control on the free plan.
+- **535 unit tests, PR-gated CI, self-gated deploy** — GitHub Actions runs lint + unit + integration on every PR; the production deploy workflow has its own unit-test gate before SSH-deploying via Docker Compose. E2E runs nightly on schedule, not on every PR, to keep Actions minutes under control on the free plan.
 - **Per-property watchdog with restart** — every detail-page scrape is wrapped in an `asyncio.wait_for(..., 120s)`. On timeout, the property is marked failed, the Playwright browser is restarted (the tab is poisoned), and the loop continues with the next property — silent Playwright hangs can't take the whole batch down.
 - **Nightly database housekeeping** — a `cleanup` task type runs at 03:00 against a retention policy in code (`workers/task_handlers.py::RETENTION`). Walks `task_queue`, `property_scrapes`, `processed_events`, `user_notifications`, and `email_batches`; each step runs in its own transaction so one failure doesn't roll back the rest.
 - **Daily freshness audit** — a lightweight HTTP-only `freshness_audit` task runs at 08:00, walks the 100 oldest `completed` properties (skipping already off-the-market ones), parses Rightmove's SSR `__PAGE_MODEL`, and re-queues for Phase 2 anything showing a removal banner or price/status drift vs the latest snapshot. Closes the gap where Phase 1's card-hash check stops seeing a property once it leaves the searchable pages — without this, removed and sold-STC properties stayed frozen at their last-known-good snapshot forever.
+- **Alembic-only schema** — a single consolidated baseline (`alembic/versions/012`) creates the entire current schema idempotently. The old `init_schema()` Python method (~395 lines of CREATE statements) and 16 standalone `db/migrate_*.sql` files were deleted; the dual source of truth caused repeated drift bugs (CREATE INDEX on a table the DB had dropped, etc.). Fresh databases run `alembic stamp 011 && alembic upgrade head`; production runs `alembic upgrade head` on every deploy. One place to look, one place to edit.
 
 ---
 
@@ -157,11 +158,17 @@ When the scraper writes a removed snapshot it now *inherits* display fields (pri
 
 Status taxonomy: the previously separate `'removed'` (agent withdrawal) and `'OFF THE MARKET'` (legacy detector) rows were collapsed into a single `OFF THE MARKET` umbrella in Alembic `007`. Email suppression rule means SOLD STC → OFF THE MARKET transitions don't trigger a follow-up email (the SOLD STC notification already conveyed the actionable signal); available → OFF THE MARKET still notifies because that's an agent withdrawing without a sale.
 
+### 12. Alembic as the single schema source of truth
+
+The schema used to live in two places: a 395-line `init_schema()` Python method (CREATE statements run on every worker startup) AND 24 standalone `db/migrate_*.sql` files (run separately by `init_test_db.py` and historically by hand on prod). Every table drop required cleaning *three* places (Alembic migration + `init_schema` Python + the standalone SQL file); the recurring CI failures (a `CREATE INDEX` left behind on a dropped table) traced directly to that triple bookkeeping.
+
+Consolidated in `alembic/versions/012_consolidated_baseline.py` — one idempotent migration (`CREATE TABLE IF NOT EXISTS` / `CREATE OR REPLACE` / `ON CONFLICT DO NOTHING`) that captures the entire post-011 schema: 16 tables, ~40 indexes, 6 trigger functions, 4 seed `scheduled_tasks` rows. Each schema block is split into individual statements by a small `_split_statements()` helper that respects `$$ ... $$` function bodies (asyncpg's prepared-statement protocol rejects multi-statement strings). Production deploys run `alembic upgrade head` → 012 is a no-op (everything exists). Fresh DBs run `alembic stamp 011 && alembic upgrade head` → 012 creates everything. `db/database.py::init_schema()` was deleted; the worker startup no longer calls schema setup at all.
+
 ---
 
 ## Quality & CI/CD
 
-- **527 unit tests** in `tests/unit/`, pytest + pytest-asyncio, deterministic mocks.
+- **535 unit tests** in `tests/unit/`, pytest + pytest-asyncio, deterministic mocks.
 - **Integration tests** spin up Postgres in-job and exercise the real DB layer.
 - **E2E** runs Playwright against a sandbox URL — nightly, not per-PR.
 - **CI** (`.github/workflows/ci.yml`): every PR runs `Linting`, `Unit Tests`, `Integration Tests`. Concurrency cancels superseded runs; `paths-ignore` skips docs/markdown changes.
@@ -183,7 +190,7 @@ Tests:
 
 ```bash
 pip install -r requirements-test.txt
-pytest tests/unit/ -q                       # 527 unit tests, ~5s
+pytest tests/unit/ -q                       # 535 unit tests, ~5s
 pytest tests/integration/ -q                # requires Postgres
 ```
 
@@ -211,12 +218,23 @@ movePaser/
 ├── db/
 │   ├── database.py                  # asyncpg connection + property snapshots
 │   ├── property_state_v2.py         # two-phase scrape state machine
-│   └── property_scrapes.py          # per-attempt audit trail
+│   ├── property_scrapes.py          # per-attempt audit trail
+│   ├── init_test_db.py              # CI bootstrap: alembic stamp + upgrade + seed
+│   ├── seed_test_data.sql           # fixtures for email integration tests
+│   ├── create_properties_view.sql   # latest_properties_with_full_location view
+│   ├── create_context_views.sql     # properties_summary_market (uses place_transitions)
+│   ├── migrate_place_transitions.sql + seed_place_transitions.sql  # context-views feature
+│   ├── hierarchical_helpers.sql     # v_addresses_full + helpers (apply manually)
+│   └── queries.sql / normalized_queries.sql  # reference SELECTs
 │
 ├── alembic/
-│   └── versions/                    # 001-007: hierarchy, cleanup schedule,
-│                                    # FK CASCADE, freshness-audit schedule,
-│                                    # property_id widen, statuses consolidation
+│   └── versions/                    # 001-012: hierarchy, cleanup/freshness
+│                                    # schedules, FK CASCADE, property_id widen,
+│                                    # statuses consolidation, four vestigial
+│                                    # tables dropped (counties/towns/postcodes/
+│                                    # sent_notifications), consolidated baseline
+│                                    # (012 = the entire current schema,
+│                                    # idempotent; init_schema() was deleted)
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner
@@ -273,6 +291,9 @@ Each item below was a real production bug, traced to root cause, fixed, and guar
 - **Removed-snapshot card rendered "Location not available"**. `_handle_removed_property` inherited `full_address` but not `address_id`, and `get_or_create_address(building=None, place_id=None, display_address=...)` has an early-out that returns None when both `building` and `place_id` are absent — so the snapshot was written with `address_id=NULL`, the email's `LEFT JOIN addresses` returned NULL, and the template fell through to "Location not available". Resolution: inherit `address_id` directly and let `insert_property()` short-circuit the resolver when a pre-resolved id is in the data dict.
 - **`Badge.REMOVED` only fired on 1 of 6 cards in the same email batch**. Removed snapshots have `price=NULL`, which the SQL change_type classifier flags as `'price_change'` (`NULL IS DISTINCT FROM previous_price`). The PRICE_CHANGE branch had no REMOVED arm, so 5 of 6 cards fell through to `Badge.UPDATED` (which the template doesn't render). Resolution: move the `is_off_the_market` check above EVERY change_type branch — terminal status outranks everything else. The misnamed `is_removed` was later renamed to `is_off_the_market` in the statuses consolidation.
 - **Two near-synonym status rows accumulated**. `statuses` had both `'removed'` (set by the scraper) and `'OFF THE MARKET'` (set by a legacy detector removed in commit `94ffbca` but the row was orphaned). Resolution: Alembic `007` redirects properties from id=5 to id=4, renames id=4 to `OFF THE MARKET`, deletes id=5. Application code, badge styles, template, suppression SQL, and tests all updated to the single canonical name.
+- **Triple schema drift causing recurring CI failures**. The schema lived in three places — Alembic migrations, a 395-line `init_schema()` Python method, AND 24 standalone `db/migrate_*.sql` files. Each table drop required cleaning all three. We missed `idx_postcodes_postcode` after Alembic 010 dropped the `postcodes` table; CI failed on `relation "postcodes" does not exist`. Two days later the same shape repeated for an `idx_counties_name` left behind from Alembic 008. Resolution: consolidate the whole schema into `alembic/versions/012` (idempotent baseline), delete `init_schema` and 16 obsolete `db/migrate_*.sql` files, wire `init_test_db.py` to use Alembic for fresh databases (decision #12). One source of truth, one place to edit.
+- **PostgresSyntaxError "cannot insert multiple commands into a prepared statement"** on first attempt at the consolidated baseline. asyncpg's prepared-statement protocol — which SQLAlchemy's `text()` always routes through — rejects multi-statement SQL strings. The original draft packed ~10-15 CREATE statements into one block per `op.execute(text(sql))` call. Resolution: a small `_split_statements()` helper that respects `$$ ... $$` function bodies (the semicolons inside trigger function bodies must NOT split the statement) — 8 unit tests pin its behaviour so the trap is documented and guarded.
+- **CI integration tests exposed two long-latent bugs once the schema setup finally worked**. After init_test_db.py was fixed to use Alembic, integration tests ran end-to-end for the first time in a while — and two old tests in `test_task_handlers.py` immediately broke. The first patched `scraper.run_v2_pom.main` with a bare `AsyncMock()` (no `return_value`); the handler's `**(scrape_stats or {})` then called `AsyncMock.keys()` which returns a coroutine. The second had no test isolation against the duplicate-task-detection in `enqueue_task` — a stale `geocoding` row from an aborted run made `assert geocoding_task_id is not None` fail. Resolution: pass `return_value={}` to satisfy the handler contract; pre-clean pending geocoding tasks before the test runs. Both fixes carry a comment explaining the trap.
 
 ---
 
@@ -280,7 +301,7 @@ Each item below was a real production bug, traced to root cause, fixed, and guar
 
 Honest priorities, given more time:
 
-- **Split `db/database.py`** (~1,300 lines, ~50 methods) into focused repositories matching the existing `workers/email/` and `workers/geocoding/` patterns. Today it's the project's heaviest "god class" — works fine, but tests would be cheaper and changes would be lower-risk.
+- **Split `db/database.py`** (now ~870 lines after the init_schema removal and four lookup-table drops, but still ~30 methods on one class) into focused repositories matching the existing `workers/email/` and `workers/geocoding/` patterns. Decision #12 took ~395 lines out by deleting init_schema; the remaining method ladder is the next target. Tests would be cheaper and changes would be lower-risk.
 - **Replace `print()` with `structlog`** end-to-end. Logging is currently functional but unstructured; correlation IDs and level-based filtering would pay off on the IONOS box.
 - **Add a small "page version" probe** that diffs scraped DOM signals against a recorded baseline once a day. The freshness audit (decision #11) already detects status/price drift via HTTP; extending it to flag PAGE_MODEL schema changes would catch a Rightmove DOM rename before it triggers a wave of false-positive notifications.
 - **Bot-resilience layer**: when a detail-page scrape returns less data than the scraper saw an hour ago, treat as a transient failure with backoff instead of writing a snapshot. Easier to add now that `has_property_details()` is the single gate.

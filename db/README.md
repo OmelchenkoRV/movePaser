@@ -219,14 +219,15 @@ python cleanup_duplicate_snapshots.py
 python verify_new_fields.py
 ```
 
-## Migration Scripts
+## Migrations
 
-Located in project root:
-
-- `migrate_add_property_fields.py` - Add new property fields
-- `migrate_size_to_integer.py` - Change size column to INTEGER
-- `migrate_to_places_hierarchy.py` - Migrate to hierarchical places
-- `cleanup_duplicate_snapshots.py` - Remove false duplicates
+All schema changes live in `alembic/versions/`. Run migrations with
+`alembic upgrade head` (CI does this automatically on every deploy).
+The consolidated baseline (`alembic/versions/012_consolidated_baseline.py`)
+creates the entire current schema in one idempotent migration; the
+older 001-011 migrations document the incremental changes that led
+to this state. The standalone `db/migrate_*.sql` files were removed
+when their contents were folded into 012.
 
 ## Benefits
 
@@ -240,10 +241,12 @@ Located in project root:
 
 ## Useful Files
 
-- `db/queries.sql` - Useful SQL queries
-- `db/normalized_queries.sql` - Queries using normalized tables
-- `db/hierarchical_helpers.sql` - Helper functions for hierarchy
-- `db/setup_database.sql` - Complete schema definition
+- `db/queries.sql` - Useful SQL queries (reference)
+- `db/normalized_queries.sql` - Queries using normalized tables (reference)
+- `db/hierarchical_helpers.sql` - Helper views/functions for the places hierarchy (apply manually)
+- `db/create_properties_view.sql` - Defines `latest_properties_with_full_location` (apply manually)
+- `db/create_context_views.sql` - Defines `properties_summary_market` and the place-transitions context layer (apply manually; depends on `migrate_place_transitions.sql` + `seed_place_transitions.sql`)
+- `db/seed_test_data.sql` - Test data for email integration tests, applied by `db/init_test_db.py`
 
 ## Tips
 
