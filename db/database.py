@@ -254,12 +254,6 @@ class DatabaseConnector:
                 ON addresses(place_id)
             """)
 
-            # Create index for postcodes
-            await conn.execute("""
-                CREATE INDEX IF NOT EXISTS idx_postcodes_postcode
-                ON postcodes(postcode)
-            """)
-
             # Create indices for property_state table (V2 - crash-safe scraping)
             await conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_property_state_recheck
