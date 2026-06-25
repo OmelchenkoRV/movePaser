@@ -8,7 +8,7 @@ Usage:
 Environment variables:
     DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD
 
-Schema is now driven entirely by Alembic - the previous direct call to
+Schema is owned by Alembic - the previous direct call to
 DatabaseConnector.init_schema() was removed (Alembic 012 captures the
 full baseline). The script:
   1. Marks the empty DB as "already at revision 011" via `alembic stamp`,
@@ -18,6 +18,14 @@ full baseline). The script:
      CREATE TABLE / CREATE INDEX / function / trigger / seed-row
      baseline (idempotent, uses IF NOT EXISTS / OR REPLACE / ON CONFLICT).
   3. Seeds the test data needed by email integration tests.
+
+Implementation note: Alembic's Python API (`command.stamp`,
+`command.upgrade`) is SYNC, but our alembic/env.py wraps the migration
+run in `asyncio.run(...)`. If init_test_db.py itself runs inside an
+event loop (e.g. via `asyncio.run(main())`), Alembic's inner
+`asyncio.run` raises "cannot be called from a running event loop". So
+the Alembic calls happen synchronously here, then asyncio is started
+only for the asyncpg seed step at the end.
 """
 import asyncio
 import asyncpg
@@ -42,18 +50,17 @@ def _alembic_config() -> Config:
     return cfg
 
 
-async def _run_sql_file(conn: asyncpg.Connection, file_path: Path, description: str):
-    print(f"  > {description}")
+async def _seed(seed_file: Path) -> None:
+    """Apply seed_test_data.sql via asyncpg."""
+    conn = await asyncpg.connect(**DB_CONFIG)
     try:
-        sql = file_path.read_text(encoding="utf-8")
+        sql = seed_file.read_text(encoding="utf-8")
         await conn.execute(sql)
-        print("    [OK]")
-    except Exception as e:
-        print(f"    [FAIL] {e}")
-        raise
+    finally:
+        await conn.close()
 
 
-async def main():
+def main() -> None:
     print("Initializing test database via Alembic...")
     print(f"Database: {DB_CONFIG['database']}")
     print(f"Host:     {DB_CONFIG['host']}:{DB_CONFIG['port']}")
@@ -78,22 +85,20 @@ async def main():
     print("    [OK]")
     print()
 
-    # Step 3: seed test data for email integration tests.
+    # Step 3: seed test data for email integration tests. Wraps the
+    # asyncpg call in its own event loop so it doesn't collide with
+    # the one Alembic's env.py uses internally.
     print("[3/3] Seeding test data...")
     seed_file = Path(__file__).parent / "seed_test_data.sql"
     if not seed_file.exists():
         raise FileNotFoundError(f"Seed file not found: {seed_file}")
-
-    conn = await asyncpg.connect(**DB_CONFIG)
-    try:
-        await _run_sql_file(conn, seed_file, "Inserting test data for email tests")
-    finally:
-        await conn.close()
-
+    asyncio.run(_seed(seed_file))
+    print("    [OK]")
     print()
+
     print("[OK] Test database initialized successfully")
     print()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
