@@ -228,13 +228,14 @@ movePaser/
 │   └── queries.sql / normalized_queries.sql  # reference SELECTs
 │
 ├── alembic/
-│   └── versions/                    # 001-012: hierarchy, cleanup/freshness
+│   └── versions/                    # 001-013: hierarchy, cleanup/freshness
 │                                    # schedules, FK CASCADE, property_id widen,
 │                                    # statuses consolidation, four vestigial
 │                                    # tables dropped (counties/towns/postcodes/
 │                                    # sent_notifications), consolidated baseline
 │                                    # (012 = the entire current schema,
-│                                    # idempotent; init_schema() was deleted)
+│                                    # idempotent; init_schema() was deleted),
+│                                    # 013 = fix cron double-fire
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner
@@ -294,6 +295,7 @@ Each item below was a real production bug, traced to root cause, fixed, and guar
 - **Triple schema drift causing recurring CI failures**. The schema lived in three places — Alembic migrations, a 395-line `init_schema()` Python method, AND 24 standalone `db/migrate_*.sql` files. Each table drop required cleaning all three. We missed `idx_postcodes_postcode` after Alembic 010 dropped the `postcodes` table; CI failed on `relation "postcodes" does not exist`. Two days later the same shape repeated for an `idx_counties_name` left behind from Alembic 008. Resolution: consolidate the whole schema into `alembic/versions/012` (idempotent baseline), delete `init_schema` and 16 obsolete `db/migrate_*.sql` files, wire `init_test_db.py` to use Alembic for fresh databases (decision #12). One source of truth, one place to edit.
 - **PostgresSyntaxError "cannot insert multiple commands into a prepared statement"** on first attempt at the consolidated baseline. asyncpg's prepared-statement protocol — which SQLAlchemy's `text()` always routes through — rejects multi-statement SQL strings. The original draft packed ~10-15 CREATE statements into one block per `op.execute(text(sql))` call. Resolution: a small `_split_statements()` helper that respects `$$ ... $$` function bodies (the semicolons inside trigger function bodies must NOT split the statement) — 8 unit tests pin its behaviour so the trap is documented and guarded.
 - **CI integration tests exposed two long-latent bugs once the schema setup finally worked**. After init_test_db.py was fixed to use Alembic, integration tests ran end-to-end for the first time in a while — and two old tests in `test_task_handlers.py` immediately broke. The first patched `scraper.run_v2_pom.main` with a bare `AsyncMock()` (no `return_value`); the handler's `**(scrape_stats or {})` then called `AsyncMock.keys()` which returns a coroutine. The second had no test isolation against the duplicate-task-detection in `enqueue_task` — a stale `geocoding` row from an aborted run made `assert geocoding_task_id is not None` fail. Resolution: pass `return_value={}` to satisfy the handler contract; pre-clean pending geocoding tasks before the test runs. Both fixes carry a comment explaining the trap.
+- **Cron schedules firing twice every day**. `task_queue` had two `cleanup` rows one minute apart (03:01:32 + 03:02:32) and two `freshness_audit` rows (08:00:41 + 08:01:41). The 60s scheduler loop normally lands a few seconds after the cron point; `update_next_run_time` passed the OLD `last_run_at` (yesterday) to `calculate_next_cron_run`. The walk traversed 1000 minutes from yesterday 03:01 without matching `0 3 * * *`, fell through to a fallback formula that returned **today 03:00:00** — already in the past — and the next 60s tick fired the same schedule again before the row finally settled at tomorrow 03:00. Resolution: Alembic `013` rewrites the function to pass `now()` (semantically what "next firing after current moment" means for cron) and uses `GREATEST(last_run_at, now()) + interval` for interval schedules to prevent the same shape there.
 
 ---
 
