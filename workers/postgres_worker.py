@@ -10,9 +10,11 @@ import uuid
 import json
 import signal
 from datetime import datetime
+import logging
 from typing import Dict, Callable, Optional
 from db.config import DB_CONFIG
 
+logger = logging.getLogger(__name__)
 
 class PostgresWorker:
     """Worker that processes tasks using PostgreSQL LISTEN/NOTIFY"""
@@ -32,32 +34,33 @@ class PostgresWorker:
         self.listener_conn: Optional[asyncpg.Connection] = None
         self.running = False
         self.shutdown_event = asyncio.Event()
+        self.log = logging.LoggerAdapter(logger, extra={"worker_id": worker_id})
 
     async def start(self):
         """Start worker - connects to PostgreSQL and listens for tasks"""
-        print(f"[{self.worker_id}] Starting PostgreSQL worker...")
+
 
         # Create connection pool for task processing
         self.pool = await asyncpg.create_pool(**DB_CONFIG, min_size=2, max_size=10)
-        print(f"[{self.worker_id}] Created connection pool")
+        self.log.info("Created connection pool")
 
         # Dedicated connection for LISTEN (must not be used for other queries)
         self.listener_conn = await asyncpg.connect(**DB_CONFIG)
-        print(f"[{self.worker_id}] Created listener connection")
+        self.log.info("Created listener connection")
 
         # Listen on multiple channels (one per task type)
         for task_type in self.task_handlers.keys():
             channel = f'task_{task_type}'
             await self.listener_conn.add_listener(channel, self._on_notification)
-            print(f"[{self.worker_id}] Listening on channel: {channel}")
+            self.log.info("Listening on channel: %s", {channel})
 
         self.running = True
 
         # Poll for tasks on startup (recover missed notifications)
-        print(f"[{self.worker_id}] Polling for pending tasks...")
+        self.log.info("Polling for pending tasks...")
         await self._poll_all_pending_tasks()
 
-        print(f"[{self.worker_id}] [OK] Worker ready")
+        self.log.info("Worker ready")
 
         # Keep listener connection alive and poll periodically
         try:
@@ -66,7 +69,7 @@ class PostgresWorker:
                 await self._recover_stuck_claimed_tasks()  # Reset tasks claimed too long ago
                 await self._poll_all_pending_tasks()  # Backup polling for missed notifications
         except asyncio.CancelledError:
-            print(f"[{self.worker_id}] Worker cancelled")
+            self.log.info("Worker cancelled")
 
     async def _on_notification(self, connection, pid, channel, payload):
         """
@@ -81,7 +84,7 @@ class PostgresWorker:
         task_type = channel.replace('task_', '')
         task_id = payload
 
-        print(f"[{self.worker_id}] [NOTIFY] Notification: {task_type} task #{task_id}")
+        self.log.info("Notification: %s, task #%s",task_type, task_id)
 
         # Process the task (async, don't block listener)
         asyncio.create_task(self._claim_and_process_task(task_type))
@@ -120,7 +123,7 @@ class PostgresWorker:
             task_id = task['id']
             task_payload = json.loads(task['task_payload']) if task['task_payload'] else {}
 
-            print(f"[{self.worker_id}] [CLAIM] Claimed task #{task_id}: {task_type}")
+            self.log.info("Claimed task #%s: %s", task_id, task_type)
 
             # Process the task
             start_time = datetime.utcnow()
@@ -155,7 +158,7 @@ class PostgresWorker:
                     'success', duration_ms
                 )
 
-                print(f"[{self.worker_id}] [OK] Completed task #{task_id} in {duration_ms}ms")
+                self.log.info("Completed task #%s in %s ms", task_id, duration_ms)
 
             except Exception as e:
                 error_msg = str(e)
@@ -173,12 +176,17 @@ class PostgresWorker:
                             error_message = $2
                         WHERE id = $3
                     """, new_retry_count, error_msg, task_id)
-
                     status = 'failed'
-                    print(
-                        f"[{self.worker_id}] [FAIL] Task #{task_id} failed permanently "
-                        f"({new_retry_count}/{task['max_retries']}): {error_msg}"
+                    self.log.error(
+                        "Task failed permanently: %s",
+                        error_msg,
+                        extra={
+                            "task_id": task_id,
+                            "retry_count": new_retry_count,
+                            "max_retries": task['max_retries'],
+                        },
                     )
+
                 else:
                     # Retry - reset to pending with exponential backoff
                     backoff_minutes = 5 * (2 ** (new_retry_count - 1))  # 5, 10, 20 minutes
@@ -193,9 +201,14 @@ class PostgresWorker:
                     """, new_retry_count, task_id)
 
                     status = 'partial'
-                    print(
-                        f"[{self.worker_id}] [RETRY] Task #{task_id} will retry in "
-                        f"{backoff_minutes}min ({new_retry_count}/{task['max_retries']})"
+                    self.log.warning(
+                        "Task will retry",
+                        extra={
+                            "task_id": task_id,
+                            "backoff_minutes": backoff_minutes,
+                            "retry_count": new_retry_count,
+                            "max_retries": task['max_retries'],
+                        },
                     )
 
                 # Record failure in processed_events
@@ -233,7 +246,7 @@ class PostgresWorker:
             """)
             recovered = int(result.split()[-1]) if result else 0
             if recovered:
-                print(f"[{self.worker_id}] [WATCHDOG] Reset {recovered} stuck claimed task(s) (>{timeout_minutes}min)")
+                self.log.info("Reset %s stuck claimed task(s) (%s>min)", recovered, timeout_minutes)
 
     async def _poll_all_pending_tasks(self):
         """Poll for pending tasks of all types (backup for missed notifications)"""
@@ -243,25 +256,25 @@ class PostgresWorker:
 
     async def stop(self):
         """Graceful shutdown"""
-        print(f"[{self.worker_id}] Shutting down...")
+        self.log.info("Shutting down...")
         self.running = False
 
         # Close listener connection
         if self.listener_conn:
             await self.listener_conn.close()
-            print(f"[{self.worker_id}] Closed listener connection")
+            self.log.info("Closed listener connection")
 
         # Close connection pool
         if self.pool:
             await self.pool.close()
-            print(f"[{self.worker_id}] Closed connection pool")
+            self.log.info("Closed connection pool")
 
-        print(f"[{self.worker_id}] [OK] Shutdown complete")
+        self.log.info("Shutdown complete")
 
     def setup_signal_handlers(self):
         """Setup graceful shutdown on SIGINT/SIGTERM"""
         def signal_handler(sig, frame):
-            print(f"\n[{self.worker_id}] Received signal {sig}")
+            self.log.info("\nReceived signal %s", sig)
             self.shutdown_event.set()
 
         signal.signal(signal.SIGINT, signal_handler)
