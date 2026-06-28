@@ -84,7 +84,7 @@ async def enqueue_task_deduplicated(
     """
     # Check if duplicate exists
     if await is_task_pending(conn, task_type, task_payload):
-        logger.info(f"Duplicate task detected: {task_type} with payload {task_payload} - skipping")
+        logger.info("Duplicate task detected: %s with payload %s - skipping", task_type, task_payload)
         return None
 
     # Enqueue task
@@ -94,7 +94,7 @@ async def enqueue_task_deduplicated(
         RETURNING id
     """, task_type, task_payload, priority, max_retries)
 
-    logger.info(f"Task enqueued: {task_type} (ID: {task_id})")
+    logger.info("Task enqueued: %s (ID: %s)", task_type, task_id)
     return task_id
 
 
@@ -128,7 +128,7 @@ async def remove_duplicate_tasks(conn: asyncpg.Connection) -> int:
 
     # Parse result: "DELETE N"
     count = int(removed.split()[-1]) if removed else 0
-    logger.info(f"Removed {count} duplicate pending tasks")
+    logger.info("Removed %s duplicate pending tasks", count)
     return count
 
 
