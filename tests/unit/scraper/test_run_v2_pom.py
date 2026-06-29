@@ -1,60 +1,66 @@
 """
 Unit tests for scraper/run_v2_pom.py
 
-Covers print_summary() which contains testable pure logic.
+Covers log_summary() which contains testable pure logic.
 main() is an integration entry-point and is not unit-tested here.
+
+Renamed from `print_summary` when the file was migrated from print()
+to structured logging; the assertions moved from `capsys` (stdout
+text) to `caplog` (logging records + their structured fields).
 """
+import logging
+
 import pytest
-from unittest.mock import MagicMock, AsyncMock
-from scraper.run_v2_pom import print_summary
 
-pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
+from scraper.run_v2_pom import log_summary
 
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _state_service():
-    svc = MagicMock()
-    svc.get_stats = AsyncMock(return_value={
-        "total_properties": 50,
-        "idle": 10,
-        "pending": 5,
-        "completed": 30,
-        "failed": 5,
-        "with_hash": 28,
-    })
-    return svc
+pytestmark = [pytest.mark.unit]
 
 
 # ---------------------------------------------------------------------------
-# print_summary
+# log_summary
 # ---------------------------------------------------------------------------
 
-class TestPrintSummary:
-    def test_runs_without_error_empty_results(self, capsys):
-        print_summary([], 0, _state_service())
-        out = capsys.readouterr().out
-        assert "SCRAPING COMPLETE" in out
 
-    def test_shows_stats_from_single_result(self, capsys):
-        results = [{"inserted": 6, "skipped": 1, "errors": 1, "no_change": 3, "total_checked": 11}]
-        print_summary(results, 3, _state_service())
-        out = capsys.readouterr().out
-        assert "6" in out   # inserted
-        assert "1" in out   # errors
-        assert "11" in out  # total_checked
+class TestLogSummary:
+    def test_emits_one_info_record_with_empty_results(self, caplog):
+        with caplog.at_level(logging.INFO, logger="scraper.run_v2_pom"):
+            log_summary([], 0)
 
-    def test_shows_search_url_count(self, capsys):
-        results = [{"inserted": 0, "skipped": 0, "errors": 0, "no_change": 0, "total_checked": 0}]
-        print_summary(results, 3, _state_service())
-        out = capsys.readouterr().out
-        assert "3" in out  # total_searches shown in Phase 1 line
+        records = [r for r in caplog.records if r.message == "Scraping complete"]
+        assert len(records) == 1
+        rec = records[0]
+        assert rec.levelno == logging.INFO
+        assert rec.total_searches == 0
+        assert rec.total_checked == 0
+        assert rec.inserted == 0
+        assert rec.errors == 0
 
-    def test_handles_missing_keys_gracefully(self, capsys):
-        """Results dicts with missing keys should default to 0."""
-        results = [{}]
-        print_summary(results, 1, _state_service())
-        out = capsys.readouterr().out
-        assert "SCRAPING COMPLETE" in out
+    def test_extra_fields_populated_from_single_result(self, caplog):
+        results = [{
+            "inserted": 6, "skipped": 1, "errors": 1,
+            "no_change": 3, "total_checked": 11,
+        }]
+        with caplog.at_level(logging.INFO, logger="scraper.run_v2_pom"):
+            log_summary(results, 3)
+
+        rec = [r for r in caplog.records if r.message == "Scraping complete"][0]
+        assert rec.total_searches == 3
+        assert rec.total_checked == 11
+        assert rec.no_change == 3
+        assert rec.inserted == 6
+        assert rec.skipped == 1
+        assert rec.errors == 1
+
+    def test_handles_missing_keys_with_zero_defaults(self, caplog):
+        """Result dicts missing some keys should fall back to 0, not raise."""
+        with caplog.at_level(logging.INFO, logger="scraper.run_v2_pom"):
+            log_summary([{}], 1)
+
+        rec = [r for r in caplog.records if r.message == "Scraping complete"][0]
+        assert rec.total_searches == 1
+        assert rec.total_checked == 0
+        assert rec.no_change == 0
+        assert rec.inserted == 0
+        assert rec.skipped == 0
+        assert rec.errors == 0

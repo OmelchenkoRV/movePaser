@@ -6,6 +6,8 @@ Usage:
     python -m scraper.run_v2_pom
 """
 import asyncio
+import logging
+
 from playwright.async_api import async_playwright
 from scraper.pages.search_results_page import SearchResultsPage
 from scraper.pages.property_detail_page import PropertyDetailPage
@@ -18,6 +20,9 @@ from db.config import DB_CONFIG
 import asyncpg
 
 
+logger = logging.getLogger(__name__)
+
+
 async def main(max_properties: int = None):
     """Main entry point - Page Object Model style
 
@@ -25,20 +30,26 @@ async def main(max_properties: int = None):
         max_properties: Maximum properties to scrape per run (None = unlimited).
                         Use this to cap memory usage when running in constrained environments.
     """
+    # If called directly (not via run_postgres_worker), ensure logging is
+    # configured so logger.info/error reach stdout/Loki. When invoked via
+    # the task handler, run_postgres_worker.py has already set this up
+    # and `logging.getLogger().handlers` is non-empty, so we skip.
+    if not logging.getLogger().handlers:
+        from utils.logging_config import setup_logging
+        setup_logging()
 
     # Get enabled search URLs
     search_configs = get_enabled_urls()
     if not search_configs:
-        print("[ERROR] No enabled search URLs found!")
+        logger.error("No enabled search URLs found")
         return
 
-    print("\n" + "=" * 80)
-    print("RIGHTMOVE SCRAPER V2 - PAGE OBJECT MODEL")
-    print("=" * 80)
-    print(f"Search URLs to process: {len(search_configs)}")
+    logger.info(
+        "Starting Rightmove scraper v2 (POM); %d search URLs",
+        len(search_configs),
+    )
     for i, config in enumerate(search_configs, 1):
-        print(f"  {i}. {config.get('description', 'No description')}")
-    print("=" * 80)
+        logger.info("Search %d: %s", i, config.get('description', 'No description'))
 
     # Initialize database. Schema is owned by Alembic now (consolidated
     # baseline in alembic/versions/012); the worker just connects and
@@ -47,16 +58,16 @@ async def main(max_properties: int = None):
     db = DatabaseConnector()
     try:
         await db.connect(**DB_CONFIG)
-        print("[OK] Database connected")
-    except Exception as e:
-        print(f"[ERROR] Database connection failed: {e}")
+        logger.info("Database connected")
+    except Exception:
+        logger.exception("Database connection failed")
         return
 
     # Initialize services
     pool = await asyncpg.create_pool(**DB_CONFIG)
     state_service = PropertyStateService(pool)
     scrapes_service = PropertyScrapesService(pool)
-    print("[OK] Services initialized")
+    logger.info("Services initialized")
 
     # Initialize browser and page objects
     BROWSER_ARGS = [
@@ -112,31 +123,37 @@ async def main(max_properties: int = None):
             try:
                 discovered = await scraper.discover_urls(config["url"])
                 total_discovered += len(discovered)
-                print(f"[PHASE 1] Search {i}/{len(search_configs)}: {len(discovered)} properties discovered")
-            except Exception as e:
-                print(f"[ERROR] Discovery for search {i} failed: {e}")
-                import traceback
-                traceback.print_exc()
+                logger.info(
+                    "Phase 1 discovery: search %d/%d, %d properties",
+                    i, len(search_configs), len(discovered),
+                )
+            except Exception:
+                logger.exception("Phase 1 discovery failed for search %d", i)
 
-        print(f"\n[PHASE 1] Total discovered across all searches: {total_discovered}")
+        logger.info("Phase 1 total discovered: %d properties", total_discovered)
 
         # Phase 2: Smart scrape once against the full idle pool
         scrape_stats = await scraper.smart_scrape(max_properties=max_properties)
 
         await browser.close()
 
-    # Print summary
-    print_summary([scrape_stats], len(search_configs), state_service)
+    # Log run summary (Phase 2 outcomes)
+    log_summary([scrape_stats], len(search_configs))
 
-    # Get property state statistics
+    # Log property state statistics as one structured event so Grafana
+    # can chart any field (e.g. avg(failed) over time) without text grep.
     stats = await state_service.get_stats()
-    print("\nProperty State Statistics:")
-    print(f"  Total tracked: {stats['total_properties']}")
-    print(f"  Idle: {stats['idle']}")
-    print(f"  Pending: {stats['pending']}")
-    print(f"  Completed: {stats['completed']}")
-    print(f"  Failed: {stats['failed']}")
-    print(f"  With hash: {stats['with_hash']}")
+    logger.info(
+        "Property state statistics",
+        extra={
+            "total_tracked": stats['total_properties'],
+            "idle": stats['idle'],
+            "pending": stats['pending'],
+            "completed": stats['completed'],
+            "failed": stats['failed'],
+            "with_hash": stats['with_hash'],
+        },
+    )
 
     # Cleanup
     await pool.close()
@@ -145,29 +162,30 @@ async def main(max_properties: int = None):
     return scrape_stats
 
 
-
-def print_summary(results: list, total_searches: int, state_service: PropertyStateService):
+def log_summary(results: list, total_searches: int):
     """
-    Print overall summary
+    Emit a single structured log event for the scrape run.
+
+    Renamed from print_summary - it no longer prints. One INFO record
+    with all counts as `extra` fields so Loki / Grafana can chart any
+    individual metric without parsing message text.
 
     Args:
-        results: List of result dictionaries
+        results: List of result dictionaries (currently always length 1)
         total_searches: Total number of searches processed in Phase 1
-        state_service: Property state service for stats
     """
-    print("\n" + "=" * 80)
-    print("SCRAPING COMPLETE - OVERALL SUMMARY")
-    print("=" * 80)
-
     stats = results[0] if results else {}
-
-    print(f"Search URLs processed (Phase 1): {total_searches}")
-    print(f"Properties checked: {stats.get('total_checked', 0)}")
-    print(f"No changes (hash match): {stats.get('no_change', 0)}")
-    print(f"New snapshots: {stats.get('inserted', 0)}")
-    print(f"Skipped (DB): {stats.get('skipped', 0)}")
-    print(f"Errors: {stats.get('errors', 0)}")
-    print("=" * 80)
+    logger.info(
+        "Scraping complete",
+        extra={
+            "total_searches": total_searches,
+            "total_checked": stats.get('total_checked', 0),
+            "no_change": stats.get('no_change', 0),
+            "inserted": stats.get('inserted', 0),
+            "skipped": stats.get('skipped', 0),
+            "errors": stats.get('errors', 0),
+        },
+    )
 
 
 if __name__ == "__main__":
