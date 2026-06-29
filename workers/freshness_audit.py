@@ -33,6 +33,7 @@ two ingestion paths.
 """
 import asyncio
 import json
+import logging
 import re
 from dataclasses import dataclass
 from typing import Optional, List, Dict, Any, Tuple
@@ -41,6 +42,9 @@ import aiohttp
 import asyncpg
 
 from db.config import DB_CONFIG
+
+
+logger = logging.getLogger(__name__)
 
 
 # Browser-shaped UA. Rightmove's CDN serves different responses to
@@ -314,9 +318,9 @@ async def decide_and_apply(
 
     if signal.removed:
         await _mark_idle(conn, pid)
-        print(
-            f"[FRESHNESS] {pid}: removal signal "
-            f"(http={signal.http_status}), re-queued for Phase 2"
+        logger.info(
+            "Removal signal detected, re-queued for Phase 2",
+            extra={"property_id": pid, "http_status": signal.http_status},
         )
         return "re_queued_removed"
 
@@ -326,9 +330,13 @@ async def decide_and_apply(
     latest_price = candidate.get("latest_price")
     if signal.current_price is not None and latest_price != signal.current_price:
         await _mark_idle(conn, pid)
-        print(
-            f"[FRESHNESS] {pid}: price drift {latest_price} -> "
-            f"{signal.current_price}, re-queued for Phase 2"
+        logger.info(
+            "Price drift, re-queued for Phase 2",
+            extra={
+                "property_id": pid,
+                "old_price": latest_price,
+                "new_price": signal.current_price,
+            },
         )
         return "re_queued_drift"
 
@@ -343,10 +351,13 @@ async def decide_and_apply(
         stored = _normalise(candidate.get("latest_status_name"))
         if current != stored:
             await _mark_idle(conn, pid)
-            print(
-                f"[FRESHNESS] {pid}: status drift "
-                f"'{candidate.get('latest_status_name')}' -> "
-                f"'{signal.current_status_text}', re-queued for Phase 2"
+            logger.info(
+                "Status drift, re-queued for Phase 2",
+                extra={
+                    "property_id": pid,
+                    "old_status": candidate.get("latest_status_name"),
+                    "new_status": signal.current_status_text,
+                },
             )
             return "re_queued_drift"
 
@@ -367,7 +378,7 @@ async def run_freshness_audit(
     try:
         candidates = await fetch_candidates(conn, batch_size)
         if not candidates:
-            print("[FRESHNESS] No completed properties to audit")
+            logger.info("No completed properties to audit")
             return {
                 "checked": 0,
                 "re_queued_removed": 0,
@@ -376,8 +387,11 @@ async def run_freshness_audit(
                 "errors": 0,
             }
 
-        print(f"[FRESHNESS] Auditing {len(candidates)} properties "
-              f"(concurrency={concurrency})")
+        logger.info(
+            "Auditing %d properties",
+            len(candidates),
+            extra={"batch_size": len(candidates), "concurrency": concurrency},
+        )
 
         semaphore = asyncio.Semaphore(concurrency)
         headers = {
@@ -401,12 +415,15 @@ async def run_freshness_audit(
             outcome = await decide_and_apply(conn, candidate, signal)
             stats[outcome] = stats.get(outcome, 0) + 1
 
-        print(
-            f"[FRESHNESS] Done: "
-            f"{stats['re_queued_removed']} removed, "
-            f"{stats['re_queued_drift']} drift, "
-            f"{stats['unchanged']} unchanged, "
-            f"{stats['errors']} errors"
+        logger.info(
+            "Audit complete",
+            extra={
+                "checked": stats["checked"],
+                "re_queued_removed": stats["re_queued_removed"],
+                "re_queued_drift": stats["re_queued_drift"],
+                "unchanged": stats["unchanged"],
+                "errors": stats["errors"],
+            },
         )
         return stats
     finally:
