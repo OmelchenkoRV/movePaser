@@ -2,9 +2,14 @@
 API client for postcodes.io reverse geocoding
 Encapsulates all HTTP interactions with the API
 """
+import logging
 from typing import Optional
+
 import aiohttp
 from .models import GeocodingResult
+
+
+logger = logging.getLogger(__name__)
 
 
 class PostcodesIOClient:
@@ -79,9 +84,13 @@ class PostcodesIOClient:
             async with self._session.get(url, params=params) as response:
                 # Handle non-200 responses
                 if response.status != 200:
-                    print(
-                        f"[API] Postcodes.io returned {response.status} "
-                        f"for ({latitude}, {longitude})"
+                    logger.warning(
+                        "Postcodes.io returned non-200",
+                        extra={
+                            "http_status": response.status,
+                            "lat": latitude,
+                            "lon": longitude,
+                        },
                     )
                     return None
 
@@ -90,17 +99,25 @@ class PostcodesIOClient:
                 # Parse response
                 return self._parse_response(data, latitude, longitude)
 
-        except aiohttp.ClientError as e:
-            print(
-                f"[API] Network error calling postcodes.io "
-                f"for ({latitude}, {longitude}): {e}"
+        except aiohttp.ClientError:
+            # Network / connect / timeout. Caller treats None as a
+            # transient failure for stats; the address will be retried
+            # on the next batch. Warning level + exc_info so the actual
+            # exception class shows up in Loki for triage.
+            logger.warning(
+                "Network error calling postcodes.io",
+                extra={"lat": latitude, "lon": longitude},
+                exc_info=True,
             )
             return None
 
-        except Exception as e:
-            print(
-                f"[API] Unexpected error calling postcodes.io "
-                f"for ({latitude}, {longitude}): {e}"
+        except Exception:
+            # Catch-all for unexpected errors (JSON decode, attribute
+            # surprises, etc.). logger.exception emits at ERROR with
+            # the full traceback - these are bugs we want to see.
+            logger.exception(
+                "Unexpected error calling postcodes.io",
+                extra={"lat": latitude, "lon": longitude},
             )
             return None
 
@@ -136,18 +153,25 @@ class PostcodesIOClient:
         """
         # Check status
         if data.get('status') != 200:
-            print(
-                f"[API] Postcodes.io error status: {data.get('status')} "
-                f"for ({latitude}, {longitude})"
+            logger.warning(
+                "Postcodes.io returned non-200 in JSON body",
+                extra={
+                    "api_status": data.get("status"),
+                    "lat": latitude,
+                    "lon": longitude,
+                },
             )
             return None
 
         # Check result array
         result = data.get('result')
         if not result or not isinstance(result, list) or len(result) == 0:
-            print(
-                f"[API] No results from postcodes.io "
-                f"for ({latitude}, {longitude})"
+            # Expected for out-of-UK coordinates and the occasional
+            # marine-only postcode lookup. Info level: not noise-worthy
+            # at warning.
+            logger.info(
+                "No results from postcodes.io",
+                extra={"lat": latitude, "lon": longitude},
             )
             return None
 
@@ -164,18 +188,25 @@ class PostcodesIOClient:
 
             # Validate minimum required data
             if not geocoding_result.is_valid:
-                print(
-                    f"[API] Invalid geocoding result (missing postcode/county) "
-                    f"for ({latitude}, {longitude}): {postcode_data}"
+                logger.warning(
+                    "Invalid geocoding result (missing postcode/county)",
+                    extra={
+                        "lat": latitude,
+                        "lon": longitude,
+                        "postcode_data": postcode_data,
+                    },
                 )
                 return None
 
             return geocoding_result
 
-        except Exception as e:
-            print(
-                f"[API] Failed to parse postcodes.io response "
-                f"for ({latitude}, {longitude}): {e}"
+        except Exception:
+            # GeocodingResult construction blew up - shape drift in the
+            # postcodes.io payload. ERROR with traceback: this is a
+            # real bug, not a transient API quirk.
+            logger.exception(
+                "Failed to parse postcodes.io response",
+                extra={"lat": latitude, "lon": longitude},
             )
             return None
 

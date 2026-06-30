@@ -8,6 +8,7 @@ Orchestrates the notification flow:
 4. Send emails via SMTP
 5. Mark snapshots as notified
 """
+import logging
 import asyncpg
 from typing import List
 from datetime import datetime
@@ -16,6 +17,9 @@ from .repositories import PropertyRepository, UserRepository, NotificationReposi
 from .smtp_provider import SMTPProvider
 from .template_service import TemplateService
 from .constants import DEFAULT_LOOKBACK_MINUTES
+
+
+logger = logging.getLogger(__name__)
 
 
 class NotificationService:
@@ -67,7 +71,7 @@ class NotificationService:
         stats.total_recipients = len(recipients)
 
         if not recipients:
-            print("[EMAIL] No users with notifications enabled")
+            logger.info("No users with notifications enabled")
             return stats
 
         hours = lookback_minutes / 60
@@ -81,7 +85,10 @@ class NotificationService:
             )
 
             if not snapshots:
-                print(f"[EMAIL] No new snapshots for {user.email}")
+                logger.info(
+                    "No new snapshots for user",
+                    extra={"user_id": user.id, "user_email": user.email},
+                )
                 continue
 
             # Build subject line
@@ -109,10 +116,28 @@ class NotificationService:
                 stats.emails_sent += 1
                 stats.total_snapshots_sent += len(snapshots)
 
-                print(f"[EMAIL] Sent to {user.email}: {len(snapshots)} snapshots")
+                logger.info(
+                    "Email sent to user",
+                    extra={
+                        "user_id": user.id,
+                        "user_email": user.email,
+                        "snapshot_count": len(snapshots),
+                    },
+                )
             else:
                 stats.failed_recipients += 1
-                print(f"[EMAIL] Failed to send to {user.email}: {result.error_message}")
+                # SMTP send failed for this recipient; the outer loop
+                # continues with the next user. Warning (not error)
+                # because the run as a whole still succeeds — only this
+                # one recipient was lost.
+                logger.warning(
+                    "Failed to send email to user",
+                    extra={
+                        "user_id": user.id,
+                        "user_email": user.email,
+                        "error_message": result.error_message,
+                    },
+                )
 
         return stats
 

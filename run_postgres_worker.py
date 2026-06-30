@@ -19,6 +19,7 @@ Multiple workers can run in parallel (only one should run scheduler):
     python run_postgres_worker.py --no-scheduler & # Worker 3
 """
 import asyncio
+import logging
 import os
 import sys
 from workers.postgres_worker import PostgresWorker, run_worker_with_shutdown
@@ -26,10 +27,14 @@ from workers.task_handlers import TASK_HANDLERS
 from workers.scheduler import TaskScheduler
 
 
+logger = logging.getLogger(__name__)
+
+
 async def main():
     """Main entry point for PostgreSQL worker and scheduler"""
 
-    # Setup logging
+    # Setup logging FIRST so every event below (including the startup
+    # event) lands in Loki via the python-json-logger pipeline.
     from utils.logging_config import setup_logging
     setup_logging()
 
@@ -39,13 +44,18 @@ async def main():
     # Check if scheduler should be enabled
     enable_scheduler = '--no-scheduler' not in sys.argv
 
-    print("=" * 80)
-    print("PostgreSQL Worker & Scheduler - Starting")
-    print("=" * 80)
-    print(f"Worker ID: {worker_id}")
-    print(f"Task handlers: {list(TASK_HANDLERS.keys())}")
-    print(f"Scheduler enabled: {enable_scheduler}")
-    print("=" * 80)
+    # The old banner ("=" * 80 + 5 separate prints) collapses into a
+    # single structured event. Grafana / LogQL queries can filter on
+    # any of the extra fields (worker_id, scheduler, handlers) without
+    # parsing the message text.
+    logger.info(
+        "PostgreSQL worker starting",
+        extra={
+            "worker_id": worker_id,
+            "scheduler_enabled": enable_scheduler,
+            "task_handlers": list(TASK_HANDLERS.keys()),
+        },
+    )
 
     # Create worker instance
     worker = PostgresWorker(
@@ -57,7 +67,10 @@ async def main():
     scheduler = None
     if enable_scheduler:
         scheduler = TaskScheduler(check_interval=60)  # Check every 60 seconds
-        print("[SCHEDULER] Scheduler will check for tasks every 60 seconds")
+        logger.info(
+            "Scheduler will check for tasks every 60 seconds",
+            extra={"worker_id": worker_id, "check_interval_seconds": 60},
+        )
 
     # Run worker with graceful shutdown support
     try:
@@ -71,17 +84,21 @@ async def main():
             # Run worker only
             await run_worker_with_shutdown(worker)
     except KeyboardInterrupt:
-        print(f"\n[{worker_id}] Interrupted by user")
+        logger.info("Interrupted by user", extra={"worker_id": worker_id})
         if scheduler:
             await scheduler.stop()
-    except Exception as e:
-        print(f"\n[{worker_id}] Error: {e}")
-        import traceback
-        traceback.print_exc()
+    except Exception:
+        # logger.exception captures the traceback automatically. We
+        # intentionally do not re-raise: this is the top-level entry
+        # point, the finally block handles the exit message, and the
+        # process is about to terminate anyway.
+        logger.exception(
+            "Fatal worker error", extra={"worker_id": worker_id},
+        )
         if scheduler:
             await scheduler.stop()
     finally:
-        print(f"[{worker_id}] Exiting")
+        logger.info("Exiting", extra={"worker_id": worker_id})
 
 
 if __name__ == '__main__':

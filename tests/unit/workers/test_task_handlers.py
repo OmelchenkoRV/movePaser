@@ -176,7 +176,11 @@ class TestCleanupHandler:
         assert result["status"] == "success"
         # Every step ran and credited 3 rows.
         from workers.task_handlers import _CLEANUP_STEPS
-        expected_keys = {key for key, _, _ in _CLEANUP_STEPS}
+        # _CLEANUP_STEPS are now (key, label, sql, args) 4-tuples after the
+        # SQL parameterization (make_interval(days => $N) replaced the
+        # f-string intervals). Index by [0] instead of unpacking so this
+        # test isn't sensitive to further tuple-shape changes.
+        expected_keys = {step[0] for step in _CLEANUP_STEPS}
         assert set(result["steps"].keys()) == expected_keys
         assert result["total_affected"] == 3 * len(expected_keys)
         conn.close.assert_awaited_once()
@@ -207,7 +211,10 @@ class TestCleanupHandler:
         conn = AsyncMock()
         call_count = {"n": 0}
 
-        async def execute_side_effect(sql):
+        async def execute_side_effect(sql, *args):
+            # *args accepts the bind parameters that _run_step now passes
+            # alongside the SQL (make_interval days value, etc.) after the
+            # cleanup-SQL parameterization. Steps with no binds pass none.
             call_count["n"] += 1
             if call_count["n"] == 1:
                 raise asyncio.TimeoutError("simulated DB hiccup")

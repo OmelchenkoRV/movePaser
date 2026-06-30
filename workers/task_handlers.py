@@ -12,10 +12,14 @@ This ensures that after scraping, properties are automatically geocoded and
 users receive email notifications about new listings without manual intervention.
 """
 import asyncio
+import logging
 from typing import Dict, Any, Optional
 
 import asyncpg
 from db.config import DB_CONFIG
+
+
+logger = logging.getLogger(__name__)
 
 
 async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None) -> Dict[str, Any]:
@@ -32,7 +36,7 @@ async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None
     Returns:
         Dict with status and message
     """
-    print("[SCRAPER HANDLER] Starting Rightmove scraper...")
+    logger.info("Starting Rightmove scraper", extra={"task_id": task_id})
 
     try:
         # Import here to avoid circular dependencies
@@ -47,7 +51,10 @@ async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None
         # Run the POM scraper (crash-safe with hash-based change detection)
         scrape_stats = await scraper_main(max_properties=max_properties)
 
-        print("[SCRAPER HANDLER] ✓ Scraping completed successfully")
+        logger.info(
+            "Scraping completed successfully",
+            extra={"task_id": task_id, "max_properties": max_properties},
+        )
 
         # Auto-trigger geocoding ONLY if not part of a task chain
         auto_trigger = payload.get('auto_trigger_geocoding', task_id is None)
@@ -55,7 +62,10 @@ async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None
         if auto_trigger:
             from workers.task_queue import enqueue_task
             geocoding_task_id = await enqueue_task('geocoding', {'auto_trigger_email': True})
-            print(f"[SCRAPER HANDLER] ✓ Triggered geocoding task #{geocoding_task_id}")
+            logger.info(
+                "Triggered geocoding task",
+                extra={"task_id": task_id, "geocoding_task_id": geocoding_task_id},
+            )
 
             return {
                 'status': 'success',
@@ -75,11 +85,12 @@ async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None
                 **(scrape_stats or {})
             }
 
-    except Exception as e:
-        print(f"[SCRAPER HANDLER] ✗ Scraping failed: {e}")
-        import traceback
-        traceback.print_exc()
-        raise  # Re-raise for worker to handle retry logic
+    except Exception:
+        # logger.exception captures the traceback automatically and the
+        # outer worker handler then sees the re-raised exception for
+        # retry-count bookkeeping.
+        logger.exception("Scraping failed", extra={"task_id": task_id})
+        raise
 
 
 async def geocoding_handler(payload: Dict[str, Any], task_id: Optional[int] = None) -> Dict[str, Any]:
@@ -103,7 +114,7 @@ async def geocoding_handler(payload: Dict[str, Any], task_id: Optional[int] = No
             - duplicates_merged: Duplicate addresses merged
             - success_rate: Success percentage
     """
-    print("[GEOCODING HANDLER] Starting reverse geocoding...")
+    logger.info("Starting reverse geocoding", extra={"task_id": task_id})
 
     try:
         # Import the underlying async function directly.
@@ -116,10 +127,14 @@ async def geocoding_handler(payload: Dict[str, Any], task_id: Optional[int] = No
 
         result = await reverse_geocode_missing_postcodes()
 
-        print(
-            f"[GEOCODING HANDLER] ✓ Geocoding completed: "
-            f"{result['successfully_geocoded']}/{result['total_processed']} addresses "
-            f"({result['success_rate']:.1f}% success)"
+        logger.info(
+            "Geocoding completed",
+            extra={
+                "task_id": task_id,
+                "successfully_geocoded": result["successfully_geocoded"],
+                "total_processed": result["total_processed"],
+                "success_rate": result["success_rate"],
+            },
         )
 
         # Auto-trigger email notification ONLY if not part of a task chain
@@ -128,7 +143,10 @@ async def geocoding_handler(payload: Dict[str, Any], task_id: Optional[int] = No
         if auto_trigger:
             from workers.task_queue import enqueue_task
             email_task_id = await enqueue_task('email', {'minutes': 1440}, priority=5)
-            print(f"[GEOCODING HANDLER] ✓ Triggered email notification task #{email_task_id}")
+            logger.info(
+                "Triggered email notification task",
+                extra={"task_id": task_id, "email_task_id": email_task_id},
+            )
 
             result['email_task_id'] = email_task_id
 
@@ -140,10 +158,8 @@ async def geocoding_handler(payload: Dict[str, Any], task_id: Optional[int] = No
         result['status'] = 'success'
         return result
 
-    except Exception as e:
-        print(f"[GEOCODING HANDLER] ✗ Geocoding failed: {e}")
-        import traceback
-        traceback.print_exc()
+    except Exception:
+        logger.exception("Geocoding failed", extra={"task_id": task_id})
         raise
 
 
@@ -161,7 +177,10 @@ async def email_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
         Dict with status and recipients count
     """
     minutes = payload.get('minutes', 1440)  # Default 24 hours
-    print(f"[EMAIL HANDLER] Sending email for properties from last {minutes} minutes...")
+    logger.info(
+        "Sending email for new properties",
+        extra={"task_id": task_id, "window_minutes": minutes},
+    )
 
     try:
         # Import email function from new email package
@@ -174,7 +193,13 @@ async def email_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
             lambda: send_new_snapshots_notification(minutes=minutes)
         )
 
-        print("[EMAIL HANDLER] ✓ Email sent")
+        recipients = (
+            result.get('recipients', 0) if isinstance(result, dict) else 0
+        )
+        logger.info(
+            "Email sent",
+            extra={"task_id": task_id, "recipients": recipients},
+        )
 
         # Trigger next task in chain if exists
         if task_id:
@@ -183,13 +208,11 @@ async def email_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
 
         return {
             'status': 'success',
-            'recipients': result.get('recipients', 0) if isinstance(result, dict) else 0
+            'recipients': recipients,
         }
 
-    except Exception as e:
-        print(f"[EMAIL HANDLER] ✗ Email failed: {e}")
-        import traceback
-        traceback.print_exc()
+    except Exception:
+        logger.exception("Email failed", extra={"task_id": task_id, "window_minutes": minutes})
         raise
 
 
@@ -209,7 +232,14 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
     property_id = payload.get('property_id')
     image_urls = payload.get('image_urls', [])
 
-    print(f"[IMAGE HANDLER] Downloading {len(image_urls)} images for property {property_id}...")
+    logger.info(
+        "Downloading images for property",
+        extra={
+            "task_id": task_id,
+            "property_id": property_id,
+            "image_count": len(image_urls),
+        },
+    )
 
     try:
         # Import image download function
@@ -222,7 +252,17 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
             lambda: download_property_images(property_id, image_urls)
         )
 
-        print("[IMAGE HANDLER] ✓ Images downloaded")
+        images_saved = (
+            result.get('images_saved', 0) if isinstance(result, dict) else 0
+        )
+        logger.info(
+            "Images downloaded",
+            extra={
+                "task_id": task_id,
+                "property_id": property_id,
+                "images_saved": images_saved,
+            },
+        )
 
         # Trigger next task in chain if exists
         if task_id:
@@ -232,13 +272,14 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
         return {
             'status': 'success',
             'property_id': property_id,
-            'images_saved': result.get('images_saved', 0) if isinstance(result, dict) else 0
+            'images_saved': images_saved,
         }
 
-    except Exception as e:
-        print(f"[IMAGE HANDLER] ✗ Image download failed: {e}")
-        import traceback
-        traceback.print_exc()
+    except Exception:
+        logger.exception(
+            "Image download failed",
+            extra={"task_id": task_id, "property_id": property_id},
+        )
         raise
 
 
@@ -257,14 +298,26 @@ RETENTION = {
     'email_batches_days': 90,
 }
 
-# Each cleanup step: (key in payload to toggle, label for logs, SQL).
+# Each cleanup step: (key in payload to toggle, label for logs, SQL, bind args).
+#
+# The SQL is parameterized via make_interval(days => $N) and explicit $N
+# binds for the ROW_NUMBER threshold instead of the prior f-string
+# interpolation. RETENTION values are trusted module constants today, so
+# the old shape wasn't exploitable, but parameterization
+#   (a) closes the same SQL-string-interpolation footgun we removed from
+#       workers/postgres_worker.py and db/property_state_v2.py,
+#   (b) lets asyncpg cache the prepared plan across runs, and
+#   (c) keeps the cleanup SQL queryable from psql/DataGrip without
+#       hand-substituting the constants.
+#
 # Keep one DELETE/UPDATE per step so a failure in one doesn't roll back the rest.
 _CLEANUP_STEPS = [
     (
         'task_queue', 'task_queue (completed/failed)',
-        f"""DELETE FROM task_queue
+        """DELETE FROM task_queue
             WHERE status IN ('completed', 'failed')
-              AND created_at < now() - interval '{RETENTION['task_queue_days']} days'"""
+              AND created_at < now() - make_interval(days => $1)""",
+        (RETENTION['task_queue_days'],),
     ),
     (
         'expired_tasks', 'task_queue (expired)',
@@ -273,11 +326,12 @@ _CLEANUP_STEPS = [
                   error_message = 'Task expired (TTL exceeded)'
             WHERE status IN ('pending', 'claimed')
               AND expires_at IS NOT NULL
-              AND expires_at < now()"""
+              AND expires_at < now()""",
+        (),
     ),
     (
         'property_scrapes', 'property_scrapes',
-        f"""DELETE FROM property_scrapes
+        """DELETE FROM property_scrapes
             WHERE id IN (
                 SELECT id FROM (
                     SELECT id, scraped_at,
@@ -287,42 +341,56 @@ _CLEANUP_STEPS = [
                            ) AS row_num
                     FROM property_scrapes
                 ) ranked
-                WHERE scraped_at < now() - interval '{RETENTION['property_scrapes_days']} days'
-                  AND row_num > {RETENTION['property_scrapes_keep_per_property']}
-            )"""
+                WHERE scraped_at < now() - make_interval(days => $1)
+                  AND row_num > $2
+            )""",
+        (
+            RETENTION['property_scrapes_days'],
+            RETENTION['property_scrapes_keep_per_property'],
+        ),
     ),
     (
         'processed_events', 'processed_events',
-        f"""DELETE FROM processed_events
-            WHERE processed_at < now() - interval '{RETENTION['processed_events_days']} days'"""
+        """DELETE FROM processed_events
+            WHERE processed_at < now() - make_interval(days => $1)""",
+        (RETENTION['processed_events_days'],),
     ),
     (
         'user_notifications', 'user_notifications',
-        f"""DELETE FROM user_notifications
-            WHERE sent_at < now() - interval '{RETENTION['user_notifications_days']} days'"""
+        """DELETE FROM user_notifications
+            WHERE sent_at < now() - make_interval(days => $1)""",
+        (RETENTION['user_notifications_days'],),
     ),
     (
         # Heaviest grower: full HTML body per notification batch.
         # user_notifications.email_batch_id is ON DELETE SET NULL, so the
         # per-user audit row survives; only the HTML payload drops.
         'email_batches', 'email_batches',
-        f"""DELETE FROM email_batches
-            WHERE sent_at < now() - interval '{RETENTION['email_batches_days']} days'"""
+        """DELETE FROM email_batches
+            WHERE sent_at < now() - make_interval(days => $1)""",
+        (RETENTION['email_batches_days'],),
     ),
 ]
 
 
-async def _run_step(conn: asyncpg.Connection, label: str, sql: str) -> Dict[str, Any]:
+async def _run_step(
+    conn: asyncpg.Connection, label: str, sql: str, args: tuple,
+) -> Dict[str, Any]:
     """Run one cleanup step in its own transaction. Returns affected-rows count."""
     try:
         async with conn.transaction():
-            result = await conn.execute(sql)
+            result = await conn.execute(sql, *args)
         # asyncpg returns command tags like "DELETE 42" / "UPDATE 5"
         affected = int(result.split()[-1]) if result and result.split()[-1].isdigit() else 0
-        print(f"[CLEANUP] {label}: {affected} rows")
+        logger.info(
+            "Cleanup step done",
+            extra={"step": label, "affected_rows": affected},
+        )
         return {'affected_rows': affected}
     except Exception as e:
-        print(f"[CLEANUP] {label}: FAILED — {e}")
+        # Caught locally so a failed step doesn't block the rest. Still
+        # log the traceback for diagnostics.
+        logger.exception("Cleanup step failed", extra={"step": label})
         return {'error': str(e)}
 
 
@@ -343,17 +411,20 @@ async def cleanup_handler(payload: Dict[str, Any], task_id: Optional[int] = None
     Returns:
         Dict mapping step key to result ({'affected_rows': N} or {'error': '...'}).
     """
-    print("[CLEANUP HANDLER] Starting nightly housekeeping...")
+    logger.info("Starting nightly housekeeping", extra={"task_id": task_id})
 
     results: Dict[str, Any] = {}
     conn = await asyncpg.connect(**DB_CONFIG)
     try:
-        for key, label, sql in _CLEANUP_STEPS:
+        for key, label, sql, args in _CLEANUP_STEPS:
             if not payload.get(key, True):
-                print(f"[CLEANUP] {label}: skipped via payload")
+                logger.info(
+                    "Cleanup step skipped via payload",
+                    extra={"task_id": task_id, "step": label},
+                )
                 results[key] = {'skipped': True}
                 continue
-            results[key] = await _run_step(conn, label, sql)
+            results[key] = await _run_step(conn, label, sql, args)
     finally:
         await conn.close()
 
@@ -365,7 +436,10 @@ async def cleanup_handler(payload: Dict[str, Any], task_id: Optional[int] = None
     total_affected = sum(
         r.get('affected_rows', 0) for r in results.values() if isinstance(r, dict)
     )
-    print(f"[CLEANUP HANDLER] ✓ Done. Total rows touched: {total_affected}")
+    logger.info(
+        "Nightly housekeeping done",
+        extra={"task_id": task_id, "total_affected": total_affected},
+    )
 
     return {
         'status': 'success',
@@ -403,8 +477,14 @@ async def freshness_audit_handler(
     """
     batch_size = payload.get('batch_size', 100)
     concurrency = payload.get('concurrency', 10)
-    print(f"[FRESHNESS HANDLER] Starting audit "
-          f"(batch_size={batch_size}, concurrency={concurrency})...")
+    logger.info(
+        "Starting freshness audit",
+        extra={
+            "task_id": task_id,
+            "batch_size": batch_size,
+            "concurrency": concurrency,
+        },
+    )
 
     try:
         from workers.freshness_audit import run_freshness_audit
@@ -412,10 +492,17 @@ async def freshness_audit_handler(
             batch_size=batch_size, concurrency=concurrency,
         )
 
-        print(f"[FRESHNESS HANDLER] ✓ Audit complete: "
-              f"{stats['re_queued_removed'] + stats['re_queued_drift']} re-queued, "
-              f"{stats['unchanged']} unchanged, "
-              f"{stats['errors']} errors")
+        logger.info(
+            "Freshness audit complete",
+            extra={
+                "task_id": task_id,
+                "re_queued": stats['re_queued_removed'] + stats['re_queued_drift'],
+                "re_queued_removed": stats['re_queued_removed'],
+                "re_queued_drift": stats['re_queued_drift'],
+                "unchanged": stats['unchanged'],
+                "errors": stats['errors'],
+            },
+        )
 
         # Trigger next task in chain if exists
         if task_id:
@@ -424,10 +511,8 @@ async def freshness_audit_handler(
 
         return {'status': 'success', **stats}
 
-    except Exception as e:
-        print(f"[FRESHNESS HANDLER] ✗ Audit failed: {e}")
-        import traceback
-        traceback.print_exc()
+    except Exception:
+        logger.exception("Freshness audit failed", extra={"task_id": task_id})
         raise
 
 

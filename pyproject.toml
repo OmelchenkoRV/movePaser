@@ -35,23 +35,19 @@ select = [
 # file is migrated, REMOVE its entry from this dict - ruff will then
 # enforce T201 there and CI fails if a new print sneaks back in.
 #
-# To regenerate this list manually:
-#   rg -c "^\s*print\(" db/ scraper/ workers/ | sort
-"db/database.py" = ["T201"]
+# Snapshot: 6 files / 37 prints remaining (down from 18 / 206 at the
+# start of the migration). The 12 migrated files - task_handlers,
+# email/notification_service, email/smtp_provider, email/tasks,
+# image_tasks, geocoding/services, geocoding/repositories,
+# geocoding/api_client, geocoding/geocoding, property_parser,
+# services/scraper_service, db/database - are NOT listed here, so T201
+# is enforced on them and CI catches any regression.
+#
+# To regenerate this list:
+#   rg -c "^\s*print\(" db/ scraper/ workers/ utils/ | sort
 "db/init_test_db.py" = ["T201"]
-"scraper/property_parser.py" = ["T201"]
-"scraper/services/scraper_service.py" = ["T201"]
 "scraper/utils_pom/url_utils.py" = ["T201"]
-"workers/email/notification_service.py" = ["T201"]
-"workers/email/smtp_provider.py" = ["T201"]
-"workers/email/tasks.py" = ["T201"]
 "workers/email_smtp.py" = ["T201"]
-"workers/geocoding/api_client.py" = ["T201"]
-"workers/geocoding/geocoding.py" = ["T201"]
-"workers/geocoding/repositories.py" = ["T201"]
-"workers/geocoding/services.py" = ["T201"]
-"workers/image_tasks.py" = ["T201"]
 "workers/minio_config.py" = ["T201"]
 "workers/scraper_tasks.py" = ["T201"]
-"workers/task_handlers.py" = ["T201"]
 "workers/task_queue.py" = ["T201"]

@@ -3,12 +3,16 @@ SMTP email provider
 
 Supports Ionos, Gmail, Outlook, Yahoo, and any SMTP server.
 """
+import logging
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from typing import List
 from .models import EmailResult
 from .constants import SMTP_PROVIDER_DETECTION
+
+
+logger = logging.getLogger(__name__)
 
 
 class SMTPProvider:
@@ -93,7 +97,14 @@ class SMTPProvider:
             msg.attach(html_part)
 
             # Connect to SMTP server
-            print(f"[EMAIL-{self.provider}] Connecting to {self.host}:{self.port}")
+            logger.info(
+                "Connecting to SMTP server",
+                extra={
+                    "provider": self.provider,
+                    "host": self.host,
+                    "port": self.port,
+                },
+            )
             server = smtplib.SMTP(self.host, self.port)
 
             if self.use_tls:
@@ -104,7 +115,14 @@ class SMTPProvider:
             server.sendmail(self.from_email, to_emails, msg.as_string())
             server.quit()
 
-            print(f"[EMAIL-{self.provider}] Sent to {len(to_emails)} recipients: {subject}")
+            logger.info(
+                "Email sent via SMTP",
+                extra={
+                    "provider": self.provider,
+                    "recipient_count": len(to_emails),
+                    "subject": subject,
+                },
+            )
 
             return EmailResult(
                 success=True,
@@ -114,8 +132,15 @@ class SMTPProvider:
             )
 
         except smtplib.SMTPAuthenticationError as e:
-            print(f"[EMAIL-{self.provider} ERROR] Authentication failed: {e}")
-            self._print_auth_help()
+            # logger.exception captures the traceback from the
+            # exception currently being handled. Provider-specific
+            # help text follows so operators can self-diagnose the
+            # credential issue without spelunking the docs.
+            logger.exception(
+                "SMTP authentication failed",
+                extra={"provider": self.provider, "host": self.host},
+            )
+            self._log_auth_help()
 
             return EmailResult(
                 success=False,
@@ -126,7 +151,14 @@ class SMTPProvider:
             )
 
         except Exception as e:
-            print(f"[EMAIL-{self.provider} ERROR] Failed to send: {e}")
+            logger.exception(
+                "SMTP send failed",
+                extra={
+                    "provider": self.provider,
+                    "host": self.host,
+                    "recipient_count": len(to_emails),
+                },
+            )
 
             return EmailResult(
                 success=False,
@@ -136,14 +168,28 @@ class SMTPProvider:
                 error_message=str(e)
             )
 
-    def _print_auth_help(self):
-        """Print provider-specific authentication help"""
+    def _log_auth_help(self):
+        """Emit provider-specific authentication-failure remediation text.
+
+        Renamed from the old _print_auth_help: it no longer writes to
+        stdout, so the name now describes what it does. Unknown
+        providers emit nothing — there's no useful generic advice.
+        """
         if self.provider == 'Gmail':
-            print(f"[EMAIL-{self.provider}] Gmail requires App Password (not regular password)")
-            print(f"[EMAIL-{self.provider}] Generate at: https://myaccount.google.com/apppasswords")
+            logger.warning(
+                "Gmail requires App Password (not regular password). "
+                "Generate at: https://myaccount.google.com/apppasswords",
+                extra={"provider": self.provider},
+            )
         elif self.provider == 'Outlook':
-            print(f"[EMAIL-{self.provider}] Try your regular Outlook/Hotmail password")
-            print(f"[EMAIL-{self.provider}] Or use smtp.office365.com:587 for Office 365")
+            logger.warning(
+                "Try your regular Outlook/Hotmail password, "
+                "or use smtp.office365.com:587 for Office 365",
+                extra={"provider": self.provider},
+            )
         elif self.provider == 'Ionos':
-            print(f"[EMAIL-{self.provider}] Check your Ionos email credentials")
-            print(f"[EMAIL-{self.provider}] SMTP settings: smtp.ionos.co.uk:587 with TLS")
+            logger.warning(
+                "Check your Ionos email credentials. "
+                "SMTP settings: smtp.ionos.co.uk:587 with TLS",
+                extra={"provider": self.provider},
+            )

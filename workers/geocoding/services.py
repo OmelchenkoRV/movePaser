@@ -2,7 +2,9 @@
 Business logic layer for geocoding operations
 Orchestrates API calls, database operations, and hierarchy building
 """
+import logging
 from typing import Optional
+
 import asyncpg
 from .api_client import PostcodesIOClient
 from .repositories import PlaceRepository, AddressRepository
@@ -13,6 +15,9 @@ from .models import (
     GeocodingStats
 )
 from .enums import PlaceType
+
+
+logger = logging.getLogger(__name__)
 
 
 class GeocodingService:
@@ -70,15 +75,26 @@ class GeocodingService:
         geocoding_result = await self.api_client.reverse_geocode(lat, lon)
 
         if not geocoding_result or not geocoding_result.is_valid:
-            print(f"[SERVICE] No valid geocoding result for address {address.id}")
+            logger.warning(
+                "No valid geocoding result for address",
+                extra={
+                    "address_id": address.id,
+                    "lat": lat,
+                    "lon": lon,
+                },
+            )
             return False
 
         # Build place hierarchy
         try:
             hierarchy = await self._build_place_hierarchy(geocoding_result)
-        except Exception as e:
-            print(
-                f"[SERVICE] Failed to build hierarchy for address {address.id}: {e}"
+        except Exception:
+            # Caught locally so the batch loop can continue with the
+            # next address. logger.exception attaches the traceback;
+            # caller treats False as an API/database failure for stats.
+            logger.exception(
+                "Failed to build hierarchy for address",
+                extra={"address_id": address.id},
             )
             return False
 
@@ -100,9 +116,13 @@ class GeocodingService:
             )
 
             if updated:
-                print(
-                    f"[SERVICE] Geocoded address {address.id} → "
-                    f"place {place_id} (depth={hierarchy.depth})"
+                logger.info(
+                    "Geocoded address",
+                    extra={
+                        "address_id": address.id,
+                        "place_id": place_id,
+                        "hierarchy_depth": hierarchy.depth,
+                    },
                 )
                 # Check for coordinate-based duplicate: another geocoded address
                 # exists at the same coordinates but with a different building string
@@ -112,24 +132,28 @@ class GeocodingService:
                     lat, lon, address.id
                 )
                 if canonical:
-                    print(
-                        f"[SERVICE] Coordinate duplicate detected for address "
-                        f"{address.id}, merging..."
+                    logger.info(
+                        "Coordinate duplicate detected; merging",
+                        extra={
+                            "address_id": address.id,
+                            "canonical_id": canonical["id"],
+                        },
                     )
                     await self._handle_duplicate(address, place_id,
                                                  canonical_id=canonical['id'])
                 return True
             else:
-                print(
-                    f"[SERVICE] Address {address.id} already had place_id "
-                    "(concurrent update)"
+                logger.info(
+                    "Address already had place_id (concurrent update)",
+                    extra={"address_id": address.id},
                 )
                 return False
 
         except asyncpg.UniqueViolationError:
             # Duplicate (building, place_id) exact match - merge it
-            print(
-                f"[SERVICE] Duplicate detected for address {address.id}, merging..."
+            logger.info(
+                "Exact duplicate (building, place_id) detected; merging",
+                extra={"address_id": address.id, "place_id": place_id},
             )
             await self._handle_duplicate(address, place_id)
             return True
@@ -155,10 +179,13 @@ class GeocodingService:
         )
 
         if not addresses:
-            print("[SERVICE] No addresses to geocode")
+            logger.info("No addresses to geocode")
             return stats
 
-        print(f"[SERVICE] Processing {len(addresses)} addresses...")
+        logger.info(
+            "Processing geocoding batch",
+            extra={"address_count": len(addresses), "batch_size": batch_size},
+        )
 
         # Process each address
         for address in addresses:
@@ -172,9 +199,14 @@ class GeocodingService:
                 else:
                     stats.api_failures += 1
 
-            except Exception as e:
-                print(
-                    f"[SERVICE] Unexpected error geocoding address {address.id}: {e}"
+            except Exception:
+                # Caught locally so the loop continues; the failure is
+                # surfaced via stats.database_errors. logger.exception
+                # attaches the traceback so the post-run audit can
+                # diagnose what blew up.
+                logger.exception(
+                    "Unexpected error geocoding address",
+                    extra={"address_id": address.id},
                 )
                 stats.database_errors += 1
 
@@ -311,9 +343,17 @@ class GeocodingService:
                 place_id=place_id
             )
             if not existing:
-                print(
-                    f"[SERVICE] Could not find existing address for duplicate "
-                    f"{duplicate_address.id} (race condition?)"
+                # Race: the UniqueViolation said a row was there, but
+                # find_existing_address can't see it. Most likely a
+                # concurrent transaction holding the row. Warning, not
+                # error: the batch loop continues with the next address.
+                logger.warning(
+                    "Could not find existing address for duplicate "
+                    "(possible race condition)",
+                    extra={
+                        "address_id": duplicate_address.id,
+                        "place_id": place_id,
+                    },
                 )
                 return
             target_id = existing['id']
@@ -323,9 +363,13 @@ class GeocodingService:
             target_id=target_id
         )
 
-        print(
-            f"[SERVICE] Merged duplicate address {duplicate_address.id} → "
-            f"{target_id} ({properties_moved} properties moved)"
+        logger.info(
+            "Merged duplicate address",
+            extra={
+                "duplicate_address_id": duplicate_address.id,
+                "target_address_id": target_id,
+                "properties_moved": properties_moved,
+            },
         )
 
 

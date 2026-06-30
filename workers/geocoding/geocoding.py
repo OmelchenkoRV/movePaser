@@ -3,12 +3,17 @@ Main entry point for geocoding worker
 Maintains backward compatibility with existing task queue interface
 """
 import asyncio
-import asyncpg
+import logging
+
 import aiohttp
+import asyncpg
 from db.config import DB_CONFIG
 from .api_client import PostcodesIOClient
 from .repositories import PlaceRepository, AddressRepository
 from .services import GeocodingService
+
+
+logger = logging.getLogger(__name__)
 
 
 async def reverse_geocode_missing_postcodes() -> dict:
@@ -33,7 +38,7 @@ async def reverse_geocode_missing_postcodes() -> dict:
             - duplicates_merged: Duplicate addresses merged
             - success_rate: Success percentage
     """
-    print("[GEOCODING] Starting reverse geocoding worker...")
+    logger.info("Starting reverse geocoding worker")
 
     conn = None
     http_session = None
@@ -61,26 +66,29 @@ async def reverse_geocode_missing_postcodes() -> dict:
         # Process batch
         stats = await service.process_batch(batch_size=100)
 
-        # Log results
-        print(
-            f"[GEOCODING] Completed: {stats.successfully_geocoded}/"
-            f"{stats.total_processed} addresses geocoded "
-            f"({stats.success_rate:.1f}% success)"
+        # One structured event with the full counter set. Grafana
+        # queries can compare api_failures / database_errors /
+        # duplicates_merged directly without parsing message text, and
+        # the four prior conditional lines collapse into one record per
+        # run that's easier to correlate against the worker task_id.
+        logger.info(
+            "Reverse geocoding batch complete",
+            extra={
+                "successfully_geocoded": stats.successfully_geocoded,
+                "total_processed": stats.total_processed,
+                "success_rate": stats.success_rate,
+                "api_failures": stats.api_failures,
+                "database_errors": stats.database_errors,
+                "duplicates_merged": stats.duplicates_merged,
+            },
         )
-
-        if stats.api_failures > 0:
-            print(f"[GEOCODING] API failures: {stats.api_failures}")
-
-        if stats.database_errors > 0:
-            print(f"[GEOCODING] Database errors: {stats.database_errors}")
-
-        if stats.duplicates_merged > 0:
-            print(f"[GEOCODING] Duplicates merged: {stats.duplicates_merged}")
 
         return stats.to_dict()
 
-    except Exception as e:
-        print(f"[GEOCODING] Fatal error: {e}")
+    except Exception:
+        # logger.exception captures the traceback; re-raised so the
+        # task_handlers.geocoding_handler retry/audit logic sees it.
+        logger.exception("Fatal geocoding worker error")
         raise
 
     finally:
@@ -107,7 +115,10 @@ async def reverse_geocode_single_address(address_id: int) -> bool:
     Returns:
         True if successfully geocoded, False otherwise
     """
-    print(f"[GEOCODING] Geocoding single address {address_id}...")
+    logger.info(
+        "Geocoding single address",
+        extra={"address_id": address_id},
+    )
 
     conn = None
     http_session = None
@@ -135,7 +146,10 @@ async def reverse_geocode_single_address(address_id: int) -> bool:
         )
 
         if not row:
-            print(f"[GEOCODING] Address {address_id} not found or missing coordinates")
+            logger.warning(
+                "Address not found or missing coordinates",
+                extra={"address_id": address_id},
+            )
             return False
 
         # Import here to avoid circular dependency
@@ -158,14 +172,29 @@ async def reverse_geocode_single_address(address_id: int) -> bool:
         success = await service.geocode_address(address)
 
         if success:
-            print(f"[GEOCODING] Successfully geocoded address {address_id}")
+            logger.info(
+                "Single address geocoded",
+                extra={"address_id": address_id},
+            )
         else:
-            print(f"[GEOCODING] Failed to geocode address {address_id}")
+            # Specific failure reason already logged inside
+            # GeocodingService.geocode_address (API failure / hierarchy
+            # build error / etc.). This is the entry-point summary.
+            logger.info(
+                "Single address geocoding did not succeed",
+                extra={"address_id": address_id},
+            )
 
         return success
 
-    except Exception as e:
-        print(f"[GEOCODING] Error geocoding address {address_id}: {e}")
+    except Exception:
+        # Caught at the entry point so callers (manual scripts, retry
+        # tooling) just get a False. logger.exception attaches the
+        # traceback so the root cause stays diagnosable.
+        logger.exception(
+            "Error geocoding single address",
+            extra={"address_id": address_id},
+        )
         return False
 
     finally:
@@ -187,6 +216,10 @@ def run_geocoding_worker():
 
 
 if __name__ == "__main__":
-    # Allow running directly for testing
-    stats = asyncio.run(reverse_geocode_missing_postcodes())
-    print(f"\nFinal stats: {stats}")
+    # Allow running directly for testing. Configure structured
+    # logging so the function's own "batch complete" event (which
+    # carries every counter) is visible on stdout - the previous
+    # trailing print(stats) was redundant with that log record.
+    from utils.logging_config import setup_logging
+    setup_logging()
+    asyncio.run(reverse_geocode_missing_postcodes())
