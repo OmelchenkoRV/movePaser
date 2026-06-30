@@ -3,6 +3,7 @@ Unit tests for workers/email/smtp_provider.py
 
 All actual SMTP network calls are patched out.
 """
+import logging
 import smtplib
 import pytest
 from unittest.mock import MagicMock, patch
@@ -156,24 +157,34 @@ class TestSMTPSendErrors:
 
 
 # ---------------------------------------------------------------------------
-# _print_auth_help – smoke test (just ensure no exceptions)
+# _log_auth_help – provider-specific remediation text
+#
+# The method was renamed from _print_auth_help when the SMTP provider
+# moved from print() to logger. These tests therefore use caplog
+# (not capsys) and look at the structured WARNING records.
 # ---------------------------------------------------------------------------
 
-class TestPrintAuthHelp:
-    def test_gmail_help_no_exception(self, capsys):
-        _provider(host="smtp.gmail.com")._print_auth_help()
-        assert "Gmail" in capsys.readouterr().out
+class TestLogAuthHelp:
+    def test_gmail_help_emits_warning(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="workers.email.smtp_provider"):
+            _provider(host="smtp.gmail.com")._log_auth_help()
+        assert any("Gmail" in r.message for r in caplog.records), (
+            "Gmail-specific guidance must be logged on auth failure"
+        )
 
-    def test_outlook_help_no_exception(self, capsys):
-        _provider(host="smtp.outlook.com")._print_auth_help()
-        assert "Outlook" in capsys.readouterr().out
+    def test_outlook_help_emits_warning(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="workers.email.smtp_provider"):
+            _provider(host="smtp.outlook.com")._log_auth_help()
+        assert any("Outlook" in r.message for r in caplog.records)
 
-    def test_ionos_help_no_exception(self, capsys):
-        _provider(host="smtp.ionos.co.uk")._print_auth_help()
-        assert "Ionos" in capsys.readouterr().out
+    def test_ionos_help_emits_warning(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="workers.email.smtp_provider"):
+            _provider(host="smtp.ionos.co.uk")._log_auth_help()
+        assert any("Ionos" in r.message for r in caplog.records)
 
-    def test_unknown_provider_no_output(self, capsys):
-        _provider(host="mail.custom.net")._print_auth_help()
-        # No specific help printed for unknown providers
-        out = capsys.readouterr().out
-        assert out == ""
+    def test_unknown_provider_emits_nothing(self, caplog):
+        # No generic guidance is useful for an unknown SMTP host, so
+        # the method must not emit any log records for those.
+        with caplog.at_level(logging.WARNING, logger="workers.email.smtp_provider"):
+            _provider(host="mail.custom.net")._log_auth_help()
+        assert caplog.records == []
