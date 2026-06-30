@@ -36,23 +36,14 @@ jobs:
       - name: Install dependencies
         run: |
           pip install -r requirements.txt
-          pip install flake8
+          pip install ruff
 
       - name: Run linting
         run: |
-          echo "## Linting (critical checks)"
-          flake8 scraper/ workers/ db/ \
-            --count \
-            --select=E9,F63,F7,F82 \
-            --show-source \
-            --statistics
-          echo "## Linting (warnings only)"
-          flake8 scraper/ workers/ db/ \
-            --count \
-            --exit-zero \
-            --max-complexity=15 \
-            --max-line-length=127 \
-            --statistics
+          # Rules + per-file-ignores live in pyproject.toml. T20 (print)
+          # is the new guard - the print-to-logger migration backlog is
+          # the per-file-ignores list in pyproject.toml.
+          ruff check scraper/ workers/ db/ utils/
 
   unit:
     name: Unit Tests
