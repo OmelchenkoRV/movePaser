@@ -3,13 +3,19 @@ Scraper Service - Business logic for scraping workflow
 Orchestrates page objects and managers
 """
 import asyncio
+import logging
 from typing import Callable, Dict, List, Optional, Tuple
+
 from scraper.pages.search_results_page import SearchResultsPage
 from scraper.pages.property_detail_page import PropertyDetailPage
 from scraper.services.property_state_service import PropertyStateService
 from scraper.services.property_scrapes_service import PropertyScrapesService
 from scraper.utils_pom.hash_utils import compute_scrape_hash, compute_scrape_hash_from_card
 from db.database import DatabaseConnector
+
+
+logger = logging.getLogger(__name__)
+
 
 CRASH_PHRASES = ("Page crashed", "Target crashed", "Target closed", "Browser closed")
 
@@ -85,25 +91,39 @@ class ScraperService:
         Returns:
             List of (property_id, url) tuples for all discovered properties
         """
-        print("\n[PHASE 1] URL DISCOVERY (hash-based change detection)")
-        print("=" * 60)
+        logger.info(
+            "Phase 1: URL discovery starting (hash-based change detection)",
+            extra={"base_url": base_url, "page_size": page_size, "max_pages": max_pages},
+        )
 
         all_cards = []  # (property_id, url, scrape_hash)
         seen_ids: set = set()
 
         for page_num in range(max_pages):
-            print(f"  [Page {page_num + 1}] Scraping search results (index={page_num * page_size})")
+            logger.info(
+                "Phase 1: scraping search results page",
+                extra={
+                    "page_number": page_num + 1,
+                    "index": page_num * page_size,
+                },
+            )
 
             await self.search_page.load_search_page(base_url, page_num, page_size)
 
             if not await self.search_page.has_property_cards():
-                print(f"  [Page {page_num + 1}] Warning: No property cards found")
+                logger.warning(
+                    "Phase 1: no property cards found on page",
+                    extra={"page_number": page_num + 1},
+                )
 
             # Get cards with price + status for hash computation
             cards = await self.search_page.get_property_cards()
 
             if not cards:
-                print(f"  [Page {page_num + 1}] No properties found. Ending pagination.")
+                logger.info(
+                    "Phase 1: no properties on page; ending pagination",
+                    extra={"page_number": page_num + 1},
+                )
                 break
 
             new_cards = []
@@ -114,19 +134,36 @@ class ScraperService:
                     new_cards.append((property_id, url, scrape_hash))
 
             all_cards.extend(new_cards)
-            print(f"  [Page {page_num + 1}] New properties found: {len(new_cards)}")
+            logger.info(
+                "Phase 1: page complete",
+                extra={
+                    "page_number": page_num + 1,
+                    "new_properties": len(new_cards),
+                    "running_total": len(all_cards),
+                },
+            )
 
             if not new_cards:
-                print(f"  [Page {page_num + 1}] No new properties. Pagination complete.")
+                logger.info(
+                    "Phase 1: no new properties on page; pagination complete",
+                    extra={"page_number": page_num + 1},
+                )
                 break
 
-        print(f"\n[PHASE 1] Discovered {len(all_cards)} properties")
-        print("[PHASE 1] Inserting into property_state...")
-
+        # One structured summary covering the full Phase 1 outcome:
+        # how many cards we saw vs. what the state-service insert
+        # categorised them as. Replaces five separate prints whose
+        # numbers a reader had to mentally reassemble.
         stats = await self.state_service.insert_discovered_urls_with_hash(all_cards)
-        print(f"[PHASE 1] Inserted {stats['inserted']} new properties")
-        print(f"[PHASE 1] Reset {stats['reset']} changed properties to idle")
-        print(f"[PHASE 1] Skipped {stats['skipped']} unchanged properties")
+        logger.info(
+            "Phase 1 complete",
+            extra={
+                "discovered": len(all_cards),
+                "inserted_new": stats["inserted"],
+                "reset_changed": stats["reset"],
+                "skipped_unchanged": stats["skipped"],
+            },
+        )
 
         return [(pid, url) for pid, url, _ in all_cards]
 
@@ -141,22 +178,30 @@ class ScraperService:
         Returns:
             Statistics dict with inserted, skipped, errors, no_change counts
         """
-        print("\n[PHASE 2] SMART SCRAPING WITH CHANGE DETECTION")
-        print("=" * 60)
+        logger.info(
+            "Phase 2: smart scraping with change detection starting",
+            extra={"max_properties": max_properties},
+        )
 
         # Crash recovery
         recovered = await self.state_service.recover_crashed_scrapes()
         if recovered > 0:
-            print(f"[PHASE 2] Recovered {recovered} crashed scrapes")
+            logger.info(
+                "Phase 2: recovered crashed scrapes",
+                extra={"recovered_count": recovered},
+            )
 
         # Get properties to check
         properties = await self.state_service.get_properties_to_check(
             limit=max_properties or 1000
         )
-        print(f"[PHASE 2] Found {len(properties)} properties to recheck")
+        logger.info(
+            "Phase 2: properties to recheck",
+            extra={"property_count": len(properties)},
+        )
 
         if not properties:
-            print("[PHASE 2] No properties need rechecking")
+            logger.info("Phase 2: no properties need rechecking")
             return self._empty_result()
 
         stats = {
@@ -173,9 +218,16 @@ class ScraperService:
             if i > 1 and (i - 1) % self.PAGE_RECYCLE_INTERVAL == 0 and self.on_page_recycle:
                 try:
                     self.search_page, self.detail_page = await self.on_page_recycle()
-                    print(f"[MEM] Page recycled after {i - 1} properties")
-                except Exception as recycle_e:
-                    print(f"[MEM] Page recycle failed: {recycle_e}")
+                    logger.info(
+                        "Page recycled",
+                        extra={"after_properties": i - 1},
+                    )
+                except Exception:
+                    logger.warning(
+                        "Page recycle failed",
+                        extra={"after_properties": i - 1},
+                        exc_info=True,
+                    )
 
             property_id = prop['property_id']
             try:
@@ -191,9 +243,12 @@ class ScraperService:
                 error_msg = (
                     f"Scrape timeout (>{self.PER_PROPERTY_TIMEOUT_SECONDS}s) - watchdog"
                 )
-                print(
-                    f"[WATCHDOG] {property_id} exceeded "
-                    f"{self.PER_PROPERTY_TIMEOUT_SECONDS}s, marking failed"
+                logger.warning(
+                    "Watchdog: scrape exceeded timeout",
+                    extra={
+                        "property_id": property_id,
+                        "timeout_seconds": self.PER_PROPERTY_TIMEOUT_SECONDS,
+                    },
                 )
                 await self.state_service.mark_failed(property_id, error_msg)
                 # Also persist a property_scrapes row. Without this the
@@ -204,19 +259,36 @@ class ScraperService:
                 if self.on_browser_crash:
                     try:
                         self.search_page, self.detail_page = await self.on_browser_crash()
-                        print("[WATCHDOG] Browser restarted after timeout")
-                    except Exception as restart_e:
-                        print(f"[WATCHDOG] Browser restart failed: {restart_e}")
+                        logger.info(
+                            "Browser restarted after watchdog timeout",
+                            extra={"property_id": property_id},
+                        )
+                    except Exception:
+                        logger.error(
+                            "Browser restart failed after watchdog timeout; aborting batch",
+                            extra={"property_id": property_id},
+                            exc_info=True,
+                        )
                         break
                 result = {"errors": True}
             except Exception as e:
                 if any(phrase in str(e) for phrase in CRASH_PHRASES) and self.on_browser_crash:
-                    print(f"[CRASH] Browser crash on property {property_id}, restarting browser...")
+                    logger.warning(
+                        "Browser crash detected on property; restarting browser",
+                        extra={"property_id": property_id, "crash_message": str(e)},
+                    )
                     try:
                         self.search_page, self.detail_page = await self.on_browser_crash()
-                        print("[CRASH] Browser restarted, continuing with next property")
-                    except Exception as restart_e:
-                        print(f"[CRASH] Browser restart failed: {restart_e}")
+                        logger.info(
+                            "Browser restarted; continuing with next property",
+                            extra={"property_id": property_id},
+                        )
+                    except Exception:
+                        logger.error(
+                            "Browser restart failed after crash; aborting batch",
+                            extra={"property_id": property_id},
+                            exc_info=True,
+                        )
                         break
                     result = {"errors": True}
                 else:
@@ -244,11 +316,23 @@ class ScraperService:
         property_id = prop['property_id']
         url = prop['url']
 
-        print(f"\n[{index}/{total}] Checking: {property_id}")
+        logger.info(
+            "Checking property",
+            extra={
+                "property_id": property_id,
+                "index": index,
+                "total": total,
+            },
+        )
 
         # Atomic claim
         if not await self.state_service.claim_property(property_id):
-            print("  [SKIP] Already being scraped")
+            # Debug level: expected race condition outcome, not a
+            # warning. Another worker is already scraping this one.
+            logger.debug(
+                "Skip: already being scraped",
+                extra={"property_id": property_id},
+            )
             return {"skipped": True}
 
         try:
@@ -308,7 +392,10 @@ class ScraperService:
         Returns:
             Result dictionary
         """
-        print("  [REMOVED] Property has been removed - saving tracking record")
+        logger.info(
+            "Property removed; saving tracking record",
+            extra={"property_id": property_id},
+        )
 
         # Inherit from the most recent snapshot if one exists.
         latest = await self.db.get_latest_snapshot(property_id)
@@ -363,12 +450,18 @@ class ScraperService:
         success, _ = await self.db.insert_property(data)
 
         if success:
-            print("  [OK] Removed property record saved")
+            logger.info(
+                "Removed-property record saved",
+                extra={"property_id": property_id},
+            )
             await self.scrapes_service.record_removed(property_id)
             await self.state_service.mark_completed_removed(property_id)
             return {"inserted": True}
         else:
-            print("  [ERROR] Failed to save removed property")
+            logger.error(
+                "Failed to save removed property",
+                extra={"property_id": property_id},
+            )
             await self.state_service.mark_failed(property_id, "Save failed")
             return {"errors": True}
 
@@ -397,7 +490,13 @@ class ScraperService:
         Returns:
             Result dictionary
         """
-        print("  [CHECK] Saving to database")
+        # Debug: chatty per-property tracer, off at INFO. The
+        # outcome ("New snapshot saved" / "no change" / error) gets
+        # logged at info level below.
+        logger.debug(
+            "Saving property to database",
+            extra={"property_id": property_id, "price": price, "status": status},
+        )
 
         success, db_status = await self.db.insert_property(data)
 
@@ -409,7 +508,10 @@ class ScraperService:
                 "Database save failed"
             )
             await self.state_service.mark_failed(property_id, "Save failed")
-            print("  [ERROR] Database save failed")
+            logger.error(
+                "Database save failed",
+                extra={"property_id": property_id, "price": price, "status": status},
+            )
             return {"errors": True}
 
         await self.scrapes_service.record_success(property_id, price, status)
@@ -417,10 +519,18 @@ class ScraperService:
 
         if db_status == 'inserted':
             await self._queue_images(property_id, data)
-            print("  [OK] New snapshot saved")
+            logger.info(
+                "New snapshot saved",
+                extra={"property_id": property_id, "price": price, "status": status},
+            )
             return {"inserted": True}
 
-        print("  [NO CHANGE] Identical to latest snapshot")
+        # Debug: hot path no-op, off at INFO so the per-property
+        # "identical" line doesn't flood Loki on a stable day.
+        logger.debug(
+            "No change vs. latest snapshot",
+            extra={"property_id": property_id},
+        )
         return {"no_change": True}
 
     async def _handle_error(self, property_id: str, error: str) -> Dict:
@@ -434,7 +544,13 @@ class ScraperService:
         Returns:
             Result dictionary
         """
-        print(f"  [ERROR] Failed to scrape: {error}")
+        # Warning level: non-crash extraction failure. The error text
+        # is the field of interest for triage. Re-raised crash paths
+        # bypass this method entirely (handled by _scrape_property).
+        logger.warning(
+            "Failed to scrape property",
+            extra={"property_id": property_id, "error_message": error},
+        )
 
         await self.scrapes_service.record_error(property_id, error)
         await self.state_service.mark_failed(property_id, error)
@@ -456,9 +572,23 @@ class ScraperService:
                     property_id=property_id,
                     image_urls=data['images']['full']
                 )
-                print(f"  [IMAGES] Queued {len(data['images']['full'])} images (Task: #{task_id})")
-            except Exception as e:
-                print(f"  [WARNING] Failed to queue images: {e}")
+                logger.info(
+                    "Queued image download task",
+                    extra={
+                        "property_id": property_id,
+                        "image_count": len(data['images']['full']),
+                        "task_id": task_id,
+                    },
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to queue images",
+                    extra={
+                        "property_id": property_id,
+                        "image_count": len(data['images']['full']),
+                    },
+                    exc_info=True,
+                )
 
     @staticmethod
     def _empty_result() -> Dict:
