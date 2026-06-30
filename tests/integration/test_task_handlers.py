@@ -209,10 +209,12 @@ class TestGeocodingHandlerIntegration:
 
     async def test_email_task_enqueued_in_real_db_when_flag_true(self, db_conn):
         """Verify a real task_queue row is inserted for email when flag is True."""
-        # Remove any pre-existing pending/processing email tasks so the
+        # Remove any pre-existing in-flight email tasks so the
         # enqueue_task duplicate check does not skip insertion and return None.
+        # In-flight = ('pending', 'claimed') per the dedup filter in
+        # utils.task_deduplication.is_task_pending (Pattern F).
         await db_conn.execute(
-            "DELETE FROM task_queue WHERE task_type = 'email' AND status IN ('pending', 'processing')"
+            "DELETE FROM task_queue WHERE task_type = 'email' AND status IN ('pending', 'claimed')"
         )
 
         with patch("workers.geocoding.services.GeocodingService.process_batch",
@@ -222,7 +224,7 @@ class TestGeocodingHandlerIntegration:
         task_id = result.get("email_task_id")
         assert task_id is not None, (
             "email_task_id is None — enqueue_task returned None, meaning a "
-            "duplicate email task was still pending/processing in task_queue"
+            "duplicate email task was still pending/claimed in task_queue"
         )
 
         row = await db_conn.fetchrow(

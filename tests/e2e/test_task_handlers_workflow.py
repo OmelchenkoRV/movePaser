@@ -240,7 +240,12 @@ class TestScraperTaskLifecycle:
 
         await _claim(db_conn, task_id)
 
-        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock):
+        # `return_value={}` is load-bearing: scraper_handler unpacks the
+        # result with `**(scrape_stats or {})`, which calls `.keys()` on
+        # the value. A bare AsyncMock() returns a coroutine from .keys()
+        # and the unpack raises TypeError. Same fix applied to the
+        # sibling test below.
+        with patch("scraper.run_v2_pom.main", new_callable=AsyncMock, return_value={}):
             handler = TASK_HANDLERS["scraper"]
             result = await handler({"auto_trigger_geocoding": True}, task_id=task_id)
 

@@ -5,7 +5,7 @@
 ![python](https://img.shields.io/badge/python-3.12-blue)
 ![postgres](https://img.shields.io/badge/postgres-15-336791)
 ![playwright](https://img.shields.io/badge/playwright-chromium-2eaa4a)
-![tests](https://img.shields.io/badge/tests-535%20unit-success)
+![tests](https://img.shields.io/badge/tests-576%20unit-success)
 ![ci](https://img.shields.io/badge/ci-github%20actions-2088ff)
 
 The system scrapes configurable Rightmove search URLs, normalises property data into a hierarchical geographic schema, only writes a snapshot when something actually changed, geocodes addresses to enrich partial postcodes, and emails interested users when a property they're watching changes. It runs unattended via a built-in PostgreSQL cron-style scheduler, ships to an IONOS VPS over GitHub Actions, and survives Playwright/browser crashes mid-batch.
@@ -18,7 +18,7 @@ The system scrapes configurable Rightmove search URLs, normalises property data 
 - **Two-phase hash-based scraping** — Phase 1 discovers URLs and hashes each search-result card; Phase 2 only fetches detail pages whose card hash changed. Cuts detail-page traffic by ~10× and keeps the scraper polite.
 - **Immutable snapshot history** — the `properties` table is append-only. A new row is written only when meaningful fields differ from the latest snapshot, giving a full audit trail of price drops, status changes, and re-listings.
 - **Hierarchical places, recursive-CTE friendly** — county → town → locality → postcode in one self-referential table, backfilled from coordinates via Postcodes.io. Geographic queries are clean.
-- **535 unit tests, PR-gated CI, self-gated deploy** — GitHub Actions runs lint + unit + integration on every PR; the production deploy workflow has its own unit-test gate before SSH-deploying via Docker Compose. E2E runs nightly on schedule, not on every PR, to keep Actions minutes under control on the free plan.
+- **576 unit tests, PR-gated CI, self-gated deploy** — GitHub Actions runs lint (ruff) + unit + integration on every PR; the production deploy workflow has its own unit-test gate before SSH-deploying via Docker Compose. E2E runs nightly on schedule, not on every PR, to keep Actions minutes under control on the free plan.
 - **Per-property watchdog with restart** — every detail-page scrape is wrapped in an `asyncio.wait_for(..., 120s)`. On timeout, the property is marked failed, the Playwright browser is restarted (the tab is poisoned), and the loop continues with the next property — silent Playwright hangs can't take the whole batch down.
 - **Nightly database housekeeping** — a `cleanup` task type runs at 03:00 against a retention policy in code (`workers/task_handlers.py::RETENTION`). Walks `task_queue`, `property_scrapes`, `processed_events`, `user_notifications`, and `email_batches`; each step runs in its own transaction so one failure doesn't roll back the rest.
 - **Daily freshness audit** — a lightweight HTTP-only `freshness_audit` task runs at 08:00, walks the 100 oldest `completed` properties (skipping already off-the-market ones), parses Rightmove's SSR `__PAGE_MODEL`, and re-queues for Phase 2 anything showing a removal banner or price/status drift vs the latest snapshot. Closes the gap where Phase 1's card-hash check stops seeing a property once it leaves the searchable pages — without this, removed and sold-STC properties stayed frozen at their last-known-good snapshot forever.
@@ -168,10 +168,10 @@ Consolidated in `alembic/versions/012_consolidated_baseline.py` — one idempote
 
 ## Quality & CI/CD
 
-- **535 unit tests** in `tests/unit/`, pytest + pytest-asyncio, deterministic mocks.
+- **576 unit tests** in `tests/unit/`, pytest + pytest-asyncio, deterministic mocks.
 - **Integration tests** spin up Postgres in-job and exercise the real DB layer.
 - **E2E** runs Playwright against a sandbox URL — nightly, not per-PR.
-- **CI** (`.github/workflows/ci.yml`): every PR runs `Linting`, `Unit Tests`, `Integration Tests`. Concurrency cancels superseded runs; `paths-ignore` skips docs/markdown changes.
+- **CI** (`.github/workflows/ci.yml`): every PR runs `Linting` (ruff), `Unit Tests`, `Integration Tests`. The lint config in `pyproject.toml` enforces critical pyflakes/syntax rules plus `T20` (no stray `print()`) — files still being migrated from `print()` to `logger` are grandfathered via `per-file-ignores`, which doubles as the migration backlog. Concurrency cancels superseded runs; `paths-ignore` skips docs/markdown changes.
 - **Deploy** (`.github/workflows/deploy-production.yml`): triggers on `push: main`, runs its **own** unit-test job as a gate, then SSHes to the IONOS VPS, transfers the tree with rsync, runs Alembic migrations inside a container, rebuilds images, and rolls the stack. Decoupled from CI — no fragile `workflow_run` chain.
 
 ---
@@ -190,7 +190,7 @@ Tests:
 
 ```bash
 pip install -r requirements-test.txt
-pytest tests/unit/ -q                       # 535 unit tests, ~5s
+pytest tests/unit/ -q                       # 576 unit tests, ~5s
 pytest tests/integration/ -q                # requires Postgres
 ```
 
@@ -228,14 +228,23 @@ movePaser/
 │   └── queries.sql / normalized_queries.sql  # reference SELECTs
 │
 ├── alembic/
-│   └── versions/                    # 001-013: hierarchy, cleanup/freshness
+│   └── versions/                    # 001-015: hierarchy, cleanup/freshness
 │                                    # schedules, FK CASCADE, property_id widen,
 │                                    # statuses consolidation, four vestigial
 │                                    # tables dropped (counties/towns/postcodes/
 │                                    # sent_notifications), consolidated baseline
 │                                    # (012 = the entire current schema,
 │                                    # idempotent; init_schema() was deleted),
-│                                    # 013 = fix cron double-fire
+│                                    # 013 = fix cron double-fire,
+│                                    # 014 = v_property_latest view
+│                                    # (single source of truth for the
+│                                    # "latest snapshot per property"
+│                                    # DISTINCT ON shape, replacing three
+│                                    # inline copies),
+│                                    # 015 = claim_next_task() PG function
+│                                    # (the FOR UPDATE SKIP LOCKED claim
+│                                    # contract lives in one place,
+│                                    # introspectable from psql)
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner
@@ -296,6 +305,7 @@ Each item below was a real production bug, traced to root cause, fixed, and guar
 - **PostgresSyntaxError "cannot insert multiple commands into a prepared statement"** on first attempt at the consolidated baseline. asyncpg's prepared-statement protocol — which SQLAlchemy's `text()` always routes through — rejects multi-statement SQL strings. The original draft packed ~10-15 CREATE statements into one block per `op.execute(text(sql))` call. Resolution: a small `_split_statements()` helper that respects `$$ ... $$` function bodies (the semicolons inside trigger function bodies must NOT split the statement) — 8 unit tests pin its behaviour so the trap is documented and guarded.
 - **CI integration tests exposed two long-latent bugs once the schema setup finally worked**. After init_test_db.py was fixed to use Alembic, integration tests ran end-to-end for the first time in a while — and two old tests in `test_task_handlers.py` immediately broke. The first patched `scraper.run_v2_pom.main` with a bare `AsyncMock()` (no `return_value`); the handler's `**(scrape_stats or {})` then called `AsyncMock.keys()` which returns a coroutine. The second had no test isolation against the duplicate-task-detection in `enqueue_task` — a stale `geocoding` row from an aborted run made `assert geocoding_task_id is not None` fail. Resolution: pass `return_value={}` to satisfy the handler contract; pre-clean pending geocoding tasks before the test runs. Both fixes carry a comment explaining the trap.
 - **Cron schedules firing twice every day**. `task_queue` had two `cleanup` rows one minute apart (03:01:32 + 03:02:32) and two `freshness_audit` rows (08:00:41 + 08:01:41). The 60s scheduler loop normally lands a few seconds after the cron point; `update_next_run_time` passed the OLD `last_run_at` (yesterday) to `calculate_next_cron_run`. The walk traversed 1000 minutes from yesterday 03:01 without matching `0 3 * * *`, fell through to a fallback formula that returned **today 03:00:00** — already in the past — and the next 60s tick fired the same schedule again before the row finally settled at tomorrow 03:00. Resolution: Alembic `013` rewrites the function to pass `now()` (semantically what "next firing after current moment" means for cron) and uses `GREATEST(last_run_at, now()) + interval` for interval schedules to prevent the same shape there.
+- **Task-queue dedup silently never matched in-flight tasks**. `enqueue_task` in `workers/task_queue.py` had an inline `EXISTS` check filtering on `status IN ('pending', 'processing')`. The schema's CHECK constraint allows `('pending', 'claimed', 'completed', 'failed')` — `'processing'` was renamed to `'claimed'` when the worker switched to atomic claim, but the dedup filter never followed. Result: duplicates enqueued while a worker was holding a task as `'claimed'` slipped past dedup entirely, polluting the queue with `'pending'` duplicates that fired right after the real task finished — extra scrape work, extra emails, hidden by the fact that the dedup check returned `False` (correctly indicating no `'processing'` rows existed). The bug also escaped notice because the same EXISTS SQL existed twice (an orphan, well-structured copy in `utils/task_deduplication.py` with zero callers, and the inline copy in `enqueue_task`) — so neither half was getting maintained as the single source of truth. Resolution: fix the status filter to `('pending', 'claimed')`, delete the orphan callables (`generate_task_hash`, `enqueue_task_deduplicated`), and make `enqueue_task` delegate to `utils.task_deduplication.is_task_pending` so the contract lives in exactly one place. Unit tests pin both the SQL shape (`'processing'` is explicitly forbidden in the rendered query) and the delegation (a mock on `is_task_pending` must be awaited from `enqueue_task` when `check_duplicate=True`).
 
 ---
 
@@ -304,7 +314,7 @@ Each item below was a real production bug, traced to root cause, fixed, and guar
 Honest priorities, given more time:
 
 - **Split `db/database.py`** (now ~870 lines after the init_schema removal and four lookup-table drops, but still ~30 methods on one class) into focused repositories matching the existing `workers/email/` and `workers/geocoding/` patterns. Decision #12 took ~395 lines out by deleting init_schema; the remaining method ladder is the next target. Tests would be cheaper and changes would be lower-risk.
-- **Replace `print()` with `structlog`** end-to-end. Logging is currently functional but unstructured; correlation IDs and level-based filtering would pay off on the IONOS box.
+- **Finish the `print()` → `logger` migration**. In flight: `workers/postgres_worker.py`, `workers/freshness_audit.py`, `scraper/run_v2_pom.py`, `utils/task_deduplication.py`, `db/property_state_v2.py` are already on `python-json-logger` (the structured logs feed Loki/Grafana with `extra={...}` fields like `property_id`, `task_id`, `worker_id`). Ruff in CI enforces `T201` (no new `print()`); the `[tool.ruff.lint.per-file-ignores]` table in `pyproject.toml` lists the 18 files still on legacy prints — that list IS the backlog, deleted entry-by-entry as each file is converted. Once empty, the per-file-ignores table is removed and the codebase is print-free by construction.
 - **Add a small "page version" probe** that diffs scraped DOM signals against a recorded baseline once a day. The freshness audit (decision #11) already detects status/price drift via HTTP; extending it to flag PAGE_MODEL schema changes would catch a Rightmove DOM rename before it triggers a wave of false-positive notifications.
 - **Bot-resilience layer**: when a detail-page scrape returns less data than the scraper saw an hour ago, treat as a transient failure with backoff instead of writing a snapshot. Easier to add now that `has_property_details()` is the single gate.
 - **Proactive cross-town merge audit**. The single-canonical-row fallback in `get_or_create_address` was guarded after the Lincoln Road incident (decision in *Lessons learned*), but historical merges from before the guard still surface one at a time as users notice ("this Reading property shows a Stevenage address"). A weekly job that fetches a sample URL per multi-property `address_id` and compares the rendered address to the stored `display_address` would find them all in one pass.
