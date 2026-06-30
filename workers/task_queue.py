@@ -10,6 +10,7 @@ import logging
 from typing import Dict, Any, Optional, List
 from datetime import datetime
 from db.config import DB_CONFIG
+from utils.task_deduplication import is_task_pending
 
 logger = logging.getLogger(__name__)
 
@@ -60,22 +61,19 @@ async def enqueue_task(
     conn = await asyncpg.connect(**DB_CONFIG)
 
     try:
-        # Check for duplicate if enabled
-        if check_duplicate:
-            exists = await conn.fetchval("""
-                SELECT EXISTS(
-                    SELECT 1
-                    FROM task_queue
-                    WHERE task_type = $1
-                      AND task_payload = $2
-                      AND status IN ('pending', 'processing')
-                )
-            """, task_type, json.dumps(task_payload))
-
-            if exists:
-                logger.warning(f"Duplicate task detected: {task_type} - skipping")
-                print(f"[TASK QUEUE] [SKIP] Duplicate task: {task_type} (already pending/processing)")
-                return None
+        # Dedup goes through utils.task_deduplication.is_task_pending
+        # so the EXISTS SQL contract (which statuses count as "in
+        # flight") lives in one place. Prior to consolidation this
+        # site had its own copy of the EXISTS query, and a status
+        # rename ('processing' -> 'claimed') left it filtering on a
+        # value that the schema CHECK constraint no longer allows -
+        # so dedup silently never matched in-flight claimed tasks.
+        if check_duplicate and await is_task_pending(conn, task_type, task_payload):
+            logger.warning(
+                "Duplicate task detected - skipping",
+                extra={"task_type": task_type, "task_payload": task_payload},
+            )
+            return None
 
         # Insert task into queue
         # The trigger will automatically send NOTIFY when inserted

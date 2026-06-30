@@ -737,13 +737,13 @@ class DatabaseConnector:
             return [dict(row) for row in rows]
 
     async def get_all_properties_latest(self) -> list:
-        """Get the latest snapshot for each unique property"""
+        """Get the latest snapshot for each unique property.
+
+        Reads from the `v_property_latest` view (Alembic 014) so the
+        DISTINCT ON shape isn't duplicated across callers.
+        """
         async with self.pool.acquire() as conn:
-            rows = await conn.fetch("""
-                SELECT DISTINCT ON (property_id) *
-                FROM properties
-                ORDER BY property_id, created_at DESC
-            """)
+            rows = await conn.fetch("SELECT * FROM v_property_latest")
             return [dict(row) for row in rows]
 
     async def get_snapshot_count(self, property_id: str) -> int:
@@ -766,16 +766,11 @@ class DatabaseConnector:
                 "SELECT COUNT(DISTINCT property_id) FROM properties"
             )
 
-            # Average price from latest snapshots only
+            # Average price from latest snapshots only.
+            # Reads v_property_latest (Alembic 014) so the per-property
+            # DISTINCT ON isn't re-inlined.
             avg_price = await conn.fetchval("""
-                WITH latest AS (
-                    SELECT DISTINCT ON (property_id) price
-                    FROM properties
-                    ORDER BY property_id, created_at DESC
-                )
-                SELECT AVG(price)
-                FROM latest
-                WHERE price IS NOT NULL
+                SELECT AVG(price) FROM v_property_latest WHERE price IS NOT NULL
             """)
 
             # Properties with price changes

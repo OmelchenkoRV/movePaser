@@ -2,8 +2,12 @@
 Property State Management V2 - Crash-Safe Scraping
 Supports two-phase scraping: URL discovery → Fast recheck with hash comparison
 """
+import logging
 import asyncpg
 from typing import Optional, List, Dict
+
+
+logger = logging.getLogger(__name__)
 
 
 class PropertyStateManager:
@@ -93,6 +97,16 @@ class PropertyStateManager:
         - Existing, hash changed → reset to idle (needs re-scrape)
         - Existing, hash same → leave as completed (skip)
 
+        Implemented as a single INSERT ... ON CONFLICT statement: one
+        round-trip for a whole batch instead of 1-2 per row. The
+        ``xmax = 0`` Postgres idiom distinguishes a fresh insert from
+        an ON-CONFLICT update so we can bucket the counts client-side;
+        the ON CONFLICT WHERE clause restricts updates to the "completed
+        and hash differs" case, so rows that are already idle/pending/
+        failed (or completed with the same hash) are not touched and
+        don't appear in RETURNING. Skipped count is therefore the
+        difference between the input size and the returned rows.
+
         Args:
             cards: List of (property_id, url, scrape_hash) tuples
 
@@ -102,47 +116,31 @@ class PropertyStateManager:
         if not cards:
             return {'inserted': 0, 'reset': 0, 'skipped': 0}
 
-        inserted = 0
-        reset = 0
-        skipped = 0
+        property_ids = [c[0] for c in cards]
+        urls = [c[1] for c in cards]
+        hashes = [c[2] for c in cards]
 
         async with self.pool.acquire() as conn:
-            for property_id, url, scrape_hash in cards:
-                # Check existing state
-                existing = await conn.fetchrow("""
-                    SELECT scrape_status, scrape_hash
-                    FROM property_state
-                    WHERE property_id = $1
-                """, property_id)
+            rows = await conn.fetch("""
+                INSERT INTO property_state AS ps
+                    (property_id, url, scrape_status, scrape_hash)
+                SELECT property_id, url, 'idle', scrape_hash
+                FROM unnest($1::text[], $2::text[], $3::text[])
+                    AS t(property_id, url, scrape_hash)
+                ON CONFLICT (property_id) DO UPDATE
+                    SET url = EXCLUDED.url,
+                        scrape_status = 'idle',
+                        scrape_hash = EXCLUDED.scrape_hash,
+                        retry_count = 0,
+                        last_error = NULL
+                    WHERE ps.scrape_status = 'completed'
+                      AND ps.scrape_hash IS DISTINCT FROM EXCLUDED.scrape_hash
+                RETURNING (xmax = 0) AS was_insert
+            """, property_ids, urls, hashes)
 
-                if not existing:
-                    # New property - insert as idle
-                    await conn.execute("""
-                        INSERT INTO property_state (property_id, url, scrape_status, scrape_hash)
-                        VALUES ($1, $2, 'idle', $3)
-                        ON CONFLICT (property_id) DO NOTHING
-                    """, property_id, url, scrape_hash)
-                    inserted += 1
-
-                elif existing['scrape_status'] == 'completed':
-                    if existing['scrape_hash'] != scrape_hash:
-                        # Hash changed - reset to idle for re-scrape
-                        await conn.execute("""
-                            UPDATE property_state
-                            SET scrape_status = 'idle',
-                                url = $2,
-                                scrape_hash = $3,
-                                retry_count = 0,
-                                last_error = NULL
-                            WHERE property_id = $1
-                        """, property_id, url, scrape_hash)
-                        reset += 1
-                    else:
-                        # Hash unchanged - skip
-                        skipped += 1
-                # idle/failed/pending - leave as-is, already queued
-                else:
-                    skipped += 1
+        inserted = sum(1 for r in rows if r['was_insert'])
+        reset = sum(1 for r in rows if not r['was_insert'])
+        skipped = len(cards) - len(rows)
 
         return {'inserted': inserted, 'reset': reset, 'skipped': skipped}
 
@@ -184,14 +182,17 @@ class PropertyStateManager:
         scrape_hash: Optional[str] = None
     ) -> bool:
         """
-        Mark property scrape as completed
+        Mark property scrape as completed.
 
-        Args:
-            property_id: Property ID
-            scrape_hash: Hash of minimal signals for change detection
+        Guarded transition: only fires when the row is currently
+        'pending'. This prevents a delayed worker from clobbering a row
+        that recover_crashed_scrapes() already moved to 'failed' (or
+        that a manual reset moved back to 'idle'). When the guard
+        rejects the write the call is a no-op and returns False; the
+        skip is logged so it's visible in Grafana.
 
         Returns:
-            True if updated
+            True if the row was updated, False if the guard rejected.
         """
         async with self.pool.acquire() as conn:
             result = await conn.execute("""
@@ -201,9 +202,16 @@ class PropertyStateManager:
                     last_error = NULL,
                     scrape_hash = $2
                 WHERE property_id = $1
+                  AND scrape_status = 'pending'
             """, property_id, scrape_hash)
 
-            return result == "UPDATE 1"
+            updated = result == "UPDATE 1"
+            if not updated:
+                logger.warning(
+                    "mark_completed skipped: row not in 'pending' state",
+                    extra={"property_id": property_id, "result": result},
+                )
+            return updated
 
     async def mark_failed(
         self,
@@ -211,14 +219,13 @@ class PropertyStateManager:
         error_message: str
     ) -> bool:
         """
-        Mark property scrape as failed (increments retry count)
+        Mark property scrape as failed (increments retry count).
 
-        Args:
-            property_id: Property ID
-            error_message: Error description
+        Guarded transition: only fires from 'pending'. See
+        mark_completed for the rationale.
 
         Returns:
-            True if updated
+            True if the row was updated, False if the guard rejected.
         """
         async with self.pool.acquire() as conn:
             result = await conn.execute("""
@@ -227,9 +234,16 @@ class PropertyStateManager:
                     retry_count = retry_count + 1,
                     last_error = $2
                 WHERE property_id = $1
+                  AND scrape_status = 'pending'
             """, property_id, error_message)
 
-            return result == "UPDATE 1"
+            updated = result == "UPDATE 1"
+            if not updated:
+                logger.warning(
+                    "mark_failed skipped: row not in 'pending' state",
+                    extra={"property_id": property_id, "result": result},
+                )
+            return updated
 
     # ========================================================================
     # Query Methods
@@ -314,8 +328,8 @@ class PropertyStateManager:
                 SET scrape_status = 'failed',
                     last_error = 'Scrape timeout or crash (auto-recovered)'
                 WHERE scrape_status = 'pending'
-                  AND last_checked_at < now() - interval '%s minutes'
-            """ % timeout_minutes)
+                  AND last_checked_at < now() - make_interval(mins => $1)
+            """, timeout_minutes)
 
             # Parse result string like "UPDATE 42"
             recovered = int(result.split()[-1]) if result.split() else 0
@@ -393,9 +407,9 @@ class PropertyStateManager:
                        EXTRACT(EPOCH FROM (now() - last_checked_at))/60 as minutes_stuck
                 FROM property_state
                 WHERE scrape_status = 'pending'
-                  AND last_checked_at < now() - interval '%s minutes'
+                  AND last_checked_at < now() - make_interval(mins => $1)
                 ORDER BY last_checked_at ASC
-            """ % minutes)
+            """, minutes)
 
             return [dict(row) for row in rows]
 
