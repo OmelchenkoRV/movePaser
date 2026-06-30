@@ -1,6 +1,11 @@
-from datetime import datetime, timedelta
-from scraper.utils import accept_cookies
+import logging
 import re
+from datetime import datetime, timedelta
+
+from scraper.utils import accept_cookies
+
+
+logger = logging.getLogger(__name__)
 
 
 # Playwright crash markers. When one of these appears in an exception, the
@@ -107,10 +112,23 @@ async def extract_property_details(page, url):  # noqa: C901
                 # handler can restart the browser instead of logging 20 lines.
                 if _is_crash(e):
                     raise
-                print(f"Error with selector '{selector}': {e}")
+                logger.debug(
+                    "Selector failed; trying next",
+                    extra={
+                        "property_id": data["property_id"],
+                        "selector": selector,
+                    },
+                    exc_info=True,
+                )
                 continue
 
-        print(f"No match found for selectors: {selectors_list}")
+        logger.debug(
+            "No match found for any selector",
+            extra={
+                "property_id": data["property_id"],
+                "selectors": selectors_list,
+            },
+        )
         return None
 
     # 1. Price - try multiple possible selectors
@@ -132,7 +150,13 @@ async def extract_property_details(page, url):  # noqa: C901
             # Convert to integer
             return int(clean_price)
         except (ValueError, AttributeError):
-            print(f"[WARNING] Could not parse price: {price_str}")
+            logger.warning(
+                "Could not parse price",
+                extra={
+                    "property_id": data["property_id"],
+                    "price_text": price_str,
+                },
+            )
             return None
 
     data["price"] = parse_price(price_text)
@@ -152,13 +176,23 @@ async def extract_property_details(page, url):  # noqa: C901
             """
             qualifier = await page.evaluate(qualifier_script)
             if qualifier and qualifier.strip():
-                print(f"[DEBUG] Price qualifier found: {qualifier}")
+                logger.debug(
+                    "Price qualifier found",
+                    extra={
+                        "property_id": data["property_id"],
+                        "qualifier": qualifier,
+                    },
+                )
                 return qualifier.strip()
             return None
         except Exception as e:
             if _is_crash(e):
                 raise
-            print(f"[WARNING] Failed to extract price qualifier: {e}")
+            logger.warning(
+                "Failed to extract price qualifier",
+                extra={"property_id": data["property_id"]},
+                exc_info=True,
+            )
             return None
 
     data["price_qualifier"] = await get_price_qualifier()
@@ -218,21 +252,36 @@ async def extract_property_details(page, url):  # noqa: C901
             if coords and coords.get('latitude') is not None and coords.get('longitude') is not None:
                 latitude = float(coords['latitude'])
                 longitude = float(coords['longitude'])
-                print(f"[DEBUG] Coordinates found: {latitude}, {longitude}")
+                logger.debug(
+                    "Coordinates found",
+                    extra={
+                        "property_id": data["property_id"],
+                        "lat": latitude,
+                        "lon": longitude,
+                    },
+                )
                 return {
                     "latitude": latitude,
                     "longitude": longitude
                 }
             else:
-                print("[DEBUG] Coordinates not found in __PAGE_MODEL or PAGE_MODEL")
+                logger.debug(
+                    "Coordinates not found in __PAGE_MODEL or PAGE_MODEL",
+                    extra={"property_id": data["property_id"]},
+                )
                 return {"latitude": None, "longitude": None}
 
         except Exception as e:
             if _is_crash(e):
                 raise
-            print(f"[WARNING] Failed to extract coordinates: {e}")
-            import traceback
-            traceback.print_exc()
+            # logger.warning with exc_info captures the traceback that
+            # the old inline traceback.print_exc() emitted, so the
+            # explicit import + print pair is no longer needed.
+            logger.warning(
+                "Failed to extract coordinates",
+                extra={"property_id": data["property_id"]},
+                exc_info=True,
+            )
             return {"latitude": None, "longitude": None}
 
     data["coordinates"] = await get_coordinates()
@@ -303,7 +352,11 @@ async def extract_property_details(page, url):  # noqa: C901
         except Exception as e:
             if _is_crash(e):
                 raise
-            print(f"[DEBUG] Heading-based description extraction failed: {e}")
+            logger.debug(
+                "Heading-based description extraction failed; trying PAGE_MODEL",
+                extra={"property_id": data["property_id"]},
+                exc_info=True,
+            )
 
         # __PAGE_MODEL fallback: walk the packed data array for a "text"-style
         # pointer to a long string. Schema-driven like the coordinate lookup.
@@ -338,7 +391,11 @@ async def extract_property_details(page, url):  # noqa: C901
         except Exception as e:
             if _is_crash(e):
                 raise
-            print(f"[DEBUG] PAGE_MODEL description extraction failed: {e}")
+            logger.debug(
+                "PAGE_MODEL description extraction failed",
+                extra={"property_id": data["property_id"]},
+                exc_info=True,
+            )
 
         return None
 
@@ -449,7 +506,11 @@ async def extract_property_details(page, url):  # noqa: C901
             # a genuine badge removal.
             if _is_crash(e):
                 raise
-            print(f"[WARNING] Status scan failed: {e}")
+            logger.warning(
+                "Status scan failed",
+                extra={"property_id": data["property_id"]},
+                exc_info=True,
+            )
             return None, True
 
         if not results:
@@ -468,7 +529,14 @@ async def extract_property_details(page, url):  # noqa: C901
             normalized = text.upper()
             if normalized in valid_statuses:
                 selector = result.get('selector', '?')
-                print(f"[DEBUG] Found status '{normalized}' with selector: {selector}")
+                logger.debug(
+                    "Status badge found",
+                    extra={
+                        "property_id": data["property_id"],
+                        "status": normalized,
+                        "selector": selector,
+                    },
+                )
                 return normalized, False
 
         # No lozenge matched a known status (e.g. only "NEW HOME" or
@@ -500,14 +568,28 @@ async def extract_property_details(page, url):  # noqa: C901
                         # Check for "added today"
                         if 'added today' in text_lower or 'added on today' in text_lower:
                             today_str = datetime.now().strftime('%d/%m/%Y')
-                            print(f"[DEBUG] Added today detected, using date: {today_str}")
+                            logger.debug(
+                                "Added-on date inferred",
+                                extra={
+                                    "property_id": data["property_id"],
+                                    "added_on": today_str,
+                                    "source": "today",
+                                },
+                            )
                             return today_str
 
                         # Check for "added yesterday"
                         if 'added yesterday' in text_lower or 'added on yesterday' in text_lower:
                             yesterday = datetime.now() - timedelta(days=1)
                             yesterday_str = yesterday.strftime('%d/%m/%Y')
-                            print(f"[DEBUG] Added yesterday detected, using date: {yesterday_str}")
+                            logger.debug(
+                                "Added-on date inferred",
+                                extra={
+                                    "property_id": data["property_id"],
+                                    "added_on": yesterday_str,
+                                    "source": "yesterday",
+                                },
+                            )
                             return yesterday_str
 
                         # Check for "X days ago" format
@@ -516,14 +598,29 @@ async def extract_property_details(page, url):  # noqa: C901
                             days = int(days_ago_match.group(1))
                             past_date = datetime.now() - timedelta(days=days)
                             past_date_str = past_date.strftime('%d/%m/%Y')
-                            print(f"[DEBUG] Added {days} days ago detected, using date: {past_date_str}")
+                            logger.debug(
+                                "Added-on date inferred",
+                                extra={
+                                    "property_id": data["property_id"],
+                                    "added_on": past_date_str,
+                                    "days_ago": days,
+                                    "source": "days_ago",
+                                },
+                            )
                             return past_date_str
 
                         # Extract explicit date from "Added on 22/01/2026"
                         date_match = re.search(r'added on (\d{2}/\d{2}/\d{4})', text, re.IGNORECASE)
                         if date_match:
                             date_str = date_match.group(1)
-                            print(f"[DEBUG] Added on date found: {date_str}")
+                            logger.debug(
+                                "Added-on date found",
+                                extra={
+                                    "property_id": data["property_id"],
+                                    "added_on": date_str,
+                                    "source": "explicit",
+                                },
+                            )
                             return date_str
                 except Exception as inner_e:
                     if _is_crash(inner_e):
@@ -532,7 +629,11 @@ async def extract_property_details(page, url):  # noqa: C901
         except Exception as e:
             if _is_crash(e):
                 raise
-            print(f"[DEBUG] Could not extract 'Added on' date: {e}")
+            logger.debug(
+                "Could not extract 'Added on' date",
+                extra={"property_id": data["property_id"]},
+                exc_info=True,
+            )
         return None
 
     data["added_on"] = await get_added_on()
@@ -552,14 +653,28 @@ async def extract_property_details(page, url):  # noqa: C901
                         # Check for "reduced today"
                         if 'reduced today' in text_lower or 'reduced on today' in text_lower:
                             today_str = datetime.now().strftime('%d/%m/%Y')
-                            print(f"[DEBUG] Reduced today detected, using date: {today_str}")
+                            logger.debug(
+                                "Reduced-on date inferred",
+                                extra={
+                                    "property_id": data["property_id"],
+                                    "reduced_on": today_str,
+                                    "source": "today",
+                                },
+                            )
                             return today_str
 
                         # Check for "reduced yesterday"
                         if 'reduced yesterday' in text_lower or 'reduced on yesterday' in text_lower:
                             yesterday = datetime.now() - timedelta(days=1)
                             yesterday_str = yesterday.strftime('%d/%m/%Y')
-                            print(f"[DEBUG] Reduced yesterday detected, using date: {yesterday_str}")
+                            logger.debug(
+                                "Reduced-on date inferred",
+                                extra={
+                                    "property_id": data["property_id"],
+                                    "reduced_on": yesterday_str,
+                                    "source": "yesterday",
+                                },
+                            )
                             return yesterday_str
 
                         # Check for "X days ago" format
@@ -568,14 +683,29 @@ async def extract_property_details(page, url):  # noqa: C901
                             days = int(days_ago_match.group(1))
                             past_date = datetime.now() - timedelta(days=days)
                             past_date_str = past_date.strftime('%d/%m/%Y')
-                            print(f"[DEBUG] Reduced {days} days ago detected, using date: {past_date_str}")
+                            logger.debug(
+                                "Reduced-on date inferred",
+                                extra={
+                                    "property_id": data["property_id"],
+                                    "reduced_on": past_date_str,
+                                    "days_ago": days,
+                                    "source": "days_ago",
+                                },
+                            )
                             return past_date_str
 
                         # Extract explicit date from "Reduced on 22/01/2026"
                         date_match = re.search(r'reduced on (\d{2}/\d{2}/\d{4})', text, re.IGNORECASE)
                         if date_match:
                             date_str = date_match.group(1)
-                            print(f"[DEBUG] Reduced on date found: {date_str}")
+                            logger.debug(
+                                "Reduced-on date found",
+                                extra={
+                                    "property_id": data["property_id"],
+                                    "reduced_on": date_str,
+                                    "source": "explicit",
+                                },
+                            )
                             return date_str
                 except Exception as inner_e:
                     if _is_crash(inner_e):
@@ -584,7 +714,11 @@ async def extract_property_details(page, url):  # noqa: C901
         except Exception as e:
             if _is_crash(e):
                 raise
-            print(f"[DEBUG] Could not extract 'Reduced on' date: {e}")
+            logger.debug(
+                "Could not extract 'Reduced on' date",
+                extra={"property_id": data["property_id"]},
+                exc_info=True,
+            )
         return None
 
     data["reduced_on"] = await get_reduced_on()
@@ -611,7 +745,14 @@ async def extract_property_details(page, url):  # noqa: C901
                             # Extract numeric part and remove commas/spaces
                             size_str = size_match.group(1).replace(',', '').replace(' ', '')
                             size_int = int(size_str)
-                            print(f"[DEBUG] Property size found: {size_int} (from '{text.strip()}')")
+                            logger.debug(
+                                "Property size found",
+                                extra={
+                                    "property_id": data["property_id"],
+                                    "size": size_int,
+                                    "source_text": text.strip(),
+                                },
+                            )
                             return size_int
                 except Exception as inner_e:
                     if _is_crash(inner_e):
@@ -620,7 +761,11 @@ async def extract_property_details(page, url):  # noqa: C901
         except Exception as e:
             if _is_crash(e):
                 raise
-            print(f"[DEBUG] Could not extract size: {e}")
+            logger.debug(
+                "Could not extract size",
+                extra={"property_id": data["property_id"]},
+                exc_info=True,
+            )
         return None
 
     data["size"] = await get_size()
@@ -643,10 +788,22 @@ async def extract_property_details(page, url):  # noqa: C901
                     if 'tenure' in text.lower() or len(text) < 30:
                         # Check for Freehold or Leasehold
                         if 'freehold' in text.lower():
-                            print("[DEBUG] Tenure: Freehold")
+                            logger.debug(
+                                "Tenure detected",
+                                extra={
+                                    "property_id": data["property_id"],
+                                    "tenure": "Freehold",
+                                },
+                            )
                             return 'Freehold'
                         elif 'leasehold' in text.lower():
-                            print("[DEBUG] Tenure: Leasehold")
+                            logger.debug(
+                                "Tenure detected",
+                                extra={
+                                    "property_id": data["property_id"],
+                                    "tenure": "Leasehold",
+                                },
+                            )
                             return 'Leasehold'
                 except Exception as inner_e:
                     if _is_crash(inner_e):
@@ -655,7 +812,11 @@ async def extract_property_details(page, url):  # noqa: C901
         except Exception as e:
             if _is_crash(e):
                 raise
-            print(f"[DEBUG] Could not extract tenure: {e}")
+            logger.debug(
+                "Could not extract tenure",
+                extra={"property_id": data["property_id"]},
+                exc_info=True,
+            )
         return None
 
     data["tenure"] = await get_tenure()
@@ -682,7 +843,14 @@ async def extract_property_details(page, url):  # noqa: C901
                         band_match = re.search(r'band\s*:?\s*([A-H])', text, re.IGNORECASE)
                         if band_match:
                             band = band_match.group(1).upper()
-                            print(f"[DEBUG] Council tax band found: {band}")
+                            logger.debug(
+                                "Council tax band found",
+                                extra={
+                                    "property_id": data["property_id"],
+                                    "council_tax_band": band,
+                                    "source": "direct_label",
+                                },
+                            )
                             return band
 
                     # Also check for standalone "Band X" or "Band: X" near council tax labels
@@ -696,7 +864,14 @@ async def extract_property_details(page, url):  # noqa: C901
                             if parent:
                                 parent_text = await parent.inner_text()
                                 if 'council' in parent_text.lower():
-                                    print(f"[DEBUG] Council tax band found (parent check): {band}")
+                                    logger.debug(
+                                        "Council tax band found",
+                                        extra={
+                                            "property_id": data["property_id"],
+                                            "council_tax_band": band,
+                                            "source": "parent_check",
+                                        },
+                                    )
                                     return band
 
                 except Exception as inner_e:
@@ -733,17 +908,32 @@ async def extract_property_details(page, url):  # noqa: C901
                 band = await page.evaluate(council_script)
                 if band:
                     band = band.upper()
-                    print(f"[DEBUG] Council tax band found via JavaScript: {band}")
+                    logger.debug(
+                        "Council tax band found",
+                        extra={
+                            "property_id": data["property_id"],
+                            "council_tax_band": band,
+                            "source": "javascript",
+                        },
+                    )
                     return band
             except Exception as e:
                 if _is_crash(e):
                     raise
-                print(f"[DEBUG] JavaScript council tax extraction failed: {e}")
+                logger.debug(
+                    "JavaScript council tax extraction failed",
+                    extra={"property_id": data["property_id"]},
+                    exc_info=True,
+                )
 
         except Exception as e:
             if _is_crash(e):
                 raise
-            print(f"[DEBUG] Could not extract council tax band: {e}")
+            logger.debug(
+                "Could not extract council tax band",
+                extra={"property_id": data["property_id"]},
+                exc_info=True,
+            )
 
         return None
 
@@ -755,14 +945,26 @@ async def extract_property_details(page, url):  # noqa: C901
     # Extract images from meta tags with itemprop="contentUrl"
     # These contain all property images regardless of lazy loading
     meta_elements = await page.query_selector_all('meta[itemprop="contentUrl"]')
-    print(f"[DEBUG] Found {len(meta_elements)} meta tags with itemprop='contentUrl'")
+    logger.debug(
+        "Image meta tags discovered",
+        extra={
+            "property_id": data["property_id"],
+            "meta_count": len(meta_elements),
+        },
+    )
 
     for meta in meta_elements:
         url = await meta.get_attribute("content")
         if not url:
             continue
 
-        print(f"[DEBUG] Meta image URL: {url[:80]}...")
+        logger.debug(
+            "Image meta URL",
+            extra={
+                "property_id": data["property_id"],
+                "image_url": url,
+            },
+        )
 
         # Accept all images from media.rightmove.co.uk
         # This includes both patterns:
@@ -771,7 +973,13 @@ async def extract_property_details(page, url):  # noqa: C901
         if "media.rightmove.co.uk" in url and url.endswith(('.jpeg', '.jpg', '.png')):
             full_images.append(url)
 
-    print(f"[DEBUG] Captured {len(full_images)} full images")
+    logger.debug(
+        "Image batch captured",
+        extra={
+            "property_id": data["property_id"],
+            "captured_count": len(full_images),
+        },
+    )
 
     # Deduplicate while preserving order
     unique_full_images = list(dict.fromkeys(full_images))
