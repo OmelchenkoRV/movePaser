@@ -49,13 +49,19 @@ class DatabaseConnector:
         }
 
         self.pool = await asyncpg.create_pool(**conn_params)
-        print(f"[OK] Connected to PostgreSQL database: {conn_params['database']}")
+        logger.info(
+            "Connected to PostgreSQL",
+            extra={
+                "database": conn_params["database"],
+                "host": conn_params["host"],
+            },
+        )
 
     async def disconnect(self):
         """Close the connection pool"""
         if self.pool:
             await self.pool.close()
-            print("[OK] Disconnected from database")
+            logger.info("Disconnected from PostgreSQL")
 
     # Schema creation lives in Alembic now (consolidated baseline in
     # alembic/versions/012_consolidated_baseline.py). The previous
@@ -172,7 +178,15 @@ class DatabaseConnector:
                 """, name, place_type, parent_id)
 
                 if place_id:
-                    print(f"[NEW PLACE] Created: {name} ({place_type}, parent_id={parent_id}) (ID: {place_id})")
+                    logger.info(
+                        "Created new place",
+                        extra={
+                            "place_name": name,
+                            "place_type": place_type,
+                            "parent_id": parent_id,
+                            "place_id": place_id,
+                        },
+                    )
                     return place_id
 
                 # If INSERT returned nothing (conflict), get the existing place
@@ -194,7 +208,15 @@ class DatabaseConnector:
                 """, name, place_type, parent_id)
 
                 if place_id:
-                    print(f"[NEW PLACE] Created: {name} ({place_type}, parent_id={parent_id}) (ID: {place_id})")
+                    logger.info(
+                        "Created new place",
+                        extra={
+                            "place_name": name,
+                            "place_type": place_type,
+                            "parent_id": parent_id,
+                            "place_id": place_id,
+                        },
+                    )
                     return place_id
 
                 # If INSERT returned nothing (conflict), get the existing place
@@ -418,7 +440,14 @@ class DatabaseConnector:
                 place_id,
                 display_address
             )
-            print(f"[NEW ADDRESS] Created: {building or 'N/A'} (place_id={place_id}) (ID: {address_id})")
+            logger.info(
+                "Created new address",
+                extra={
+                    "building": building,
+                    "place_id": place_id,
+                    "address_id": address_id,
+                },
+            )
             return address_id
 
     async def get_latest_snapshot(self, property_id: str) -> Optional[Dict]:
@@ -433,6 +462,11 @@ class DatabaseConnector:
         columns.
         """
         async with self.pool.acquire() as conn:
+            # Pattern B: drive the row pick via v_property_latest so
+            # this site shares the single "latest snapshot per
+            # property" contract with the other callers; the joins
+            # still resolve lookup names because the view selects
+            # every column of the underlying row.
             row = await conn.fetchrow("""
                 SELECT
                     p.property_id, p.price, p.status_id,
@@ -447,15 +481,13 @@ class DatabaseConnector:
                     pt.name                     AS property_type,
                     ot.name                     AS offer_type,
                     tt.name                     AS tenure
-                FROM properties p
+                FROM v_property_latest p
                 LEFT JOIN addresses      a  ON a.id  = p.address_id
                 LEFT JOIN statuses       s  ON s.id  = p.status_id
                 LEFT JOIN property_types pt ON pt.id = p.property_type_id
                 LEFT JOIN offer_types    ot ON ot.id = p.offer_type_id
                 LEFT JOIN tenure_types   tt ON tt.id = p.tenure_id
                 WHERE p.property_id = $1
-                ORDER BY p.created_at DESC
-                LIMIT 1
             """, property_id)
             return dict(row) if row else None
 
@@ -473,12 +505,16 @@ class DatabaseConnector:
         generate a new snapshot and trigger a notification.
         """
         async with self.pool.acquire() as conn:
+            # Pattern B: read from v_property_latest (Alembic 014) so
+            # this caller shares the single "latest snapshot per
+            # property" contract with get_all_properties_latest,
+            # _backfill_coordinates, image_tasks.update_property_images_in_db,
+            # and freshness_audit. The view encodes the DISTINCT ON / ORDER BY
+            # shape once - we just SELECT.
             latest = await conn.fetchrow("""
                 SELECT price, status_id, offer_type_id, reduced_on
-                FROM properties
+                FROM v_property_latest
                 WHERE property_id = $1
-                ORDER BY created_at DESC
-                LIMIT 1
             """, property_id)
 
         if not latest:
@@ -504,21 +540,33 @@ class DatabaseConnector:
                 not offer_type_changed and
                 not status_changed and
                 latest['reduced_on'] == new_data.get('reduced_on')):
-            print(f"[SKIP] {property_id} - identical to latest snapshot")
+            # Debug: hot-path no-op, off at INFO so Loki isn't flooded
+            # with one record per skipped property in every Phase 2 run.
+            logger.debug(
+                "No changes vs. latest snapshot",
+                extra={"property_id": property_id},
+            )
             return False
 
-        # Log what changed
+        # Build a single structured changes event so Loki/Grafana can
+        # query "which properties moved price more than £20k this
+        # week" without parsing four separate log lines per property.
+        changes: dict = {}
         if latest['price'] != new_data.get('price'):
-            print(f"[CHANGE] {property_id} - price: £{latest['price']} -> £{new_data.get('price')}")
-
+            changes["price"] = {"from": latest['price'], "to": new_data.get('price')}
         if offer_type_changed:
-            print(f"[CHANGE] {property_id} - offer_type_id: {latest['offer_type_id']} -> {new_offer_type_id}")
-
+            changes["offer_type_id"] = {"from": latest['offer_type_id'], "to": new_offer_type_id}
         if status_changed:
-            print(f"[CHANGE] {property_id} - status_id: {latest['status_id']} -> {new_status_id}")
-
+            changes["status_id"] = {"from": latest['status_id'], "to": new_status_id}
         if latest['reduced_on'] != new_data.get('reduced_on'):
-            print(f"[CHANGE] {property_id} - reduced_on: {latest['reduced_on']} -> {new_data.get('reduced_on')}")
+            changes["reduced_on"] = {
+                "from": str(latest['reduced_on']) if latest['reduced_on'] else None,
+                "to": new_data.get('reduced_on'),
+            }
+        logger.info(
+            "Property change detected vs. latest snapshot",
+            extra={"property_id": property_id, "changes": changes},
+        )
 
         return True
 
@@ -536,22 +584,32 @@ class DatabaseConnector:
             coordinates: Dict with 'latitude' and 'longitude' keys
         """
         async with self.pool.acquire() as conn:
+            # Pattern B: scope the candidate via v_property_latest.
+            # The view returns exactly one row per property_id (the
+            # latest snapshot); the AND latitude IS NULL filter then
+            # only fires when that row actually needs the backfill -
+            # same semantics as the previous inline DISTINCT ON.
             updated = await conn.fetchval("""
                 UPDATE properties
                 SET latitude  = $1,
                     longitude = $2
                 WHERE id = (
-                    SELECT id FROM properties
+                    SELECT id FROM v_property_latest
                     WHERE property_id = $3
                       AND latitude IS NULL
-                    ORDER BY created_at DESC
-                    LIMIT 1
                 )
                 RETURNING id
             """, coordinates["latitude"], coordinates["longitude"], property_id)
 
         if updated:
-            print(f"[COORDS] Backfilled coordinates for {property_id}")
+            logger.info(
+                "Backfilled coordinates on latest snapshot",
+                extra={
+                    "property_id": property_id,
+                    "lat": coordinates["latitude"],
+                    "lon": coordinates["longitude"],
+                },
+            )
 
     async def insert_property(self, data: Dict, town_name: Optional[str] = None) -> tuple[bool, str]:
         """
@@ -597,7 +655,13 @@ class DatabaseConnector:
                 coordinates = data.get("coordinates", {})
                 if coordinates.get("latitude") is not None:
                     await self._backfill_coordinates(property_id, coordinates)
-                print(f"[SKIP] No changes for {property_id}")
+                # Debug: same chatty no-op as the has_changes debug
+                # event - off at INFO so a stable day doesn't flood
+                # Loki with one record per skipped property.
+                logger.debug(
+                    "Skip: no changes vs. latest snapshot",
+                    extra={"property_id": property_id},
+                )
                 return (True, 'skipped')
 
             # Parse address components
@@ -629,8 +693,15 @@ class DatabaseConnector:
                         )
                         if town_row:
                             derived_town_name = town_row['name']
-                            print(f"[TOWN] Derived from postcode {postcode_value}: "
-                                  f"{derived_town_name} (place id {derived_town_id})")
+                            logger.debug(
+                                "Town derived from postcode",
+                                extra={
+                                    "property_id": property_id,
+                                    "postcode": postcode_value,
+                                    "town": derived_town_name,
+                                    "town_place_id": derived_town_id,
+                                },
+                            )
 
             # Fall back to the search-URL town name when no postcode-based
             # match was found. We only need the NAME for the hierarchy
@@ -638,7 +709,13 @@ class DatabaseConnector:
             # the vestigial `towns` table was dropped (Alembic 009).
             if not derived_town_name and town_name:
                 derived_town_name = town_name
-                print(f"[TOWN] Using search URL town: {town_name}")
+                logger.debug(
+                    "Town fallback to search URL value",
+                    extra={
+                        "property_id": property_id,
+                        "town": town_name,
+                    },
+                )
 
             # Use derived town name for hierarchical places (or fall back to town_name)
             town_for_hierarchy = derived_town_name or town_name
@@ -714,15 +791,28 @@ class DatabaseConnector:
                     data.get("council_tax_band")
                 )
                 return (True, 'inserted')
-        except Exception as e:
-            print(f"[ERROR] Error inserting property {data.get('property_id')}: {e}")
+        except Exception:
+            # Caller (scraper_service) sees `(False, 'error')` and
+            # routes to its own audit-feed write. logger.exception
+            # attaches the traceback so the root cause is preserved
+            # for triage.
+            logger.exception(
+                "Error inserting property",
+                extra={"property_id": data.get("property_id")},
+            )
             return (False, 'error')
 
     async def get_property_latest(self, property_id: str) -> Optional[Dict]:
-        """Get the latest snapshot for a property by ID"""
+        """Get the latest snapshot for a property by ID.
+
+        Pattern B: reads from v_property_latest (Alembic 014) so this
+        caller shares the single "latest snapshot per property"
+        contract with has_changes, _backfill_coordinates, image_tasks
+        update path, freshness_audit, and get_all_properties_latest.
+        """
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT * FROM properties WHERE property_id = $1 ORDER BY created_at DESC LIMIT 1",
+                "SELECT * FROM v_property_latest WHERE property_id = $1",
                 property_id
             )
             return dict(row) if row else None
