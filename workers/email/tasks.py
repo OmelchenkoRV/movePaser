@@ -8,6 +8,8 @@ Public API:
 - send_new_snapshots_notification(minutes): Send property updates to users
 """
 import asyncio
+import logging
+
 import asyncpg
 from typing import Dict
 
@@ -28,6 +30,9 @@ from .template_service import TemplateService
 from .notification_service import NotificationService
 
 
+logger = logging.getLogger(__name__)
+
+
 def send_new_snapshots_notification(minutes: int = 60) -> Dict[str, any]:
     """
     Send email notification about new property snapshots to each user
@@ -42,14 +47,23 @@ def send_new_snapshots_notification(minutes: int = 60) -> Dict[str, any]:
         Dict with status and statistics
     """
     if EMAIL_SERVICE != 'smtp':
-        print("[EMAIL ERROR] SMTP service not configured")
-        print("[EMAIL] Required: SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD")
+        # Single error event with the required env-var list inline.
+        # Operators reading Loki see one record explaining both the
+        # failure and the fix rather than two unrelated lines.
+        logger.error(
+            "SMTP service not configured; required env vars: "
+            "SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD",
+            extra={"email_service": EMAIL_SERVICE},
+        )
         return {
             "status": "error",
             "message": "SMTP service not configured"
         }
 
-    print(f"[EMAIL] Looking for snapshots from last {minutes} minutes...")
+    logger.info(
+        "Looking for new snapshots",
+        extra={"window_minutes": minutes},
+    )
 
     # Run async notification service
     try:
@@ -67,10 +81,27 @@ def send_new_snapshots_notification(minutes: int = 60) -> Dict[str, any]:
     result = stats.to_dict()
 
     if stats.emails_sent > 0:
-        print(f"[EMAIL] ✓ Sent {stats.emails_sent} emails to {stats.total_recipients} recipients")
-        print(f"[EMAIL] ✓ Total snapshots sent: {stats.total_snapshots_sent}")
+        # One structured event with all the run-summary counters.
+        # Grafana queries can sum/filter on any of them without parsing
+        # message text.
+        logger.info(
+            "Email run complete",
+            extra={
+                "window_minutes": minutes,
+                "emails_sent": stats.emails_sent,
+                "total_recipients": stats.total_recipients,
+                "total_snapshots_sent": stats.total_snapshots_sent,
+                "failed_recipients": stats.failed_recipients,
+            },
+        )
     else:
-        print("[EMAIL] No emails sent (no new snapshots or recipients)")
+        logger.info(
+            "Email run complete with no emails sent",
+            extra={
+                "window_minutes": minutes,
+                "total_recipients": stats.total_recipients,
+            },
+        )
 
     return result
 
