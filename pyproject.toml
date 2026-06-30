@@ -1,0 +1,57 @@
+# Ruff configuration.
+#
+# Ruff replaces flake8 in CI (see .github/workflows/ci.yml). It's ~100x
+# faster, ships the rule sets we use (and the T20 print-guard we wanted
+# from flake8-print) without external plugins, and reads its config from
+# this file - so adding more tools here later (pytest, mypy, etc.) is
+# just adding their `[tool.*]` sections.
+#
+# Rule philosophy: minimal to start. Preserves the exact critical rule
+# set flake8 was running (E9 syntax errors, F63/F7/F82 pyflakes), and
+# adds T20 to fail CI on stray `print()` calls. Files that still have
+# legacy prints are grandfathered via per-file-ignores below - that list
+# is the print-to-logger migration backlog made visible.
+
+[tool.ruff]
+target-version = "py312"
+line-length = 127
+
+[tool.ruff.lint]
+# Same set flake8 was enforcing as critical, plus T20 (print) which was
+# the long-pending hard guard against stray print() calls. Everything
+# else (B / SIM / I / UP) is intentionally NOT enabled in this pass to
+# keep the change minimal; revisit once the print backlog is gone.
+select = [
+    "E9",   # syntax errors
+    "F63",  # invalid `is` comparisons, etc.
+    "F7",   # syntax issues caught by pyflakes
+    "F82",  # undefined-name / unused imports family
+    "T20",  # flake8-print: T201 (print), T203 (pprint)
+]
+
+[tool.ruff.lint.per-file-ignores]
+# print() migration backlog. Each entry tracks a file that still has
+# legacy prints awaiting conversion to structured logger calls. As each
+# file is migrated, REMOVE its entry from this dict - ruff will then
+# enforce T201 there and CI fails if a new print sneaks back in.
+#
+# To regenerate this list manually:
+#   rg -c "^\s*print\(" db/ scraper/ workers/ | sort
+"db/database.py" = ["T201"]
+"db/init_test_db.py" = ["T201"]
+"scraper/property_parser.py" = ["T201"]
+"scraper/services/scraper_service.py" = ["T201"]
+"scraper/utils_pom/url_utils.py" = ["T201"]
+"workers/email/notification_service.py" = ["T201"]
+"workers/email/smtp_provider.py" = ["T201"]
+"workers/email/tasks.py" = ["T201"]
+"workers/email_smtp.py" = ["T201"]
+"workers/geocoding/api_client.py" = ["T201"]
+"workers/geocoding/geocoding.py" = ["T201"]
+"workers/geocoding/repositories.py" = ["T201"]
+"workers/geocoding/services.py" = ["T201"]
+"workers/image_tasks.py" = ["T201"]
+"workers/minio_config.py" = ["T201"]
+"workers/scraper_tasks.py" = ["T201"]
+"workers/task_handlers.py" = ["T201"]
+"workers/task_queue.py" = ["T201"]
