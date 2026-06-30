@@ -3,13 +3,18 @@ Image download and storage tasks for PostgreSQL worker system
 
 Replaced Celery tasks with regular functions for PostgreSQL task queue.
 """
-from workers.minio_config import get_minio_client, ensure_bucket_exists, MINIO_BUCKET
-import httpx
-import io
 import asyncio
-import asyncpg
+import io
 import json
+import logging
+
+import asyncpg
+import httpx
 from db.config import DB_CONFIG
+from workers.minio_config import get_minio_client, ensure_bucket_exists, MINIO_BUCKET
+
+
+logger = logging.getLogger(__name__)
 
 
 def download_property_images(property_id: str, image_urls: list):
@@ -23,7 +28,13 @@ def download_property_images(property_id: str, image_urls: list):
     Returns:
         dict with property_id and number of images saved
     """
-    print(f"[IMAGE TASK] Processing {len(image_urls)} images for property {property_id}")
+    logger.info(
+        "Processing images for property",
+        extra={
+            "property_id": property_id,
+            "image_count": len(image_urls),
+        },
+    )
 
     # Ensure MinIO bucket exists
     ensure_bucket_exists()
@@ -66,15 +77,39 @@ def download_property_images(property_id: str, image_urls: list):
             )
 
             minio_keys.append(object_key)
-            print(f"[IMAGE TASK] Uploaded: {object_key} ({len(image_data)} bytes)")
+            logger.info(
+                "Uploaded image to MinIO",
+                extra={
+                    "property_id": property_id,
+                    "object_key": object_key,
+                    "bytes": len(image_data),
+                },
+            )
 
-        except httpx.HTTPStatusError as e:
-            print(f"[IMAGE TASK WARNING] HTTP error downloading {url}: {e}")
-            # Continue with other images even if one fails
+        except httpx.HTTPStatusError:
+            # Continue with other images even if one fails. Warning
+            # (not error) because the run as a whole can still succeed
+            # if at least one upload lands.
+            logger.warning(
+                "HTTP error downloading image",
+                extra={
+                    "property_id": property_id,
+                    "image_index": idx,
+                    "url": url,
+                },
+                exc_info=True,
+            )
             continue
-        except Exception as e:
-            print(f"[IMAGE TASK WARNING] Error processing image {idx}: {e}")
-            # Continue with other images
+        except Exception:
+            logger.warning(
+                "Error processing image",
+                extra={
+                    "property_id": property_id,
+                    "image_index": idx,
+                    "url": url,
+                },
+                exc_info=True,
+            )
             continue
 
     # If no images were successfully uploaded, raise exception
@@ -84,7 +119,14 @@ def download_property_images(property_id: str, image_urls: list):
     # Update database with MinIO keys
     asyncio.run(update_property_images_in_db(property_id, minio_keys))
 
-    print(f"[IMAGE TASK] Successfully processed {len(minio_keys)}/{len(image_urls)} images for property {property_id}")
+    logger.info(
+        "Image batch complete",
+        extra={
+            "property_id": property_id,
+            "images_saved": len(minio_keys),
+            "images_attempted": len(image_urls),
+        },
+    )
 
     return {
         "property_id": property_id,
@@ -120,23 +162,39 @@ async def update_property_images_in_db(property_id: str, minio_keys: list):
             "count": len(minio_keys)
         })
 
-        # Update the most recent record for this property
-        # (since we use snapshot-based history, we update the latest snapshot)
+        # Update the most recent snapshot for this property via the
+        # v_property_latest view (Alembic 014). The view encapsulates
+        # the DISTINCT ON (property_id) ORDER BY created_at DESC shape,
+        # so this site shares the single "latest snapshot per property"
+        # contract with db/database.py and workers/freshness_audit.py
+        # instead of re-spelling the same subquery.
         await conn.execute("""
             UPDATE properties
             SET minio_images = $1
             WHERE id = (
-                SELECT id FROM properties
-                WHERE property_id = $2
-                ORDER BY created_at DESC
-                LIMIT 1
+                SELECT id FROM v_property_latest WHERE property_id = $2
             )
         """, images_data, property_id)
 
-        print(f"[DB UPDATE] Updated property {property_id} with {len(minio_keys)} MinIO keys")
+        logger.info(
+            "Updated property with MinIO keys",
+            extra={
+                "property_id": property_id,
+                "minio_key_count": len(minio_keys),
+            },
+        )
 
-    except Exception as e:
-        print(f"[DB ERROR] Failed to update database for property {property_id}: {e}")
+    except Exception:
+        # Re-raised so the outer scraper service surfaces the failure
+        # via the audit feed (property_scrapes / processed_events).
+        # logger.exception attaches the traceback automatically.
+        logger.exception(
+            "Failed to update database with MinIO keys",
+            extra={
+                "property_id": property_id,
+                "minio_key_count": len(minio_keys),
+            },
+        )
         raise
     finally:
         if conn:
