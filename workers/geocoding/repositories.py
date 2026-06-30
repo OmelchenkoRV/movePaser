@@ -2,10 +2,15 @@
 Repository layer for database operations
 Encapsulates all SQL queries and database logic
 """
+import logging
 from typing import List, Optional
+
 import asyncpg
 from .models import AddressToGeocode
 from .enums import PlaceType
+
+
+logger = logging.getLogger(__name__)
 
 
 class PlaceRepository:
@@ -120,9 +125,14 @@ class PlaceRepository:
         # Update parent if different (migration/data correction)
         if existing['parent_id'] != parent_id:
             await self._update_postcode_parent(existing['id'], parent_id)
-            print(
-                f"[REPO] Updated postcode {name} parent: "
-                f"{existing['parent_id']} → {parent_id}"
+            logger.info(
+                "Updated postcode parent",
+                extra={
+                    "postcode": name,
+                    "place_id": existing["id"],
+                    "old_parent_id": existing["parent_id"],
+                    "new_parent_id": parent_id,
+                },
             )
 
         return existing['id']
@@ -193,16 +203,32 @@ class PlaceRepository:
             )
 
             if place_id:
-                print(
-                    f"[REPO] Created {place_type.value}: {name} "
-                    f"(parent_id={parent_id})"
+                logger.info(
+                    "Created new place",
+                    extra={
+                        "place_type": place_type.value,
+                        "place_name": name,
+                        "place_id": place_id,
+                        "parent_id": parent_id,
+                    },
                 )
                 return place_id
 
-        except Exception as e:
-            print(
-                f"[REPO] Conflict creating {place_type.value} {name}, "
-                f"fetching existing... ({e})"
+        except Exception:
+            # ON CONFLICT DO NOTHING shouldn't raise; this handler is
+            # defensive against other DB-level errors (e.g. a
+            # constraint shape we didn't anticipate). The fallback path
+            # below then tries to find the existing row. Warning level
+            # so it's visible in Grafana without spamming error
+            # dashboards — the caller has a fallback path.
+            logger.warning(
+                "Insert raised unexpected exception; falling back to fetch",
+                extra={
+                    "place_type": place_type.value,
+                    "place_name": name,
+                    "parent_id": parent_id,
+                },
+                exc_info=True,
             )
 
         # Conflict occurred - fetch existing
