@@ -135,6 +135,66 @@ class TestEnqueueTask:
 
 
 # ---------------------------------------------------------------------------
+# Pattern F: enqueue_task delegates to utils.task_deduplication
+# ---------------------------------------------------------------------------
+
+
+class TestEnqueueTaskDedupDelegation:
+    """The dedup check inside enqueue_task must go through
+    utils.task_deduplication.is_task_pending - the single source of
+    truth for what "in flight" means. Without this guard, someone could
+    quietly reinline the EXISTS SQL and drift the contract again."""
+
+    async def test_delegates_to_is_task_pending_when_check_enabled(self):
+        conn = _make_conn(fetchval=1)  # INSERT returns task_id=1
+
+        with patch(
+            "workers.task_queue.is_task_pending",
+            new_callable=AsyncMock,
+            return_value=False,
+        ) as mock_is_pending:
+            with _patch_connect(conn):
+                task_id = await enqueue_task(
+                    "scraper", {"k": "v"}, check_duplicate=True,
+                )
+
+        mock_is_pending.assert_awaited_once()
+        # Positional args: (conn, task_type, task_payload)
+        call_args = mock_is_pending.await_args.args
+        assert call_args[1] == "scraper"
+        assert call_args[2] == {"k": "v"}
+        assert task_id == 1
+
+    async def test_skips_delegation_when_check_duplicate_false(self):
+        conn = _make_conn(fetchval=1)
+
+        with patch(
+            "workers.task_queue.is_task_pending",
+            new_callable=AsyncMock,
+            return_value=False,
+        ) as mock_is_pending:
+            with _patch_connect(conn):
+                await enqueue_task("scraper", {}, check_duplicate=False)
+
+        mock_is_pending.assert_not_awaited()
+
+    async def test_returns_none_when_is_task_pending_true(self):
+        conn = _make_conn(fetchval=1)
+
+        with patch(
+            "workers.task_queue.is_task_pending",
+            new_callable=AsyncMock,
+            return_value=True,
+        ):
+            with _patch_connect(conn):
+                task_id = await enqueue_task("scraper", {}, check_duplicate=True)
+
+        assert task_id is None
+        # INSERT must NOT have been attempted (only the dedup call ran)
+        conn.fetchval.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
 # get_task_status
 # ---------------------------------------------------------------------------
 

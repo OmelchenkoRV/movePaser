@@ -212,30 +212,12 @@ async def fetch_candidates(
     Joins property_state with the latest snapshot per property so the
     drift comparison later doesn't need a second round-trip per row.
     """
-    rows = await conn.fetch(
-        """
-        SELECT property_id, latest_price, latest_status_name, last_checked_at
-        FROM (
-            SELECT DISTINCT ON (p.property_id)
-                   p.property_id,
-                   p.price        AS latest_price,
-                   s.name         AS latest_status_name,
-                   ps.last_checked_at,
-                   ps.scrape_status
-            FROM properties p
-            JOIN property_state ps ON ps.property_id = p.property_id
-            LEFT JOIN statuses s ON s.id = p.status_id
-            WHERE ps.scrape_status = 'completed'
-            ORDER BY p.property_id, p.created_at DESC
-        ) latest
-        WHERE latest_status_name IS NULL
-           OR LOWER(latest_status_name) <> 'off the market'
-        ORDER BY last_checked_at NULLS FIRST
-        LIMIT $1
-        """,
-        batch_size,
-    )
-    return [dict(r) for r in rows]
+    # Reads v_property_latest (Alembic 014) for the per-property latest
+    # row, then joins property_state for the audit cohort filter and
+    # statuses for the OFF THE MARKET filter. The DISTINCT ON shape
+    # used to live inline here; the view extracts it so this query
+    # reads top-to-bottom without a subquery indirection.
+    #
     # NB: Properties currently OFF THE MARKET are EXCLUDED from the audit
     # pool. The terminal status covers withdrawn, sold-and-delisted, and
     # re-listing - Rightmove gives re-listings new property_ids, so a
@@ -243,6 +225,23 @@ async def fetch_candidates(
     # back to 'available' under the same id. Including them burns audit
     # capacity (and a Rightmove HTTP request per check) on confirming what
     # we already know.
+    rows = await conn.fetch(
+        """
+        SELECT vpl.property_id,
+               vpl.price            AS latest_price,
+               s.name               AS latest_status_name,
+               ps.last_checked_at
+        FROM v_property_latest vpl
+        JOIN property_state ps ON ps.property_id = vpl.property_id
+        LEFT JOIN statuses s    ON s.id = vpl.status_id
+        WHERE ps.scrape_status = 'completed'
+          AND (s.name IS NULL OR LOWER(s.name) <> 'off the market')
+        ORDER BY ps.last_checked_at NULLS FIRST
+        LIMIT $1
+        """,
+        batch_size,
+    )
+    return [dict(r) for r in rows]
 
 
 # Status strings that Rightmove uses to mean "no special badge / available".

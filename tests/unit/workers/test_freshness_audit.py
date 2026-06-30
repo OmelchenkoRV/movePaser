@@ -421,10 +421,12 @@ class TestFetchCandidatesExcludesRemoved:
             "fetch_candidates must exclude already-OFF-THE-MARKET "
             "properties; expected 'off the market' filter in the query"
         )
-        # Specifically the LOWER comparison form we use.
-        assert "lower(latest_status_name)" in source.lower(), (
+        # Specifically the LOWER comparison form we use. After the
+        # v_property_latest refactor the filter is on the joined
+        # statuses.name (aliased s), not on a subquery-aliased column.
+        assert "lower(s.name)" in source.lower(), (
             "fetch_candidates must use case-insensitive comparison "
-            "against 'off the market'"
+            "against 'off the market' on the joined statuses table"
         )
 
     async def test_call_executes_filtered_query_against_mock_conn(self):
@@ -440,6 +442,9 @@ class TestFetchCandidatesExcludesRemoved:
         sql = conn.fetch.await_args.args[0]
         # The filter must be in the WHERE clause that runs in production.
         normalised = " ".join(sql.split()).lower()
-        assert "lower(latest_status_name) <> 'off the market'" in normalised
+        assert "lower(s.name) <> 'off the market'" in normalised
+        # The query must read from the v_property_latest view (Alembic
+        # 014) rather than re-inlining the DISTINCT ON.
+        assert "from v_property_latest" in normalised
         # And it must still be ordered by last_checked_at NULLS first.
         assert "last_checked_at nulls first" in normalised

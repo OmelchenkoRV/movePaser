@@ -1,9 +1,24 @@
+import logging
 import re
 
 import asyncpg
 from typing import Dict, Optional
 import uuid
 from db.config import DB_CONFIG
+
+
+logger = logging.getLogger(__name__)
+
+# Whitelist of tables eligible for _get_or_create_named. Postgres won't
+# accept a parameterised table name (DDL identifiers are not bindable),
+# so the table goes into the SQL via f-string - the whitelist prevents
+# SQL injection. Every entry MUST have a UNIQUE constraint on `name`.
+_NAMED_LOOKUP_TABLES = frozenset({
+    "offer_types",
+    "property_types",
+    "statuses",
+    "tenure_types",
+})
 
 
 class DatabaseConnector:
@@ -51,97 +66,76 @@ class DatabaseConnector:
     # `alembic stamp 011` + `alembic upgrade head`; production deploys
     # use the same `alembic upgrade head` after each push.
 
-    async def get_or_create_offer_type(self, offer_type_name: str) -> Optional[int]:
-        """Get offer type ID, creating it if it doesn't exist. Returns None if offer_type_name is None"""
-        if not offer_type_name:
+    async def _get_or_create_named(
+        self, table: str, name: Optional[str],
+    ) -> Optional[int]:
+        """Get the id for a named lookup row, creating it if missing.
+
+        Generic backend for the four get_or_create_<X> public methods.
+        Each entry in _NAMED_LOOKUP_TABLES (offer_types / property_types /
+        statuses / tenure_types) has the same shape: `(id SERIAL,
+        name VARCHAR UNIQUE)`, and the same get-or-create semantics.
+
+        Race-safe: uses `INSERT ... ON CONFLICT (name) DO UPDATE SET
+        name = EXCLUDED.name RETURNING id`. The previous shape (SELECT
+        then INSERT) had a TOCTOU window where two concurrent callers
+        could both fall through the SELECT and one would crash with
+        UniqueViolationError. The ON CONFLICT idiom is one round-trip
+        and never races - the `DO UPDATE` is a no-op that exists only
+        to make RETURNING fire on the conflict path.
+
+        Returns None when `name` is None or empty (mirrors prior
+        behaviour - callers rely on this to skip the FK).
+        """
+        if not name:
             return None
+        if table not in _NAMED_LOOKUP_TABLES:
+            # Defence-in-depth: the table goes into SQL via f-string so
+            # only whitelisted values are accepted. Reaching this branch
+            # is always a programming error, never user input.
+            raise ValueError(f"Unknown lookup table: {table!r}")
 
         async with self.pool.acquire() as conn:
-            # Try to get existing offer type
-            offer_type_id = await conn.fetchval(
-                "SELECT id FROM offer_types WHERE name = $1",
-                offer_type_name
+            row_id, inserted = await conn.fetchrow(
+                # The CASE in the SELECT tells the caller whether the row
+                # was newly inserted (the OR conflict-update path doesn't
+                # distinguish), so we can log once per genuinely new entry.
+                f"""WITH ins AS (
+                        INSERT INTO {table} (name) VALUES ($1)
+                        ON CONFLICT (name) DO UPDATE
+                            SET name = EXCLUDED.name
+                        RETURNING id, (xmax = 0) AS inserted
+                    )
+                    SELECT id, inserted FROM ins""",
+                name,
             )
 
-            if offer_type_id:
-                return offer_type_id
-
-            # Create new offer type
-            offer_type_id = await conn.fetchval(
-                "INSERT INTO offer_types (name) VALUES ($1) RETURNING id",
-                offer_type_name
+        if inserted:
+            # `name` is a reserved key on logging.LogRecord (it stores
+            # the logger name), so the column is logged as `lookup_name`
+            # in `extra` - any other name collides and the call raises
+            # KeyError "Attempt to overwrite 'name' in LogRecord".
+            logger.info(
+                "Created new named lookup row",
+                extra={"table": table, "lookup_name": name, "id": row_id},
             )
-            print(f"[NEW OFFER TYPE] Created: {offer_type_name} (ID: {offer_type_id})")
-            return offer_type_id
+        return row_id
+
+    async def get_or_create_offer_type(self, offer_type_name: str) -> Optional[int]:
+        """Get offer type ID, creating it if it doesn't exist."""
+        return await self._get_or_create_named("offer_types", offer_type_name)
 
     async def get_or_create_property_type(self, property_type_name: str) -> Optional[int]:
-        """Get property type ID, creating it if it doesn't exist. Returns None if property_type_name is None"""
-        if not property_type_name:
-            return None
-
-        async with self.pool.acquire() as conn:
-            # Try to get existing property type
-            property_type_id = await conn.fetchval(
-                "SELECT id FROM property_types WHERE name = $1",
-                property_type_name
-            )
-
-            if property_type_id:
-                return property_type_id
-
-            # Create new property type
-            property_type_id = await conn.fetchval(
-                "INSERT INTO property_types (name) VALUES ($1) RETURNING id",
-                property_type_name
-            )
-            print(f"[NEW PROPERTY TYPE] Created: {property_type_name} (ID: {property_type_id})")
-            return property_type_id
+        """Get property type ID, creating it if it doesn't exist."""
+        return await self._get_or_create_named("property_types", property_type_name)
 
     async def get_or_create_status(self, status_name: str) -> Optional[int]:
-        """Get status ID, creating it if it doesn't exist. Returns None if status_name is None"""
-        if not status_name:
-            return None
-
-        async with self.pool.acquire() as conn:
-            # Try to get existing status
-            status_id = await conn.fetchval(
-                "SELECT id FROM statuses WHERE name = $1",
-                status_name
-            )
-
-            if status_id:
-                return status_id
-
-            # Create new status
-            status_id = await conn.fetchval(
-                "INSERT INTO statuses (name) VALUES ($1) RETURNING id",
-                status_name
-            )
-            print(f"[NEW STATUS] Created: {status_name} (ID: {status_id})")
-            return status_id
+        """Get status ID, creating it if it doesn't exist."""
+        return await self._get_or_create_named("statuses", status_name)
 
     async def get_or_create_tenure_type(self, tenure_name: str) -> Optional[int]:
-        """Get tenure type ID, creating it if it doesn't exist. Returns None if tenure_name is None"""
-        if not tenure_name:
-            return None
-
-        async with self.pool.acquire() as conn:
-            # Try to get existing tenure type
-            tenure_type_id = await conn.fetchval(
-                "SELECT id FROM tenure_types WHERE name = $1",
-                tenure_name
-            )
-
-            if tenure_type_id:
-                return tenure_type_id
-
-            # Create new tenure type
-            tenure_type_id = await conn.fetchval(
-                "INSERT INTO tenure_types (name) VALUES ($1) RETURNING id",
-                tenure_name
-            )
-            print(f"[NEW TENURE TYPE] Created: {tenure_name} (ID: {tenure_type_id})")
-            return tenure_type_id
+        """Get tenure type ID, creating it if it doesn't exist."""
+        return await self._get_or_create_named("tenure_types", tenure_name)
 
     async def get_or_create_place(
         self,
@@ -743,13 +737,13 @@ class DatabaseConnector:
             return [dict(row) for row in rows]
 
     async def get_all_properties_latest(self) -> list:
-        """Get the latest snapshot for each unique property"""
+        """Get the latest snapshot for each unique property.
+
+        Reads from the `v_property_latest` view (Alembic 014) so the
+        DISTINCT ON shape isn't duplicated across callers.
+        """
         async with self.pool.acquire() as conn:
-            rows = await conn.fetch("""
-                SELECT DISTINCT ON (property_id) *
-                FROM properties
-                ORDER BY property_id, created_at DESC
-            """)
+            rows = await conn.fetch("SELECT * FROM v_property_latest")
             return [dict(row) for row in rows]
 
     async def get_snapshot_count(self, property_id: str) -> int:
@@ -772,16 +766,11 @@ class DatabaseConnector:
                 "SELECT COUNT(DISTINCT property_id) FROM properties"
             )
 
-            # Average price from latest snapshots only
+            # Average price from latest snapshots only.
+            # Reads v_property_latest (Alembic 014) so the per-property
+            # DISTINCT ON isn't re-inlined.
             avg_price = await conn.fetchval("""
-                WITH latest AS (
-                    SELECT DISTINCT ON (property_id) price
-                    FROM properties
-                    ORDER BY property_id, created_at DESC
-                )
-                SELECT AVG(price)
-                FROM latest
-                WHERE price IS NOT NULL
+                SELECT AVG(price) FROM v_property_latest WHERE price IS NOT NULL
             """)
 
             # Properties with price changes

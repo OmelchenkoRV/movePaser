@@ -97,24 +97,14 @@ class PostgresWorker:
             task_type: Type of task to claim ('scraper', 'geocoding', etc.)
         """
         async with self.pool.acquire() as conn:
-            # Atomic claim: UPDATE + RETURNING with FOR UPDATE SKIP LOCKED
-            # This prevents race conditions when multiple workers try to claim the same task
-            task = await conn.fetchrow("""
-                UPDATE task_queue
-                SET status = 'claimed',
-                    claimed_by = $1,
-                    claimed_at = now()
-                WHERE id = (
-                    SELECT id FROM task_queue
-                    WHERE task_type = $2
-                      AND status = 'pending'
-                      AND scheduled_for <= now()
-                    ORDER BY priority DESC, created_at ASC
-                    LIMIT 1
-                    FOR UPDATE SKIP LOCKED
-                )
-                RETURNING id, task_type, task_payload, retry_count, max_retries
-            """, self.worker_id, task_type)
+            # Atomic claim via the claim_next_task PG function (Alembic
+            # 015). The contract (FOR UPDATE SKIP LOCKED, priority/
+            # created_at ordering, scheduled_for gate) lives in the
+            # function definition - this site is just a thin call.
+            task = await conn.fetchrow(
+                "SELECT * FROM claim_next_task($1, $2)",
+                self.worker_id, task_type,
+            )
 
             if not task:
                 # No pending tasks (another worker claimed it first)
@@ -190,15 +180,15 @@ class PostgresWorker:
                 else:
                     # Retry - reset to pending with exponential backoff
                     backoff_minutes = 5 * (2 ** (new_retry_count - 1))  # 5, 10, 20 minutes
-                    await conn.execute(f"""
+                    await conn.execute("""
                         UPDATE task_queue
                         SET status = 'pending',
                             retry_count = $1,
                             claimed_by = NULL,
                             claimed_at = NULL,
-                            scheduled_for = now() + interval '{backoff_minutes} minutes'
+                            scheduled_for = now() + make_interval(mins => $3)
                         WHERE id = $2
-                    """, new_retry_count, task_id)
+                    """, new_retry_count, task_id, backoff_minutes)
 
                     status = 'partial'
                     self.log.warning(
@@ -235,15 +225,15 @@ class PostgresWorker:
         pending so it can be retried.
         """
         async with self.pool.acquire() as conn:
-            result = await conn.execute(f"""
+            result = await conn.execute("""
                 UPDATE task_queue
                 SET status        = 'pending',
                     claimed_by    = NULL,
                     claimed_at    = NULL,
                     scheduled_for = now()
                 WHERE status = 'claimed'
-                  AND claimed_at < now() - interval '{timeout_minutes} minutes'
-            """)
+                  AND claimed_at < now() - make_interval(mins => $1)
+            """, timeout_minutes)
             recovered = int(result.split()[-1]) if result else 0
             if recovered:
                 self.log.info("Reset %s stuck claimed task(s) (%s>min)", recovered, timeout_minutes)
