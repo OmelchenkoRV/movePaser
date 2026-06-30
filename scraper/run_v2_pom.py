@@ -45,11 +45,17 @@ async def main(max_properties: int = None):
         return
 
     logger.info(
-        "Starting Rightmove scraper v2 (POM); %d search URLs",
-        len(search_configs),
+        "Starting Rightmove scraper v2 (POM)",
+        extra={"search_url_count": len(search_configs)},
     )
     for i, config in enumerate(search_configs, 1):
-        logger.info("Search %d: %s", i, config.get('description', 'No description'))
+        logger.info(
+            "Configured search URL",
+            extra={
+                "search_index": i,
+                "search_description": config.get('description', 'No description'),
+            },
+        )
 
     # Initialize database. Schema is owned by Alembic now (consolidated
     # baseline in alembic/versions/012); the worker just connects and
@@ -124,13 +130,23 @@ async def main(max_properties: int = None):
                 discovered = await scraper.discover_urls(config["url"])
                 total_discovered += len(discovered)
                 logger.info(
-                    "Phase 1 discovery: search %d/%d, %d properties",
-                    i, len(search_configs), len(discovered),
+                    "Phase 1 discovery complete for search",
+                    extra={
+                        "search_index": i,
+                        "search_total": len(search_configs),
+                        "discovered_count": len(discovered),
+                    },
                 )
             except Exception:
-                logger.exception("Phase 1 discovery failed for search %d", i)
+                logger.exception(
+                    "Phase 1 discovery failed for search",
+                    extra={"search_index": i},
+                )
 
-        logger.info("Phase 1 total discovered: %d properties", total_discovered)
+        logger.info(
+            "Phase 1 total discovered",
+            extra={"total_discovered": total_discovered},
+        )
 
         # Phase 2: Smart scrape once against the full idle pool
         scrape_stats = await scraper.smart_scrape(max_properties=max_properties)
