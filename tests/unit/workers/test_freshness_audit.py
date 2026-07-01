@@ -176,7 +176,13 @@ class TestDecideAndApply:
 
         outcome = await decide_and_apply(conn, _candidate(), signal)
 
-        assert outcome == "error"
+        # Plural on purpose: it MUST match the "errors" key in the
+        # stats dict initialised in run_freshness_audit(). If someone
+        # drops back to singular "error", the summary counters
+        # (checked / re_queued_removed / re_queued_drift / unchanged /
+        # errors) will silently stop adding up to `checked` - the exact
+        # symptom that made "4 + 0 + 95 + 0 != 100" appear in prod.
+        assert outcome == "errors"
         conn.execute.assert_not_called()
 
     async def test_removal_signal_marks_idle(self):

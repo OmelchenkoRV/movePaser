@@ -308,12 +308,18 @@ async def decide_and_apply(
       're_queued_removed' - removal signal detected, Phase 2 will confirm
       're_queued_drift'   - price/status drift detected, Phase 2 will re-scrape
       'unchanged'         - no drift; last_checked_at refreshed
-      'error'             - check failed; nothing written, will try tomorrow
+      'errors'            - check failed; nothing written, will try tomorrow.
+                            NB: plural. Matches the stats dict key in
+                            run_freshness_audit - if this drifts to
+                            'error' singular, stats.get(outcome, 0) + 1
+                            silently creates a new dict key and the
+                            audit summary understates the true error
+                            count (checked won't add up).
     """
     pid = candidate["property_id"]
 
     if signal.error is not None:
-        return "error"
+        return "errors"
 
     if signal.removed:
         await _mark_idle(conn, pid)
@@ -412,7 +418,41 @@ async def run_freshness_audit(
         }
         for candidate, signal in zip(candidates, signals):
             outcome = await decide_and_apply(conn, candidate, signal)
-            stats[outcome] = stats.get(outcome, 0) + 1
+            if outcome not in stats:
+                # Regression guard: a new/renamed outcome from
+                # decide_and_apply that doesn't match a pre-declared
+                # stats key would silently pollute the dict via
+                # stats.get(outcome, 0) + 1 - the "errors" vs "error"
+                # bug that made the summary counters not add up.
+                logger.error(
+                    "Unknown audit outcome; discarding to keep summary honest",
+                    extra={"outcome": outcome, "property_id": candidate["property_id"]},
+                )
+                stats["errors"] += 1
+                continue
+            stats[outcome] += 1
+
+        # Cheap postcondition: every checked property must land in
+        # exactly one of the outcome buckets. If this fires, a new
+        # outcome path was added to decide_and_apply without a matching
+        # stats key.
+        bucket_total = (
+            stats["re_queued_removed"]
+            + stats["re_queued_drift"]
+            + stats["unchanged"]
+            + stats["errors"]
+        )
+        if bucket_total != stats["checked"]:
+            logger.error(
+                "Audit summary invariant broken: bucket_total != checked",
+                extra={
+                    "checked": stats["checked"],
+                    "bucket_total": bucket_total,
+                    "buckets": {
+                        k: v for k, v in stats.items() if k != "checked"
+                    },
+                },
+            )
 
         logger.info(
             "Audit complete",
