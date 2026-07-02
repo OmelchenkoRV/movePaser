@@ -49,5 +49,4 @@ select = [
 "scraper/utils_pom/url_utils.py" = ["T201"]
 "workers/email_smtp.py" = ["T201"]
 "workers/minio_config.py" = ["T201"]
-"workers/scraper_tasks.py" = ["T201"]
 "workers/task_queue.py" = ["T201"]
