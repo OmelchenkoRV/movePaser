@@ -164,69 +164,43 @@ class DatabaseConnector:
             return None
 
         async with self.pool.acquire() as conn:
-            # For postcodes, use the UNIQUE(name, place_type) constraint
-            # For other place types, use UNIQUE(name, place_type, parent_id)
             if place_type == 'postcode':
-                # Try to insert with ON CONFLICT DO NOTHING for postcodes
-                # Postcodes are globally unique, so we ignore parent_id
-                place_id = await conn.fetchval("""
+                # Postcodes are globally unique on (name, place_type)
+                # regardless of parent - arbitrated by the partial index
+                # from Alembic 016. The DO UPDATE is a no-op that exists
+                # only to make RETURNING fire on the conflict path (one
+                # round-trip instead of INSERT-then-SELECT); an existing
+                # row keeps its parent_id.
+                place_id, inserted = await conn.fetchrow("""
                     INSERT INTO places (name, place_type, parent_id)
                     VALUES ($1, $2, $3)
                     ON CONFLICT (name, place_type) WHERE place_type = 'postcode'
-                    DO NOTHING
-                    RETURNING id
+                    DO UPDATE SET name = EXCLUDED.name
+                    RETURNING id, (xmax = 0) AS inserted
                 """, name, place_type, parent_id)
-
-                if place_id:
-                    logger.info(
-                        "Created new place",
-                        extra={
-                            "place_name": name,
-                            "place_type": place_type,
-                            "parent_id": parent_id,
-                            "place_id": place_id,
-                        },
-                    )
-                    return place_id
-
-                # If INSERT returned nothing (conflict), get the existing place
-                place_id = await conn.fetchval(
-                    "SELECT id FROM places WHERE name = $1 AND place_type = $2",
-                    name,
-                    place_type
-                )
-                return place_id
-
             else:
-                # For non-postcode places, use composite unique constraint
-                place_id = await conn.fetchval("""
+                # Arbitrated by the UNIQUE NULLS NOT DISTINCT constraint
+                # from Alembic 017, so NULL-parent rows (counties)
+                # conflict like any other - no COALESCE trick needed.
+                place_id, inserted = await conn.fetchrow("""
                     INSERT INTO places (name, place_type, parent_id)
                     VALUES ($1, $2, $3)
-                    ON CONFLICT (name, place_type, COALESCE(parent_id, -1))
-                    DO NOTHING
-                    RETURNING id
+                    ON CONFLICT (name, place_type, parent_id)
+                    DO UPDATE SET name = EXCLUDED.name
+                    RETURNING id, (xmax = 0) AS inserted
                 """, name, place_type, parent_id)
 
-                if place_id:
-                    logger.info(
-                        "Created new place",
-                        extra={
-                            "place_name": name,
-                            "place_type": place_type,
-                            "parent_id": parent_id,
-                            "place_id": place_id,
-                        },
-                    )
-                    return place_id
-
-                # If INSERT returned nothing (conflict), get the existing place
-                place_id = await conn.fetchval(
-                    "SELECT id FROM places WHERE name = $1 AND place_type = $2 AND parent_id IS NOT DISTINCT FROM $3",
-                    name,
-                    place_type,
-                    parent_id
-                )
-                return place_id
+        if inserted:
+            logger.info(
+                "Created new place",
+                extra={
+                    "place_name": name,
+                    "place_type": place_type,
+                    "parent_id": parent_id,
+                    "place_id": place_id,
+                },
+            )
+        return place_id
 
     async def get_or_create_hierarchical_place(
         self,

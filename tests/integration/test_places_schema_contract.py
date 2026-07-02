@@ -1,18 +1,21 @@
 """
 Schema-contract test for db/database.py get_or_create_place()
 
-Regression guard for Alembic 016: the two ON CONFLICT clauses in
-get_or_create_place require unique indexes that the pre-016 migrations
-never created. On a database built purely from `alembic upgrade head`
-(without 016), every call below fails with 42P10 ("no unique or
-exclusion constraint matching the ON CONFLICT specification") - this
-test is what makes that drift visible in CI instead of in production.
+Regression guard for Alembic 016/017: the two ON CONFLICT clauses in
+get_or_create_place require schema objects the pre-016 migrations never
+created - the partial postcode index (016) and the UNIQUE NULLS NOT
+DISTINCT constraint (017, replacing 016's COALESCE expression index).
+On a database missing them, every call below fails with 42P10 ("no
+unique or exclusion constraint matching the ON CONFLICT specification")
+- this test is what makes that drift visible in CI instead of in
+production.
 
 Run with pytest:
     pytest tests/integration/test_places_schema_contract.py -v
 """
 import uuid
 
+import asyncpg
 import pytest
 
 from db.database import DatabaseConnector
@@ -46,8 +49,9 @@ async def _cleanup_places(db, place_ids):
 
 
 async def test_get_or_create_place_null_parent_is_idempotent(db):
-    """County rows (parent_id IS NULL) hit the COALESCE(parent_id, -1)
-    ON CONFLICT target - requires the 016 expression index."""
+    """County rows (parent_id IS NULL) conflict like any other row under
+    the 017 UNIQUE NULLS NOT DISTINCT constraint - the historical
+    NULLs-are-distinct hole allowed duplicate counties."""
     county_name = f"TestCounty-{uuid.uuid4().hex[:8]}"
     first = None
     try:
@@ -64,8 +68,8 @@ async def test_get_or_create_place_null_parent_is_idempotent(db):
 
 
 async def test_get_or_create_place_child_is_idempotent(db):
-    """Non-postcode child rows also go through the expression-index
-    ON CONFLICT target."""
+    """Non-postcode child rows go through the plain
+    (name, place_type, parent_id) ON CONFLICT target."""
     suffix = uuid.uuid4().hex[:8]
     county_id = town_id = None
     try:
@@ -83,6 +87,30 @@ async def test_get_or_create_place_child_is_idempotent(db):
         assert again == town_id
     finally:
         await _cleanup_places(db, [town_id, county_id])
+
+
+async def test_null_parent_duplicate_insert_raises(db):
+    """The A3 hole: under the old NULLS-DISTINCT constraint, two raw
+    inserts of the same county both succeeded. With 017's UNIQUE NULLS
+    NOT DISTINCT constraint the second insert must raise - this is what
+    protects the geocoding path's find-then-insert race."""
+    county_name = f"TestCounty-{uuid.uuid4().hex[:8]}"
+    county_id = None
+    try:
+        async with db.pool.acquire() as conn:
+            county_id = await conn.fetchval(
+                "INSERT INTO places (name, place_type, parent_id) "
+                "VALUES ($1, 'county', NULL) RETURNING id",
+                county_name,
+            )
+            with pytest.raises(asyncpg.UniqueViolationError):
+                await conn.execute(
+                    "INSERT INTO places (name, place_type, parent_id) "
+                    "VALUES ($1, 'county', NULL)",
+                    county_name,
+                )
+    finally:
+        await _cleanup_places(db, [county_id])
 
 
 async def test_get_or_create_postcode_unique_across_parents(db):
