@@ -57,13 +57,15 @@ async def test_property_state_tracking(db_connection):
 
     try:
         property_id = "integration_test_state_789"
+        url = f'https://www.rightmove.co.uk/properties/{property_id}'
+        scrape_hash = compute_scrape_hash(360000, 'FOR SALE')
 
-        # Insert discovered URL via service
-        inserted = await property_state_service.insert_discovered_urls([
-            (property_id, f'https://www.rightmove.co.uk/properties/{property_id}')
+        # Insert discovered URL via the hash-based Phase 1 path
+        result = await property_state_service.insert_discovered_urls_with_hash([
+            (property_id, url, scrape_hash)
         ])
 
-        assert inserted >= 0  # May be 0 if already exists
+        assert result['inserted'] + result['reset'] + result['skipped'] == 1
 
         # Get properties to recheck
         properties = await property_state_service.get_properties_to_check(limit=100)
@@ -91,14 +93,13 @@ async def test_property_state_tracking(db_connection):
 
 
 @pytest.mark.asyncio
-async def test_rediscovering_completed_property_resets_to_idle(db_connection):
-    """Re-discovering a stale completed property resets it to idle.
+async def test_rediscovering_completed_property_with_changed_hash_resets_to_idle(db_connection):
+    """Re-discovering a completed property with a changed hash resets it to idle.
 
-    Regression test for the bug where ON CONFLICT DO NOTHING caused completed
-    properties to never be re-scraped, missing price changes like reductions.
-
-    Properties are only reset if last_checked_at is older than 24 hours,
-    so the test backdates that timestamp to simulate a stale property.
+    Regression test for the bug where completed properties were never
+    re-scraped, missing price changes like reductions. The hash-based
+    Phase 1 path must reset a completed row to idle when the card hash
+    (price/status) differs from the stored one.
     """
     from asyncpg import create_pool
     from db.config import DB_CONFIG
@@ -107,6 +108,8 @@ async def test_rediscovering_completed_property_resets_to_idle(db_connection):
     property_state_service = PropertyStateService(pool)
     property_id = "integration_test_rediscover_completed"
     url = f"https://www.rightmove.co.uk/properties/{property_id}"
+    original_hash = compute_scrape_hash(360000, 'FOR SALE')
+    reduced_hash = compute_scrape_hash(340000, 'FOR SALE')
 
     try:
         # Clean slate
@@ -115,38 +118,40 @@ async def test_rediscovering_completed_property_resets_to_idle(db_connection):
         )
 
         # Simulate first scrape: insert, claim, complete
-        await property_state_service.insert_discovered_urls([(property_id, url)])
+        await property_state_service.insert_discovered_urls_with_hash(
+            [(property_id, url, original_hash)]
+        )
         await property_state_service.claim_property(property_id)
-        await property_state_service.mark_completed(property_id, scrape_hash="abc123")
-
-        # Backdate last_checked_at to simulate a property scraped >24 hours ago
-        await db_connection.execute("""
-            UPDATE property_state
-            SET last_checked_at = now() - interval '25 hours'
-            WHERE property_id = $1
-        """, property_id)
+        await property_state_service.mark_completed(
+            property_id, scrape_hash=original_hash
+        )
 
         state = await db_connection.fetchrow(
             "SELECT scrape_status FROM property_state WHERE property_id = $1", property_id
         )
         assert state["scrape_status"] == "completed"
 
-        # Simulate next scrape run: Phase 1 re-discovers the same property
-        await property_state_service.insert_discovered_urls([(property_id, url)])
+        # Next scrape run: Phase 1 re-discovers the property with a
+        # different hash (price reduced)
+        result = await property_state_service.insert_discovered_urls_with_hash(
+            [(property_id, url, reduced_hash)]
+        )
+        assert result['reset'] == 1
 
         state = await db_connection.fetchrow(
-            "SELECT scrape_status FROM property_state WHERE property_id = $1",
+            "SELECT scrape_status, scrape_hash FROM property_state WHERE property_id = $1",
             property_id
         )
-        # Stale completed property must be reset to idle
+        # Completed property with changed content must be reset to idle
         assert state["scrape_status"] == "idle", (
-            "completed property older than 24h should be reset to idle when re-discovered"
+            "completed property with changed hash should be reset to idle when re-discovered"
         )
+        assert state["scrape_hash"] == reduced_hash
 
         # Must appear in the recheck list now
         to_check = await property_state_service.get_properties_to_check(limit=1000)
         ids = [p["property_id"] for p in to_check]
-        assert property_id in ids, "re-discovered stale property must appear in the recheck list"
+        assert property_id in ids, "re-discovered changed property must appear in the recheck list"
 
     finally:
         await db_connection.execute(
@@ -156,11 +161,11 @@ async def test_rediscovering_completed_property_resets_to_idle(db_connection):
 
 
 @pytest.mark.asyncio
-async def test_recently_completed_property_not_reset_on_rediscovery(db_connection):
-    """A completed property checked within 24 hours must NOT be reset to idle.
+async def test_completed_property_with_same_hash_not_reset_on_rediscovery(db_connection):
+    """A completed property with an unchanged hash must NOT be reset to idle.
 
-    Ensures the 24-hour threshold prevents completed properties from being
-    immediately re-queued on every discovery run, which would flood the idle pool.
+    Ensures hash comparison prevents completed properties from being
+    re-queued on every discovery run, which would flood the idle pool.
     """
     from asyncpg import create_pool
     from db.config import DB_CONFIG
@@ -169,6 +174,7 @@ async def test_recently_completed_property_not_reset_on_rediscovery(db_connectio
     property_state_service = PropertyStateService(pool)
     property_id = "integration_test_recent_completed"
     url = f"https://www.rightmove.co.uk/properties/{property_id}"
+    scrape_hash = compute_scrape_hash(360000, 'FOR SALE')
 
     try:
         # Clean slate
@@ -176,25 +182,31 @@ async def test_recently_completed_property_not_reset_on_rediscovery(db_connectio
             "DELETE FROM property_state WHERE property_id = $1", property_id
         )
 
-        # Simulate a property scraped just now
-        await property_state_service.insert_discovered_urls([(property_id, url)])
+        # Simulate a property scraped and completed
+        await property_state_service.insert_discovered_urls_with_hash(
+            [(property_id, url, scrape_hash)]
+        )
         await property_state_service.claim_property(property_id)
-        await property_state_service.mark_completed(property_id, scrape_hash="abc123")
+        await property_state_service.mark_completed(
+            property_id, scrape_hash=scrape_hash
+        )
 
-        # last_checked_at is now() — within the 24-hour window
         state = await db_connection.fetchrow(
             "SELECT scrape_status FROM property_state WHERE property_id = $1", property_id
         )
         assert state["scrape_status"] == "completed"
 
-        # Re-discover — should NOT reset because it was checked recently
-        await property_state_service.insert_discovered_urls([(property_id, url)])
+        # Re-discover with the same hash — should NOT reset
+        result = await property_state_service.insert_discovered_urls_with_hash(
+            [(property_id, url, scrape_hash)]
+        )
+        assert result['skipped'] == 1
 
         state = await db_connection.fetchrow(
             "SELECT scrape_status FROM property_state WHERE property_id = $1", property_id
         )
         assert state["scrape_status"] == "completed", (
-            "recently completed property should stay completed when re-discovered"
+            "completed property with unchanged hash should stay completed when re-discovered"
         )
 
     finally:
