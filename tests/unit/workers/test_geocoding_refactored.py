@@ -474,6 +474,32 @@ class TestAddressRepository:
 
         assert updated is False
 
+    @pytest.mark.asyncio
+    async def test_merge_duplicate_address_is_transactional(self):
+        """Reassign + delete must run inside a single transaction so a
+        crash between them cannot orphan the duplicate address row"""
+        mock_conn = MagicMock()
+        mock_conn.execute = AsyncMock(side_effect=['UPDATE 3', 'DELETE 1'])
+
+        repo = AddressRepository(mock_conn)
+        rows_moved = await repo.merge_duplicate_address(
+            duplicate_id=10,
+            target_id=20
+        )
+
+        assert rows_moved == 3
+        mock_conn.transaction.assert_called_once()
+        tx = mock_conn.transaction.return_value
+        tx.__aenter__.assert_awaited_once()
+        tx.__aexit__.assert_awaited_once()
+
+        assert mock_conn.execute.await_count == 2
+        update_call, delete_call = mock_conn.execute.await_args_list
+        assert "UPDATE properties" in update_call.args[0]
+        assert update_call.args[1:] == (20, 10)
+        assert "DELETE FROM addresses" in delete_call.args[0]
+        assert delete_call.args[1:] == (10,)
+
 
 # ============================================================================
 # Tests for Services

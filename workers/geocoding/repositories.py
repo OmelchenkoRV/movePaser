@@ -185,9 +185,15 @@ class AddressRepository:
         """
         Merge duplicate address into existing one
 
-        Steps:
+        Steps (atomic — single transaction):
             1. Reassign all properties from duplicate to target
             2. Delete duplicate address
+
+        Without the transaction a crash between the two statements left
+        the duplicate row behind with zero properties (re-found and
+        re-merged forever by find_canonical_address_by_coordinates), and
+        a concurrent geocode could point a property at the duplicate
+        between the UPDATE and the DELETE.
 
         Args:
             duplicate_id: Address ID to remove
@@ -196,23 +202,22 @@ class AddressRepository:
         Returns:
             Number of properties reassigned
         """
-        # Reassign all properties
-        result = await self.conn.execute(
-            """
-            UPDATE properties
-            SET address_id = $1
-            WHERE address_id = $2
-            """,
-            target_id,
-            duplicate_id
-        )
+        async with self.conn.transaction():
+            result = await self.conn.execute(
+                """
+                UPDATE properties
+                SET address_id = $1
+                WHERE address_id = $2
+                """,
+                target_id,
+                duplicate_id
+            )
 
-        rows_moved = int(result.split()[-1])
+            rows_moved = int(result.split()[-1])
 
-        # Delete duplicate
-        await self.conn.execute(
-            "DELETE FROM addresses WHERE id = $1",
-            duplicate_id
-        )
+            await self.conn.execute(
+                "DELETE FROM addresses WHERE id = $1",
+                duplicate_id
+            )
 
         return rows_moved
