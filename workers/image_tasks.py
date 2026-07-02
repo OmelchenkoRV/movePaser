@@ -146,14 +146,7 @@ async def update_property_images_in_db(property_id: str, minio_keys: list):
     """
     conn = None
     try:
-        # Create database connection
-        conn = await asyncpg.connect(
-            host=DB_CONFIG.get('host', 'localhost'),
-            port=DB_CONFIG.get('port', 5432),
-            database=DB_CONFIG.get('database', 'rightmove_scraper'),
-            user=DB_CONFIG.get('user', 'postgres'),
-            password=DB_CONFIG.get('password', '12345')
-        )
+        conn = await asyncpg.connect(**DB_CONFIG)
 
         # Prepare JSONB data
         # Convert dict to JSON string - asyncpg will store it in JSONB column
