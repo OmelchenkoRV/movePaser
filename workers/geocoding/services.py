@@ -6,15 +6,14 @@ import logging
 from typing import Optional
 
 import asyncpg
+from db.places import PlaceRepository, PlaceHierarchy
 from .api_client import PostcodesIOClient
-from .repositories import PlaceRepository, AddressRepository
+from .repositories import AddressRepository
 from .models import (
     AddressToGeocode,
     GeocodingResult,
-    PlaceHierarchy,
     GeocodingStats
 )
-from .enums import PlaceType
 
 
 logger = logging.getLogger(__name__)
@@ -219,7 +218,11 @@ class GeocodingService:
         """
         Build complete place hierarchy from geocoding result
 
-        Creates/retrieves places in order: county → town → locality → postcode
+        Delegates to db.places.PlaceRepository.build_hierarchy - the
+        shared chain builder also used by the scraper save path.
+        reparent_postcode=True preserves this worker's historical
+        behaviour: an existing postcode is re-parented to the most
+        specific place from the newest geocoding result.
 
         Args:
             geocoding_result: Result from postcodes.io API
@@ -228,54 +231,18 @@ class GeocodingService:
             PlaceHierarchy with all place IDs
 
         Raises:
-            Exception: If hierarchy building fails
+            ValueError: If the geocoding result has no county
         """
-        # Level 1: County (no parent)
         county_name = geocoding_result.county
         if not county_name:
             raise ValueError("County is required for geocoding")
 
-        county_id = await self.place_repo.get_or_create_place(
-            name=county_name,
-            place_type=PlaceType.COUNTY,
-            parent_id=None
-        )
-
-        # Level 2: Town (parent = county)
-        town_id = None
-        if geocoding_result.admin_district:
-            town_id = await self.place_repo.get_or_create_place(
-                name=geocoding_result.admin_district,
-                place_type=PlaceType.TOWN,
-                parent_id=county_id
-            )
-
-        # Level 3: Locality (parent = town or county)
-        locality_id = None
-        if geocoding_result.admin_ward:
-            parent_id = town_id if town_id else county_id
-            locality_id = await self.place_repo.get_or_create_place(
-                name=geocoding_result.admin_ward,
-                place_type=PlaceType.LOCALITY,
-                parent_id=parent_id
-            )
-
-        # Level 4: Postcode (parent = locality, town, or county)
-        postcode_id = None
-        if geocoding_result.postcode:
-            # Parent is most specific place available
-            parent_id = locality_id or town_id or county_id
-            postcode_id = await self.place_repo.get_or_create_place(
-                name=geocoding_result.postcode,
-                place_type=PlaceType.POSTCODE,
-                parent_id=parent_id
-            )
-
-        return PlaceHierarchy(
-            county_id=county_id,
-            town_id=town_id,
-            locality_id=locality_id,
-            postcode_id=postcode_id
+        return await self.place_repo.build_hierarchy(
+            county=county_name,
+            town=geocoding_result.admin_district,
+            locality=geocoding_result.admin_ward,
+            postcode=geocoding_result.postcode,
+            reparent_postcode=True,
         )
 
     def _build_display_address(

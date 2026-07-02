@@ -5,6 +5,7 @@ import asyncpg
 from typing import Dict, Optional
 import uuid
 from db.config import DB_CONFIG
+from db.places import PlaceRepository
 
 
 logger = logging.getLogger(__name__)
@@ -150,7 +151,12 @@ class DatabaseConnector:
         parent_id: Optional[int] = None
     ) -> Optional[int]:
         """
-        Get or create a place in the hierarchical structure
+        Get or create a place in the hierarchical structure.
+
+        Delegates to db.places.PlaceRepository - the single writer for
+        the places table shared with the geocoding worker. Existing
+        postcodes keep their current parent on this path (the geocoding
+        worker is the one that re-parents postcodes).
 
         Args:
             name: Name of the place (e.g., "Essex", "Chelmsford", "Springfield")
@@ -160,47 +166,9 @@ class DatabaseConnector:
         Returns:
             Place ID or None if name is None
         """
-        if not name:
-            return None
-
-        async with self.pool.acquire() as conn:
-            if place_type == 'postcode':
-                # Postcodes are globally unique on (name, place_type)
-                # regardless of parent - arbitrated by the partial index
-                # from Alembic 016. The DO UPDATE is a no-op that exists
-                # only to make RETURNING fire on the conflict path (one
-                # round-trip instead of INSERT-then-SELECT); an existing
-                # row keeps its parent_id.
-                place_id, inserted = await conn.fetchrow("""
-                    INSERT INTO places (name, place_type, parent_id)
-                    VALUES ($1, $2, $3)
-                    ON CONFLICT (name, place_type) WHERE place_type = 'postcode'
-                    DO UPDATE SET name = EXCLUDED.name
-                    RETURNING id, (xmax = 0) AS inserted
-                """, name, place_type, parent_id)
-            else:
-                # Arbitrated by the UNIQUE NULLS NOT DISTINCT constraint
-                # from Alembic 017, so NULL-parent rows (counties)
-                # conflict like any other - no COALESCE trick needed.
-                place_id, inserted = await conn.fetchrow("""
-                    INSERT INTO places (name, place_type, parent_id)
-                    VALUES ($1, $2, $3)
-                    ON CONFLICT (name, place_type, parent_id)
-                    DO UPDATE SET name = EXCLUDED.name
-                    RETURNING id, (xmax = 0) AS inserted
-                """, name, place_type, parent_id)
-
-        if inserted:
-            logger.info(
-                "Created new place",
-                extra={
-                    "place_name": name,
-                    "place_type": place_type,
-                    "parent_id": parent_id,
-                    "place_id": place_id,
-                },
-            )
-        return place_id
+        return await PlaceRepository(self.pool).get_or_create_place(
+            name, place_type, parent_id
+        )
 
     async def get_or_create_hierarchical_place(
         self,
@@ -215,6 +183,9 @@ class DatabaseConnector:
         Example hierarchy:
             Essex (county) -> Chelmsford (town) -> Springfield (locality) -> CM3 1NZ (postcode)
 
+        Delegates to db.places.PlaceRepository.build_hierarchy - the
+        shared chain builder also used by the geocoding worker.
+
         Args:
             county: County name
             town: Town name
@@ -224,34 +195,13 @@ class DatabaseConnector:
         Returns:
             ID of the most specific place (postcode > locality > town > county), or None if all are None
         """
-        county_id = None
-        town_id = None
-        locality_id = None
-        postcode_id = None
-
-        # Create county if provided
-        if county:
-            county_id = await self.get_or_create_place(county, 'county', parent_id=None)
-
-        # Create town if provided (requires a parent: county)
-        if town and county_id:
-            town_id = await self.get_or_create_place(town, 'town', parent_id=county_id)
-
-        # Create locality if provided (requires a parent: town or county)
-        parent_for_locality = town_id or county_id
-        if locality and parent_for_locality:
-            locality_id = await self.get_or_create_place(locality, 'locality', parent_id=parent_for_locality)
-
-        # Create postcode if provided (requires a parent: locality, town, or county)
-        if postcode:
-            # Normalize postcode
-            postcode = postcode.strip().upper()
-            parent_for_postcode = locality_id or town_id or county_id
-            if parent_for_postcode:
-                postcode_id = await self.get_or_create_place(postcode, 'postcode', parent_id=parent_for_postcode)
-
-        # Return most specific place_id (postcode > locality > town > county)
-        return postcode_id or locality_id or town_id or county_id
+        hierarchy = await PlaceRepository(self.pool).build_hierarchy(
+            county=county,
+            town=town,
+            locality=locality,
+            postcode=postcode,
+        )
+        return hierarchy.most_specific_id
 
     async def get_town_id_from_postcode(self, postcode: str) -> Optional[int]:
         """
