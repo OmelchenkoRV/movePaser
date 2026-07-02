@@ -59,7 +59,6 @@ def mock_property_state_manager():
     manager = AsyncMock()
     manager.pool = Mock()
     manager.pool.acquire = Mock(side_effect=lambda: MockAcquire())
-    manager.insert_discovered_urls_batch = AsyncMock(return_value=10)
     manager.get_properties_to_recheck = AsyncMock(return_value=[])
     manager.claim_property = AsyncMock(return_value=True)
     manager.mark_completed = AsyncMock()
@@ -213,7 +212,6 @@ def mock_property_state_service(mock_asyncpg_pool, monkeypatch):
     service = PropertyStateService(mock_asyncpg_pool)
 
     # Mock the manager methods
-    service.manager.insert_discovered_urls_batch = AsyncMock(return_value=10)
     service.manager.insert_discovered_urls_batch_with_hash = AsyncMock(
         return_value={'inserted': 10, 'reset': 0, 'skipped': 0}
     )

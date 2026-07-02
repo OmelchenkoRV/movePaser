@@ -21,18 +21,6 @@ class PropertyStateService:
         """
         self.manager = PropertyStateManager(pool)
 
-    async def insert_discovered_urls(self, urls: List[Tuple[str, str]]) -> int:
-        """
-        Insert discovered property URLs
-
-        Args:
-            urls: List of (property_id, url) tuples
-
-        Returns:
-            Number of new properties inserted
-        """
-        return await self.manager.insert_discovered_urls_batch(urls)
-
     async def insert_discovered_urls_with_hash(self, cards: List[Tuple[str, str, str]]) -> dict:
         """
         Insert/update discovered URLs using hash-based change detection.
