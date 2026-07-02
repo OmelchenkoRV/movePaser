@@ -47,6 +47,5 @@ select = [
 #   rg -c "^\s*print\(" db/ scraper/ workers/ utils/ | sort
 "db/init_test_db.py" = ["T201"]
 "scraper/utils_pom/url_utils.py" = ["T201"]
-"workers/email_smtp.py" = ["T201"]
 "workers/minio_config.py" = ["T201"]
 "workers/task_queue.py" = ["T201"]
