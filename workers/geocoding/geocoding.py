@@ -8,8 +8,9 @@ import logging
 import aiohttp
 import asyncpg
 from db.config import DB_CONFIG
+from db.places import PlaceRepository
 from .api_client import PostcodesIOClient
-from .repositories import PlaceRepository, AddressRepository
+from .repositories import AddressRepository
 from .services import GeocodingService
 
 

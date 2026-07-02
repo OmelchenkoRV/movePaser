@@ -1,267 +1,18 @@
 """
-Repository layer for database operations
-Encapsulates all SQL queries and database logic
+Repository layer for geocoding database operations
+
+Places writes live in db.places.PlaceRepository (the single writer
+shared with the scraper save path); this module keeps the
+geocoding-specific address operations.
 """
 import logging
 from typing import List, Optional
 
 import asyncpg
 from .models import AddressToGeocode
-from .enums import PlaceType
 
 
 logger = logging.getLogger(__name__)
-
-
-class PlaceRepository:
-    """
-    Database operations for places table
-
-    Handles atomic get-or-create operations with proper
-    conflict resolution for concurrent workers.
-    """
-
-    def __init__(self, conn: asyncpg.Connection):
-        """
-        Initialize repository with database connection
-
-        Args:
-            conn: Active asyncpg database connection
-        """
-        self.conn = conn
-
-    async def get_or_create_place(
-        self,
-        name: str,
-        place_type: PlaceType,
-        parent_id: Optional[int] = None
-    ) -> int:
-        """
-        Atomically get or create a place entry
-
-        Handles concurrent inserts gracefully using ON CONFLICT.
-        Special handling for postcodes which have unique constraint on (name, type) only.
-
-        Args:
-            name: Place name (e.g., "Surrey", "KT19 9PR")
-            place_type: Type from PlaceType enum
-            parent_id: Parent place ID (None only for counties)
-
-        Returns:
-            Place ID (existing or newly created)
-
-        Raises:
-            ValueError: If hierarchy rules are violated
-        """
-        # Validate hierarchy rules
-        self._validate_hierarchy(place_type, parent_id)
-
-        # Special handling for postcodes (unique on name+type only)
-        if place_type == PlaceType.POSTCODE:
-            place_id = await self._handle_postcode(name, parent_id)
-            if place_id:
-                return place_id
-
-        # Try to find existing place
-        place_id = await self._find_place(name, place_type, parent_id)
-        if place_id:
-            return place_id
-
-        # Insert with conflict handling
-        return await self._insert_place(name, place_type, parent_id)
-
-    def _validate_hierarchy(
-        self,
-        place_type: PlaceType,
-        parent_id: Optional[int]
-    ) -> None:
-        """
-        Validate parent_id according to hierarchy rules
-
-        Rules:
-            - COUNTY must have parent_id = None
-            - All other types must have parent_id != None
-
-        Raises:
-            ValueError: If rules are violated
-        """
-        if place_type == PlaceType.COUNTY and parent_id is not None:
-            raise ValueError("County cannot have parent_id")
-
-        if place_type != PlaceType.COUNTY and parent_id is None:
-            raise ValueError(f"{place_type.value} requires parent_id")
-
-    async def _handle_postcode(
-        self,
-        name: str,
-        parent_id: int
-    ) -> Optional[int]:
-        """
-        Handle postcode with unique constraint on (name, type)
-
-        Postcodes are unique by name only (not name+parent), so we need
-        special logic to update parent_id if it changes.
-
-        Args:
-            name: Postcode (e.g., "KT19 9PR")
-            parent_id: New parent place ID
-
-        Returns:
-            Existing postcode ID if found, None otherwise
-        """
-        existing = await self.conn.fetchrow(
-            """
-            SELECT id, parent_id
-            FROM places
-            WHERE name = $1 AND place_type = $2
-            """,
-            name,
-            PlaceType.POSTCODE.value
-        )
-
-        if not existing:
-            return None
-
-        # Update parent if different (migration/data correction)
-        if existing['parent_id'] != parent_id:
-            await self._update_postcode_parent(existing['id'], parent_id)
-            logger.info(
-                "Updated postcode parent",
-                extra={
-                    "postcode": name,
-                    "place_id": existing["id"],
-                    "old_parent_id": existing["parent_id"],
-                    "new_parent_id": parent_id,
-                },
-            )
-
-        return existing['id']
-
-    async def _find_place(
-        self,
-        name: str,
-        place_type: PlaceType,
-        parent_id: Optional[int]
-    ) -> Optional[int]:
-        """
-        Find existing place by name, type, and parent
-
-        Handles NULL parent_id correctly in SQL.
-
-        Args:
-            name: Place name
-            place_type: Place type
-            parent_id: Parent place ID (or None)
-
-        Returns:
-            Place ID if found, None otherwise
-        """
-        return await self.conn.fetchval(
-            """
-            SELECT id FROM places
-            WHERE name = $1
-              AND place_type = $2
-              AND (parent_id = $3 OR (parent_id IS NULL AND $3 IS NULL))
-            """,
-            name,
-            place_type.value,
-            parent_id
-        )
-
-    async def _insert_place(
-        self,
-        name: str,
-        place_type: PlaceType,
-        parent_id: Optional[int]
-    ) -> int:
-        """
-        Insert new place with conflict handling
-
-        Uses ON CONFLICT DO NOTHING to handle race conditions.
-        If conflict occurs, fetches the existing record.
-
-        Args:
-            name: Place name
-            place_type: Place type
-            parent_id: Parent place ID
-
-        Returns:
-            Place ID
-        """
-        try:
-            # Try insert
-            place_id = await self.conn.fetchval(
-                """
-                INSERT INTO places (name, place_type, parent_id)
-                VALUES ($1, $2, $3)
-                ON CONFLICT (name, place_type, parent_id) DO NOTHING
-                RETURNING id
-                """,
-                name,
-                place_type.value,
-                parent_id
-            )
-
-            if place_id:
-                logger.info(
-                    "Created new place",
-                    extra={
-                        "place_type": place_type.value,
-                        "place_name": name,
-                        "place_id": place_id,
-                        "parent_id": parent_id,
-                    },
-                )
-                return place_id
-
-        except Exception:
-            # ON CONFLICT DO NOTHING shouldn't raise; this handler is
-            # defensive against other DB-level errors (e.g. a
-            # constraint shape we didn't anticipate). The fallback path
-            # below then tries to find the existing row. Warning level
-            # so it's visible in Grafana without spamming error
-            # dashboards — the caller has a fallback path.
-            logger.warning(
-                "Insert raised unexpected exception; falling back to fetch",
-                extra={
-                    "place_type": place_type.value,
-                    "place_name": name,
-                    "parent_id": parent_id,
-                },
-                exc_info=True,
-            )
-
-        # Conflict occurred - fetch existing
-        if place_type == PlaceType.POSTCODE:
-            # Postcodes might have been inserted with different parent
-            return await self._handle_postcode(name, parent_id)
-
-        # Regular places - fetch by all three columns
-        place_id = await self._find_place(name, place_type, parent_id)
-        if place_id:
-            return place_id
-
-        raise RuntimeError(
-            f"Failed to get or create place: {name} ({place_type.value})"
-        )
-
-    async def _update_postcode_parent(
-        self,
-        place_id: int,
-        parent_id: int
-    ) -> None:
-        """
-        Update postcode's parent_id (for migrations/corrections)
-
-        Args:
-            place_id: Postcode place ID
-            parent_id: New parent place ID
-        """
-        await self.conn.execute(
-            "UPDATE places SET parent_id = $1 WHERE id = $2",
-            parent_id,
-            place_id
-        )
 
 
 class AddressRepository:
@@ -434,9 +185,15 @@ class AddressRepository:
         """
         Merge duplicate address into existing one
 
-        Steps:
+        Steps (atomic — single transaction):
             1. Reassign all properties from duplicate to target
             2. Delete duplicate address
+
+        Without the transaction a crash between the two statements left
+        the duplicate row behind with zero properties (re-found and
+        re-merged forever by find_canonical_address_by_coordinates), and
+        a concurrent geocode could point a property at the duplicate
+        between the UPDATE and the DELETE.
 
         Args:
             duplicate_id: Address ID to remove
@@ -445,23 +202,22 @@ class AddressRepository:
         Returns:
             Number of properties reassigned
         """
-        # Reassign all properties
-        result = await self.conn.execute(
-            """
-            UPDATE properties
-            SET address_id = $1
-            WHERE address_id = $2
-            """,
-            target_id,
-            duplicate_id
-        )
+        async with self.conn.transaction():
+            result = await self.conn.execute(
+                """
+                UPDATE properties
+                SET address_id = $1
+                WHERE address_id = $2
+                """,
+                target_id,
+                duplicate_id
+            )
 
-        rows_moved = int(result.split()[-1])
+            rows_moved = int(result.split()[-1])
 
-        # Delete duplicate
-        await self.conn.execute(
-            "DELETE FROM addresses WHERE id = $1",
-            duplicate_id
-        )
+            await self.conn.execute(
+                "DELETE FROM addresses WHERE id = $1",
+                duplicate_id
+            )
 
         return rows_moved

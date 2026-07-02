@@ -1,43 +1,8 @@
 """
-Enums and constants for geocoding
+Constants for geocoding
+
+PlaceType lives in db.places alongside the places writer.
 """
-from enum import Enum
-
-
-class PlaceType(str, Enum):
-    """
-    Place hierarchy types in the database
-
-    Hierarchy levels (parent → child):
-    COUNTY → TOWN → LOCALITY → POSTCODE
-    """
-    COUNTY = 'county'
-    TOWN = 'town'
-    LOCALITY = 'locality'
-    POSTCODE = 'postcode'
-
-    @property
-    def hierarchy_level(self) -> int:
-        """
-        Return hierarchy level (0=highest, 3=lowest)
-
-        Returns:
-            0 for COUNTY (top level)
-            1 for TOWN
-            2 for LOCALITY
-            3 for POSTCODE (most specific)
-        """
-        return {
-            PlaceType.COUNTY: 0,
-            PlaceType.TOWN: 1,
-            PlaceType.LOCALITY: 2,
-            PlaceType.POSTCODE: 3,
-        }[self]
-
-    def requires_parent(self) -> bool:
-        """Check if this place type requires a parent_id"""
-        return self != PlaceType.COUNTY
-
 
 # Mapping of UK unitary authorities to their ceremonial counties
 # Used when postcodes.io returns admin_district but no admin_county

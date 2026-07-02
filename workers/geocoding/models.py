@@ -82,61 +82,7 @@ class AddressToGeocode:
         return (float(self.latitude), float(self.longitude))
 
 
-@dataclass
-class PlaceHierarchy:
-    """
-    Complete hierarchical place structure
-
-    Represents the full chain: county → town → locality → postcode
-
-    Attributes:
-        county_id: Top-level county (required)
-        town_id: Town/district within county (optional)
-        locality_id: Locality/ward within town (optional)
-        postcode_id: Specific postcode (optional but preferred)
-    """
-    county_id: int
-    town_id: Optional[int] = None
-    locality_id: Optional[int] = None
-    postcode_id: Optional[int] = None
-
-    @property
-    def most_specific_id(self) -> int:
-        """
-        Get the most specific (deepest) place ID available
-
-        Returns the postcode ID if available, otherwise falls back to
-        locality → town → county (in that order of preference)
-
-        This ensures addresses are linked to the most precise location.
-        """
-        return (
-            self.postcode_id
-            or self.locality_id
-            or self.town_id
-            or self.county_id
-        )
-
-    @property
-    def depth(self) -> int:
-        """
-        Get hierarchy depth (how many levels are populated)
-
-        Returns:
-            1-4 indicating how complete the hierarchy is:
-            1 = County only
-            2 = County + Town
-            3 = County + Town + Locality
-            4 = County + Town + Locality + Postcode (complete)
-        """
-        count = 1  # Always have county
-        if self.town_id:
-            count += 1
-        if self.locality_id:
-            count += 1
-        if self.postcode_id:
-            count += 1
-        return count
+# PlaceHierarchy lives in db.places alongside the places writer.
 
 
 @dataclass

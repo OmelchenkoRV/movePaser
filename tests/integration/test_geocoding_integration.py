@@ -8,8 +8,9 @@ Run with pytest:
 """
 import pytest
 from decimal import Decimal
+from db.places import PlaceRepository
 from workers.geocoding.api_client import PostcodesIOClient
-from workers.geocoding.repositories import PlaceRepository, AddressRepository
+from workers.geocoding.repositories import AddressRepository
 from workers.geocoding.services import GeocodingService
 
 pytestmark = [

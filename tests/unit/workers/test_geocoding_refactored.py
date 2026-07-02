@@ -5,15 +5,15 @@ Tests models, enums, API client, repositories, and services
 import pytest
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
-from workers.geocoding.enums import PlaceType, UNITARY_TO_CEREMONIAL_COUNTY
+from db.places import PlaceType, PlaceHierarchy, PlaceRepository
+from workers.geocoding.enums import UNITARY_TO_CEREMONIAL_COUNTY
 from workers.geocoding.models import (
     GeocodingResult,
     AddressToGeocode,
-    PlaceHierarchy,
     GeocodingStats
 )
 from workers.geocoding.api_client import PostcodesIOClient
-from workers.geocoding.repositories import PlaceRepository, AddressRepository
+from workers.geocoding.repositories import AddressRepository
 from workers.geocoding.services import GeocodingService
 
 pytestmark = pytest.mark.unit
@@ -363,12 +363,9 @@ class TestPlaceRepository:
 
     @pytest.mark.asyncio
     async def test_get_or_create_place_creates_new(self):
-        """Test creating new place"""
+        """Test creating new place (single-statement upsert, xmax=0)"""
         mock_conn = AsyncMock()
-        mock_conn.fetchval = AsyncMock(side_effect=[
-            None,  # _find_place returns None
-            123    # _insert_place returns ID
-        ])
+        mock_conn.fetchrow = AsyncMock(return_value=(123, True))
 
         repo = PlaceRepository(mock_conn)
         place_id = await repo.get_or_create_place(
@@ -378,12 +375,13 @@ class TestPlaceRepository:
         )
 
         assert place_id == 123
+        mock_conn.fetchrow.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_get_or_create_place_finds_existing(self):
-        """Test finding existing place"""
+        """Test finding existing place (conflict path, xmax!=0)"""
         mock_conn = AsyncMock()
-        mock_conn.fetchval = AsyncMock(return_value=456)
+        mock_conn.fetchrow = AsyncMock(return_value=(456, False))
 
         repo = PlaceRepository(mock_conn)
         place_id = await repo.get_or_create_place(
@@ -393,6 +391,7 @@ class TestPlaceRepository:
         )
 
         assert place_id == 456
+        mock_conn.fetchrow.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_validate_hierarchy_county_with_parent(self):
@@ -475,6 +474,32 @@ class TestAddressRepository:
 
         assert updated is False
 
+    @pytest.mark.asyncio
+    async def test_merge_duplicate_address_is_transactional(self):
+        """Reassign + delete must run inside a single transaction so a
+        crash between them cannot orphan the duplicate address row"""
+        mock_conn = MagicMock()
+        mock_conn.execute = AsyncMock(side_effect=['UPDATE 3', 'DELETE 1'])
+
+        repo = AddressRepository(mock_conn)
+        rows_moved = await repo.merge_duplicate_address(
+            duplicate_id=10,
+            target_id=20
+        )
+
+        assert rows_moved == 3
+        mock_conn.transaction.assert_called_once()
+        tx = mock_conn.transaction.return_value
+        tx.__aenter__.assert_awaited_once()
+        tx.__aexit__.assert_awaited_once()
+
+        assert mock_conn.execute.await_count == 2
+        update_call, delete_call = mock_conn.execute.await_args_list
+        assert "UPDATE properties" in update_call.args[0]
+        assert update_call.args[1:] == (20, 10)
+        assert "DELETE FROM addresses" in delete_call.args[0]
+        assert delete_call.args[1:] == (10,)
+
 
 # ============================================================================
 # Tests for Services
@@ -525,10 +550,14 @@ class TestGeocodingService:
 
     @pytest.mark.asyncio
     async def test_build_place_hierarchy_complete(self):
-        """Test building complete place hierarchy"""
+        """Test hierarchy building delegates to PlaceRepository.build_hierarchy"""
         mock_api = AsyncMock()
         mock_place_repo = AsyncMock()
-        mock_place_repo.get_or_create_place = AsyncMock(side_effect=[1, 2, 3, 4])
+        mock_place_repo.build_hierarchy = AsyncMock(
+            return_value=PlaceHierarchy(
+                county_id=1, town_id=2, locality_id=3, postcode_id=4
+            )
+        )
         mock_address_repo = AsyncMock()
 
         service = GeocodingService(mock_api, mock_place_repo, mock_address_repo)
@@ -547,6 +576,34 @@ class TestGeocodingService:
         assert hierarchy.locality_id == 3
         assert hierarchy.postcode_id == 4
         assert hierarchy.depth == 4
+        mock_place_repo.build_hierarchy.assert_awaited_once_with(
+            county='Surrey',
+            town='Epsom and Ewell',
+            locality='West Ewell',
+            postcode='KT19 9PR',
+            reparent_postcode=True,
+        )
+
+    @pytest.mark.asyncio
+    async def test_build_place_hierarchy_requires_county(self):
+        """Geocoding results without a resolvable county are rejected"""
+        mock_api = AsyncMock()
+        mock_place_repo = AsyncMock()
+        mock_address_repo = AsyncMock()
+
+        service = GeocodingService(mock_api, mock_place_repo, mock_address_repo)
+
+        geocoding_result = GeocodingResult(
+            postcode='KT19 9PR',
+            admin_county=None,
+            admin_district=None,
+            admin_ward='West Ewell'
+        )
+
+        with pytest.raises(ValueError, match="County is required"):
+            await service._build_place_hierarchy(geocoding_result)
+
+        mock_place_repo.build_hierarchy.assert_not_awaited()
 
 
 if __name__ == '__main__':
