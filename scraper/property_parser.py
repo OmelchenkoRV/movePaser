@@ -71,17 +71,13 @@ def parse_address(address_str: str) -> dict:
 
 async def extract_property_details(page, url):  # noqa: C901
     """
-    Given a property URL, extract key info and full-size images
+    Extract key info and full-size images from an already-loaded property page.
+
+    Caller contract: PropertyDetailPage.load_property() has navigated to
+    `url`, handled the cookie banner (once per page instance), and waited
+    for the page to settle. Do NOT navigate or accept cookies here - the
+    old per-property goto + banner scan added up to ~90s per property.
     """
-    await page.goto(url, wait_until="domcontentloaded")
-
-    # Cookie consent is handled by PropertyDetailPage.load_property()
-    # (once per page instance). Do NOT call accept_cookies here: on pages
-    # where the banner is already gone it scans every ad iframe with
-    # wait_for_selector timeouts, costing ~80s per property.
-
-    # Wait for page to fully load
-    await page.wait_for_timeout(2000)
 
     # Removed detection lives in PropertyDetailPage.is_removed() and is
     # called by ScraperService before extract_details(). If we got here,

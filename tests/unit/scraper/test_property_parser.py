@@ -225,6 +225,9 @@ class TestExtractPropertyDetails:
         data = await extract_property_details(page, self.URL)
         assert data["price_qualifier"] == "Guide Price"
 
-    async def test_goto_called_with_url(self, basic_page):
+    async def test_does_not_navigate(self, basic_page):
+        """Navigation is load_property's job; a second goto per property
+        is wasted page-load time (regression: ~90s/property scrapes)."""
         await extract_property_details(basic_page, self.URL)
-        basic_page.goto.assert_called_once_with(self.URL, wait_until="domcontentloaded")
+        basic_page.goto.assert_not_called()
+        basic_page.wait_for_timeout.assert_not_called()
