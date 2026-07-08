@@ -5,7 +5,7 @@ Tests parse_address() purely (no I/O) and extract_property_details()
 via a fully-mocked Playwright page.
 """
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 from scraper.property_parser import parse_address, extract_property_details
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
@@ -142,64 +142,54 @@ def basic_page():
 class TestExtractPropertyDetails:
     URL = "https://www.rightmove.co.uk/properties/123456/something"
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_returns_dict_with_required_keys(self, mock_cookies, basic_page):
+    async def test_returns_dict_with_required_keys(self, basic_page):
         data = await extract_property_details(basic_page, self.URL)
         for key in ("url", "property_id", "timestamp", "removed", "price",
                     "full_address", "address_parts", "coordinates", "images"):
             assert key in data
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_property_id_extracted_from_url(self, mock_cookies, basic_page):
+    async def test_property_id_extracted_from_url(self, basic_page):
         data = await extract_property_details(basic_page, self.URL)
         assert data["property_id"] == "123456"
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_price_parsed_to_int(self, mock_cookies):
+    async def test_price_parsed_to_int(self):
         page = _make_page(price_text="£350,000")
         data = await extract_property_details(page, self.URL)
         assert data["price"] == 350000
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_price_none_when_not_found(self, mock_cookies):
+    async def test_price_none_when_not_found(self):
         page = _make_page(price_text=None)
         data = await extract_property_details(page, self.URL)
         assert data["price"] is None
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_normal_property_not_removed(self, mock_cookies, basic_page):
+    async def test_normal_property_not_removed(self, basic_page):
         data = await extract_property_details(basic_page, self.URL)
         assert data["removed"] is False
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_address_parsed(self, mock_cookies):
+    async def test_address_parsed(self):
         page = _make_page(address_text="1 Test Road, London, SW1A 2AA")
         data = await extract_property_details(page, self.URL)
         assert data["full_address"] == "1 Test Road, London, SW1A 2AA"
         assert data["address_parts"]["postcode"] == "SW1A 2AA"
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_coordinates_from_page_model(self, mock_cookies):
+    async def test_coordinates_from_page_model(self):
         coords = {"latitude": 51.5, "longitude": -0.12}
         page = _make_page(coords=coords)
         data = await extract_property_details(page, self.URL)
         assert data["coordinates"]["latitude"] == 51.5
         assert data["coordinates"]["longitude"] == -0.12
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_coordinates_none_when_missing(self, mock_cookies, basic_page):
+    async def test_coordinates_none_when_missing(self, basic_page):
         data = await extract_property_details(basic_page, self.URL)
         assert data["coordinates"]["latitude"] is None
         assert data["coordinates"]["longitude"] is None
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_images_empty_when_no_meta_tags(self, mock_cookies, basic_page):
+    async def test_images_empty_when_no_meta_tags(self, basic_page):
         data = await extract_property_details(basic_page, self.URL)
         assert data["images"]["count"] == 0
         assert data["images"]["full"] == []
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_images_collected_from_meta_tags(self, mock_cookies):
+    async def test_images_collected_from_meta_tags(self):
         img_url = "https://media.rightmove.co.uk/property-photo/img1.jpg"
         meta_el = AsyncMock()
         meta_el.get_attribute = AsyncMock(return_value=img_url)
@@ -215,8 +205,7 @@ class TestExtractPropertyDetails:
         assert data["images"]["count"] == 1
         assert img_url in data["images"]["full"]
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_images_deduplicated(self, mock_cookies):
+    async def test_images_deduplicated(self):
         img_url = "https://media.rightmove.co.uk/property-photo/img1.jpg"
         meta_el = AsyncMock()
         meta_el.get_attribute = AsyncMock(return_value=img_url)
@@ -231,13 +220,11 @@ class TestExtractPropertyDetails:
         data = await extract_property_details(page, self.URL)
         assert data["images"]["count"] == 1
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_price_qualifier_captured(self, mock_cookies):
+    async def test_price_qualifier_captured(self):
         page = _make_page(qualifier="Guide Price")
         data = await extract_property_details(page, self.URL)
         assert data["price_qualifier"] == "Guide Price"
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_goto_called_with_url(self, mock_cookies, basic_page):
+    async def test_goto_called_with_url(self, basic_page):
         await extract_property_details(basic_page, self.URL)
         basic_page.goto.assert_called_once_with(self.URL, wait_until="domcontentloaded")

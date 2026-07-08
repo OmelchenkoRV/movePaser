@@ -2,8 +2,6 @@ import logging
 import re
 from datetime import datetime, timedelta
 
-from scraper.utils import accept_cookies
-
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +74,11 @@ async def extract_property_details(page, url):  # noqa: C901
     Given a property URL, extract key info and full-size images
     """
     await page.goto(url, wait_until="domcontentloaded")
-    await accept_cookies(page)
+
+    # Cookie consent is handled by PropertyDetailPage.load_property()
+    # (once per page instance). Do NOT call accept_cookies here: on pages
+    # where the banner is already gone it scans every ad iframe with
+    # wait_for_selector timeouts, costing ~80s per property.
 
     # Wait for page to fully load
     await page.wait_for_timeout(2000)

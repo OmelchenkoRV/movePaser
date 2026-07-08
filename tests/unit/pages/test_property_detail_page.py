@@ -30,6 +30,24 @@ class TestPropertyDetailPage:
         mock_page.goto.assert_called_once_with(url, wait_until='domcontentloaded', timeout=30000)
         mock_page.wait_for_timeout.assert_called_once()
 
+    @patch('scraper.utils.accept_cookies', new_callable=AsyncMock)
+    async def test_load_property_accepts_cookies_once_per_instance(
+        self, mock_accept, mock_page
+    ):
+        """Cookie banner scan must run at most once per page instance.
+
+        Regression test: the scan was previously invoked inside
+        extract_property_details for EVERY property, and when the banner
+        was already accepted it burned ~80s in per-iframe selector
+        timeouts, stretching a 56-property recheck to 78 minutes.
+        """
+        detail_page = PropertyDetailPage(mock_page)
+
+        await detail_page.load_property("https://www.rightmove.co.uk/properties/111")
+        await detail_page.load_property("https://www.rightmove.co.uk/properties/222")
+
+        mock_accept.assert_awaited_once()
+
     @patch('scraper.pages.property_detail_page.has_property_details', new_callable=AsyncMock)
     async def test_is_removed_no_phrase(self, mock_has_details, mock_page):
         """No removal phrase in body text -> not removed."""
