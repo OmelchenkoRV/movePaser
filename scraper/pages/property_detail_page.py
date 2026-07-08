@@ -57,6 +57,12 @@ class PropertyDetailPage(BasePage):
         """
         self.current_url = url
         await self.navigate(url, timeout=30000)
+        # Guarded by BasePage._cookies_accepted: runs the banner scan at
+        # most once per page instance. The raw util scans every ad iframe
+        # with wait_for_selector timeouts (~80s when the banner is absent),
+        # which used to run on EVERY property via extract_property_details
+        # and dominated scrape-task runtime.
+        await self.accept_cookies()
         await self.wait(2000)
 
     async def is_removed(self) -> bool:

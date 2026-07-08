@@ -9,7 +9,7 @@ Supplements test_property_parser.py with coverage of:
 - Multiple selectors fallback behaviour
 """
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 from scraper.property_parser import parse_address, extract_property_details
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
@@ -150,8 +150,7 @@ class TestParseAddressEdgeCases:
 class TestExtractDetailsDataFields:
     """Tests for fields extracted by the nested async helpers."""
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_bedrooms_extracted_from_element(self, _cookies):
+    async def test_bedrooms_extracted_from_element(self):
         bed_el = _make_element("3")
         page = _make_page()
 
@@ -173,8 +172,7 @@ class TestExtractDetailsDataFields:
         data = await extract_property_details(page, URL)
         assert data["bedrooms"] == "3"
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_property_type_extracted(self, _cookies):
+    async def test_property_type_extracted(self):
         pt_el = _make_element("Semi-detached house")
         page = _make_page()
 
@@ -189,8 +187,7 @@ class TestExtractDetailsDataFields:
         data = await extract_property_details(page, URL)
         assert data["property_type"] == "Semi-detached house"
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_description_extracted(self, _cookies):
+    async def test_description_extracted(self):
         desc_el = _make_element("A lovely family home.")
         page = _make_page()
 
@@ -205,8 +202,7 @@ class TestExtractDetailsDataFields:
         data = await extract_property_details(page, URL)
         assert data["description"] == "A lovely family home."
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_bathrooms_extracted(self, _cookies):
+    async def test_bathrooms_extracted(self):
         bath_el = _make_element("2")
         page = _make_page()
 
@@ -221,8 +217,7 @@ class TestExtractDetailsDataFields:
         data = await extract_property_details(page, URL)
         assert data["bathrooms"] == "2"
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_added_on_explicit_date_extracted(self, _cookies):
+    async def test_added_on_explicit_date_extracted(self):
         date_el = _make_element("Added on 15/03/2026")
         page = _make_page()
 
@@ -235,8 +230,7 @@ class TestExtractDetailsDataFields:
         data = await extract_property_details(page, URL)
         assert data["added_on"] == "15/03/2026"
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_added_today_returns_todays_date(self, _cookies):
+    async def test_added_today_returns_todays_date(self):
         from datetime import datetime
         today = datetime.now().strftime('%d/%m/%Y')
         date_el = _make_element("Added today")
@@ -251,8 +245,7 @@ class TestExtractDetailsDataFields:
         data = await extract_property_details(page, URL)
         assert data["added_on"] == today
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_reduced_on_explicit_date_extracted(self, _cookies):
+    async def test_reduced_on_explicit_date_extracted(self):
         date_el = _make_element("Reduced on 10/02/2026")
         page = _make_page()
 
@@ -265,8 +258,7 @@ class TestExtractDetailsDataFields:
         data = await extract_property_details(page, URL)
         assert data["reduced_on"] == "10/02/2026"
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_size_sqft_extracted(self, _cookies):
+    async def test_size_sqft_extracted(self):
         size_el = _make_element("1,250 sq ft")
         page = _make_page()
 
@@ -279,8 +271,7 @@ class TestExtractDetailsDataFields:
         data = await extract_property_details(page, URL)
         assert data["size"] == 1250
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_size_sqm_extracted(self, _cookies):
+    async def test_size_sqm_extracted(self):
         size_el = _make_element("85 sq m")
         page = _make_page()
 
@@ -293,14 +284,12 @@ class TestExtractDetailsDataFields:
         data = await extract_property_details(page, URL)
         assert data["size"] == 85
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_size_none_when_not_found(self, _cookies):
+    async def test_size_none_when_not_found(self):
         page = _make_page()
         data = await extract_property_details(page, URL)
         assert data["size"] is None
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_tenure_freehold_extracted(self, _cookies):
+    async def test_tenure_freehold_extracted(self):
         tenure_el = _make_element("Freehold")
         page = _make_page()
 
@@ -313,8 +302,7 @@ class TestExtractDetailsDataFields:
         data = await extract_property_details(page, URL)
         assert data["tenure"] == "Freehold"
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_tenure_leasehold_extracted(self, _cookies):
+    async def test_tenure_leasehold_extracted(self):
         tenure_el = _make_element("Leasehold")
         page = _make_page()
 
@@ -327,58 +315,50 @@ class TestExtractDetailsDataFields:
         data = await extract_property_details(page, URL)
         assert data["tenure"] == "Leasehold"
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_tenure_none_when_not_found(self, _cookies):
+    async def test_tenure_none_when_not_found(self):
         page = _make_page()
         data = await extract_property_details(page, URL)
         assert data["tenure"] is None
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_status_sold_stc_extracted(self, _cookies):
+    async def test_status_sold_stc_extracted(self):
         page = _make_page(status_eval_result=[
             {"text": "SOLD STC", "selector": "span.ksc_lozenge"},
         ])
         data = await extract_property_details(page, URL)
         assert data["status"] == "SOLD STC"
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_status_under_offer_extracted(self, _cookies):
+    async def test_status_under_offer_extracted(self):
         page = _make_page(status_eval_result=[
             {"text": "Under Offer", "selector": "span.ksc_lozenge"},
         ])
         data = await extract_property_details(page, URL)
         assert data["status"] == "UNDER OFFER"
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_price_text_stored_as_raw(self, _cookies):
+    async def test_price_text_stored_as_raw(self):
         page = _make_page(price_text="£450,000")
         data = await extract_property_details(page, URL)
         assert data["price_text"] == "£450,000"
         assert data["price"] == 450000
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_price_id_extracted_from_url(self, _cookies):
+    async def test_price_id_extracted_from_url(self):
         page = _make_page()
         data = await extract_property_details(
             page, "https://www.rightmove.co.uk/properties/12345/sold-house-prices"
         )
         assert data["property_id"] == "12345"
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_url_stored_in_data(self, _cookies):
+    async def test_url_stored_in_data(self):
         page = _make_page()
         data = await extract_property_details(page, URL)
         assert data["url"] == URL
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_timestamp_is_datetime(self, _cookies):
+    async def test_timestamp_is_datetime(self):
         from datetime import datetime
         page = _make_page()
         data = await extract_property_details(page, URL)
         assert isinstance(data["timestamp"], datetime)
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_images_only_rightmove_urls_accepted(self, _cookies):
+    async def test_images_only_rightmove_urls_accepted(self):
         """Non-rightmove image URLs should be filtered out."""
         ok_img = "https://media.rightmove.co.uk/property-photo/img1.jpg"
         bad_img = "https://cdn.other.com/img2.jpg"
@@ -400,8 +380,7 @@ class TestExtractDetailsDataFields:
         assert ok_img in data["images"]["full"]
         assert bad_img not in data["images"]["full"]
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_images_non_jpeg_png_filtered(self, _cookies):
+    async def test_images_non_jpeg_png_filtered(self):
         """Images without .jpg/.jpeg/.png suffix should be excluded."""
         bad_img = "https://media.rightmove.co.uk/property-photo/img1.gif"
 
@@ -430,8 +409,7 @@ class TestExtractDetailsDataFields:
 class TestStatusFalsePositives:
     """The status scan must not pick up similar-properties widget lozenges."""
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_widget_lozenge_excluded(self, _cookies):
+    async def test_widget_lozenge_excluded(self):
         """When the JS scope-aware scan discards every candidate because each
         one lives in a similar-properties subtree, get_status must return
         None - not extraction failure (so change detection doesn't see a
@@ -441,8 +419,7 @@ class TestStatusFalsePositives:
         assert data["status"] is None
         assert data["status_extraction_failed"] is False
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_substring_text_no_longer_matches(self, _cookies):
+    async def test_substring_text_no_longer_matches(self):
         """Even if a non-widget lozenge somehow returns long marketing text
         like 'Recently sold houses in your area', the Python exact-match
         filter must reject it."""
@@ -454,8 +431,7 @@ class TestStatusFalsePositives:
         assert data["status"] is None
         assert data["status_extraction_failed"] is False
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_lozenge_case_insensitive_exact_match(self, _cookies):
+    async def test_lozenge_case_insensitive_exact_match(self):
         """Lozenge text with mixed case still maps to the canonical form."""
         page = _make_page(status_eval_result=[
             {"text": "Sold STC", "selector": "span.ksc_lozenge"},
@@ -463,8 +439,7 @@ class TestStatusFalsePositives:
         data = await extract_property_details(page, URL)
         assert data["status"] == "SOLD STC"
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_unrelated_lozenge_text_returns_no_badge(self, _cookies):
+    async def test_unrelated_lozenge_text_returns_no_badge(self):
         """Lozenge component is sometimes reused for non-status labels
         (e.g. 'FREEHOLD'). Must NOT be classified as a status badge."""
         page = _make_page(status_eval_result=[
@@ -474,8 +449,7 @@ class TestStatusFalsePositives:
         assert data["status"] is None
         assert data["status_extraction_failed"] is False
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_status_found_after_non_status_lozenge(self, _cookies):
+    async def test_status_found_after_non_status_lozenge(self):
         """Rightmove renders the main listing's tags side-by-side as multiple
         lozenges (e.g. 'NEW HOME' followed by 'SOLD STC'). The scan must walk
         past non-status lozenges and pick the valid status further in the
@@ -489,8 +463,7 @@ class TestStatusFalsePositives:
         assert data["status"] == "SOLD STC"
         assert data["status_extraction_failed"] is False
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_status_scan_used_scope_aware_evaluate(self, _cookies):
+    async def test_status_scan_used_scope_aware_evaluate(self):
         """Regression guard: the status scan must run as a JS evaluate
         (scope-aware), not as a flat document-wide selector query that
         would re-introduce the similar-properties widget false positive."""
@@ -518,8 +491,7 @@ class TestStatusFalsePositives:
 
 
 class TestDescriptionFallbacks:
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_heading_based_fallback_used_when_selectors_miss(self, _cookies):
+    async def test_heading_based_fallback_used_when_selectors_miss(self):
         """When CSS-class selectors all return null, the heading-based
         evaluate() must supply the description text."""
         page = _make_page(
@@ -531,8 +503,7 @@ class TestDescriptionFallbacks:
         assert data["description"] is not None
         assert "three-bedroom converted workshop" in data["description"]
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_page_model_fallback_used_when_heading_misses(self, _cookies):
+    async def test_page_model_fallback_used_when_heading_misses(self):
         """When both the selectors AND the heading fallback miss, the
         __PAGE_MODEL fallback must supply the description."""
         page = _make_page(
@@ -544,8 +515,7 @@ class TestDescriptionFallbacks:
         assert data["description"] is not None
         assert "__PAGE_MODEL" in data["description"]
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_direct_selector_preferred_over_fallbacks(self, _cookies):
+    async def test_direct_selector_preferred_over_fallbacks(self):
         """When the direct CSS selector hits, fallbacks must not override."""
         desc_el = _make_element("Direct selector description.")
         page = _make_page(
@@ -564,8 +534,7 @@ class TestDescriptionFallbacks:
         data = await extract_property_details(page, URL)
         assert data["description"] == "Direct selector description."
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_description_none_when_all_sources_miss(self, _cookies):
+    async def test_description_none_when_all_sources_miss(self):
         """No description from any source -> None, not empty string."""
         page = _make_page()
         data = await extract_property_details(page, URL)
@@ -583,8 +552,7 @@ class TestDescriptionFallbacks:
 
 
 class TestCrashPhraseShortCircuit:
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_target_crashed_propagates_from_get_text(self, _cookies):
+    async def test_target_crashed_propagates_from_get_text(self):
         """First selector call raises 'Target crashed' -> extract_property_details
         must re-raise instead of trying selectors 2..N on a dead tab."""
         page = _make_page()
@@ -597,8 +565,7 @@ class TestCrashPhraseShortCircuit:
         with pytest.raises(Exception, match="Target crashed"):
             await extract_property_details(page, URL)
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_non_crash_exception_still_swallowed(self, _cookies):
+    async def test_non_crash_exception_still_swallowed(self):
         """Non-crash exceptions (e.g. selector syntax error) must still be
         caught and skipped - only crash phrases short-circuit."""
         page = _make_page()
@@ -617,8 +584,7 @@ class TestCrashPhraseShortCircuit:
         # Multiple selectors were tried per get_text call - confirms swallow path.
         assert call_count["n"] > 1
 
-    @patch("scraper.property_parser.accept_cookies", new_callable=AsyncMock)
-    async def test_page_crashed_phrase_also_propagates(self, _cookies):
+    async def test_page_crashed_phrase_also_propagates(self):
         """All crash phrases short-circuit, not just 'Target crashed'."""
         page = _make_page()
         page.query_selector = AsyncMock(side_effect=Exception("Page crashed"))

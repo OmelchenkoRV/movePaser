@@ -2,8 +2,6 @@ import logging
 import re
 from datetime import datetime, timedelta
 
-from scraper.utils import accept_cookies
-
 
 logger = logging.getLogger(__name__)
 
@@ -73,13 +71,13 @@ def parse_address(address_str: str) -> dict:
 
 async def extract_property_details(page, url):  # noqa: C901
     """
-    Given a property URL, extract key info and full-size images
-    """
-    await page.goto(url, wait_until="domcontentloaded")
-    await accept_cookies(page)
+    Extract key info and full-size images from an already-loaded property page.
 
-    # Wait for page to fully load
-    await page.wait_for_timeout(2000)
+    Caller contract: PropertyDetailPage.load_property() has navigated to
+    `url`, handled the cookie banner (once per page instance), and waited
+    for the page to settle. Do NOT navigate or accept cookies here - the
+    old per-property goto + banner scan added up to ~90s per property.
+    """
 
     # Removed detection lives in PropertyDetailPage.is_removed() and is
     # called by ScraperService before extract_details(). If we got here,
