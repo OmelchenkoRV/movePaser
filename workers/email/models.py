@@ -29,6 +29,7 @@ class Badge(str, Enum):
     NEW = 'new'
     SOLD_STC = 'sold_stc'
     UNDER_OFFER = 'under_offer'
+    RESERVED = 'reserved'
     PRICE_REDUCED = 'price_reduced'
     PRICE_INCREASED = 'price_increased'
     BACK_TO_MARKET = 'back_to_market'
@@ -91,15 +92,28 @@ class PropertySnapshot:
         return self.status is not None and 'UNDER OFFER' in self.status.upper()
 
     @property
+    def is_reserved(self) -> bool:
+        """Check if property is Reserved.
+
+        Sales-side equivalent of Under Offer (a buyer has committed,
+        subject to contract); Rightmove uses it mostly on new builds.
+        LET AGREED is deliberately NOT matched - this system tracks
+        sales, not lettings.
+        """
+        return self.status is not None and 'RESERVED' in self.status.upper()
+
+    @property
     def is_back_to_market(self) -> bool:
-        """Check if property returned to market from a sold/under-offer state"""
+        """Check if property returned to market from a sold/under-offer/reserved state"""
         return (
             self.change_type == ChangeType.STATUS_CHANGE
             and self.previous_status is not None
             and ('SOLD' in self.previous_status.upper()
-                 or 'UNDER OFFER' in self.previous_status.upper())
+                 or 'UNDER OFFER' in self.previous_status.upper()
+                 or 'RESERVED' in self.previous_status.upper())
             and not self.is_sold_stc
             and not self.is_under_offer
+            and not self.is_reserved
         )
 
     @property
@@ -144,12 +158,16 @@ class PropertySnapshot:
                 return Badge.SOLD_STC
             if self.is_under_offer:
                 return Badge.UNDER_OFFER
+            if self.is_reserved:
+                return Badge.RESERVED
             return Badge.NEW
         if self.change_type == ChangeType.PRICE_CHANGE:
             if self.is_sold_stc:
                 return Badge.SOLD_STC
             if self.is_under_offer:
                 return Badge.UNDER_OFFER
+            if self.is_reserved:
+                return Badge.RESERVED
             if self.is_price_reduced:
                 return Badge.PRICE_REDUCED
             if self.is_price_increased:
@@ -170,6 +188,8 @@ class PropertySnapshot:
                 return Badge.SOLD_STC
             if self.is_under_offer:
                 return Badge.UNDER_OFFER
+            if self.is_reserved:
+                return Badge.RESERVED
             return Badge.STATUS_CHANGE
         return Badge.UPDATED
 
@@ -179,6 +199,7 @@ BADGE_SUMMARY_LABELS = [
     (Badge.NEW, 'new'),
     (Badge.SOLD_STC, 'Sold STC'),
     (Badge.UNDER_OFFER, 'Under Offer'),
+    (Badge.RESERVED, 'Reserved'),
     (Badge.PRICE_REDUCED, 'price reduced'),
     (Badge.PRICE_INCREASED, 'price increased'),
     (Badge.BACK_TO_MARKET, 'back to market'),

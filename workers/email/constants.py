@@ -35,6 +35,14 @@ BADGE_STYLES = {
         'color': 'white',
         'text': 'UNDER OFFER'
     },
+    'reserved': {
+        # Deep orange - same family as UNDER OFFER because the two are
+        # closest in meaning (buyer committed, subject to contract),
+        # but a darker shade so the badges stay distinguishable.
+        'background': '#e8590c',
+        'color': 'white',
+        'text': 'RESERVED'
+    },
     'price_reduced': {
         'background': '#6f42c1',
         'color': 'white',

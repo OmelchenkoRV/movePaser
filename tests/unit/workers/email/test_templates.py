@@ -44,6 +44,7 @@ class MockSnapshot:
         # callers only opt-in to the badge they want to render.
         self.is_sold_stc = kwargs.get('is_sold_stc', False)
         self.is_under_offer = kwargs.get('is_under_offer', False)
+        self.is_reserved = kwargs.get('is_reserved', False)
         self.is_price_reduced = kwargs.get('is_price_reduced', False)
         self.is_price_increased = kwargs.get('is_price_increased', False)
         self.is_back_to_market = kwargs.get('is_back_to_market', False)
@@ -281,3 +282,59 @@ def test_off_the_market_outranks_back_to_market_in_template(jinja_env):
 
     assert 'OFF THE MARKET' in html
     assert 'BACK TO MARKET' not in html
+
+
+def test_new_reserved_property_renders_reserved_not_new(jinja_env):
+    """Regression for property 90607695: a first snapshot that is already
+    RESERVED must render the deep-orange RESERVED badge, not the green
+    NEW badge (nothing actionable about a property a buyer has taken).
+    """
+    template = jinja_env.get_template('property_card.html')
+    snapshot = MockSnapshot(
+        property_id='90607695',
+        change_type=ChangeType.NEW,
+        status='RESERVED',
+        is_reserved=True,
+    )
+    html = template.render(snapshot=snapshot)
+
+    assert 'RESERVED' in html
+    assert '#e8590c' in html
+    assert '>NEW<' not in html
+
+
+def test_price_reduced_reserved_shows_both_badges(jinja_env):
+    """Price drop on a reserved property renders PRICE REDUCED and the
+    RESERVED companion badge, mirroring the sold/under-offer treatment."""
+    template = jinja_env.get_template('property_card.html')
+    snapshot = MockSnapshot(
+        change_type=ChangeType.PRICE_CHANGE,
+        status='RESERVED',
+        price=280000,
+        previous_price=300000,
+        is_price_reduced=True,
+        is_reserved=True,
+    )
+    html = template.render(snapshot=snapshot)
+
+    assert 'PRICE REDUCED' in html
+    assert 'RESERVED' in html
+    assert '#e8590c' in html
+
+
+def test_status_change_to_reserved_renders_reserved_badge(jinja_env):
+    """Available -> RESERVED renders the RESERVED badge, not the generic
+    teal STATUS: X (was Y) banner."""
+    template = jinja_env.get_template('property_card.html')
+    snapshot = MockSnapshot(
+        change_type=ChangeType.STATUS_CHANGE,
+        status='RESERVED',
+        previous_status='Available',
+        is_reserved=True,
+    )
+    html = template.render(snapshot=snapshot)
+
+    assert 'RESERVED' in html
+    assert '#e8590c' in html
+    assert 'STATUS: RESERVED' not in html
+    assert '#17a2b8' not in html

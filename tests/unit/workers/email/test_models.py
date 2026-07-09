@@ -162,6 +162,87 @@ class TestPrimaryBadgeOffTheMarket:
 
 
 # ---------------------------------------------------------------------------
+# RESERVED badge
+# ---------------------------------------------------------------------------
+
+
+class TestReservedBadge:
+    """RESERVED behaves like UNDER OFFER in every branch.
+
+    Regression suite for property 90607695: a first snapshot with status
+    RESERVED rendered a green NEW badge because no branch knew the status.
+    """
+
+    def test_is_reserved_uppercase(self):
+        assert _snapshot(status="RESERVED").is_reserved is True
+
+    def test_is_reserved_mixed_case(self):
+        assert _snapshot(status="Reserved").is_reserved is True
+
+    def test_is_reserved_false_for_none_and_available(self):
+        assert _snapshot(status=None).is_reserved is False
+        assert _snapshot(status="Available").is_reserved is False
+
+    def test_let_agreed_not_matched(self):
+        """Lettings status - out of scope for a sales tracker."""
+        assert _snapshot(status="LET AGREED").is_reserved is False
+
+    def test_new_property_already_reserved_gets_reserved_badge(self):
+        """The property 90607695 case: first snapshot, already reserved."""
+        snap = _snapshot(change_type=ChangeType.NEW, status="RESERVED")
+        assert snap.primary_badge is Badge.RESERVED
+
+    def test_price_change_while_reserved_gets_reserved_badge(self):
+        snap = _snapshot(
+            change_type=ChangeType.PRICE_CHANGE,
+            status="RESERVED",
+            price=280000,
+            previous_price=300000,
+        )
+        assert snap.primary_badge is Badge.RESERVED
+
+    def test_status_change_to_reserved_gets_reserved_badge(self):
+        snap = _snapshot(
+            change_type=ChangeType.STATUS_CHANGE,
+            status="RESERVED",
+            previous_status="Available",
+        )
+        assert snap.primary_badge is Badge.RESERVED
+
+    def test_reserved_back_to_available_is_back_to_market(self):
+        snap = _snapshot(
+            change_type=ChangeType.STATUS_CHANGE,
+            status="Available",
+            previous_status="RESERVED",
+        )
+        assert snap.is_back_to_market is True
+        assert snap.primary_badge is Badge.BACK_TO_MARKET
+
+    def test_under_offer_outranks_reserved_order_preserved(self):
+        """SOLD STC and UNDER OFFER are checked before RESERVED; a status
+        containing both phrases resolves to the earlier badge."""
+        snap = _snapshot(change_type=ChangeType.NEW, status="UNDER OFFER")
+        assert snap.primary_badge is Badge.UNDER_OFFER
+
+    def test_off_the_market_outranks_reserved(self):
+        snap = _snapshot(
+            change_type=ChangeType.STATUS_CHANGE,
+            status="OFF THE MARKET",
+            previous_status="RESERVED",
+        )
+        assert snap.primary_badge is Badge.OFF_THE_MARKET
+
+    def test_reserved_appears_in_summary(self):
+        snaps = [
+            _snapshot(change_type=ChangeType.NEW, status="RESERVED"),
+            _snapshot(change_type=ChangeType.NEW),
+        ]
+        summary = summarize_badges(snaps)
+        assert "1 Reserved" in summary
+        assert "1 new" in summary
+
+
+# ---------------------------------------------------------------------------
 # summarize_badges
 # ---------------------------------------------------------------------------
 
