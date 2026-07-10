@@ -1,30 +1,57 @@
+"""
+DatabaseConnector: facade over the db/repositories/ layer.
+
+The table-level SQL lives in the repositories (REFACTORING_PLAN.md C1):
+  - db/repositories/lookups.py    - named lookup tables
+  - db/repositories/addresses.py  - the address get-or-create ladder
+  - db/repositories/snapshots.py  - snapshot writes/reads/change detection
+  - db/places.py                  - places hierarchy (shared with the
+                                    geocoding worker, predates C1)
+
+This class keeps the pool lifecycle and the insert_property
+ORCHESTRATION (lookup resolution -> change detection -> place hierarchy
+-> address ladder -> snapshot insert), and delegates everything else so
+the ~40 existing call sites keep their import and method surface.
+"""
 import logging
-import re
 
 import asyncpg
 from typing import Dict, Optional
-import uuid
 from db.config import DB_CONFIG
 from db.places import PlaceRepository
+from db.repositories import (
+    AddressRepository,
+    LookupRepository,
+    SnapshotRepository,
+)
 
 
 logger = logging.getLogger(__name__)
-
-# Whitelist of tables eligible for _get_or_create_named. Postgres won't
-# accept a parameterised table name (DDL identifiers are not bindable),
-# so the table goes into the SQL via f-string - the whitelist prevents
-# SQL injection. Every entry MUST have a UNIQUE constraint on `name`.
-_NAMED_LOOKUP_TABLES = frozenset({
-    "offer_types",
-    "property_types",
-    "statuses",
-    "tenure_types",
-})
 
 
 class DatabaseConnector:
     def __init__(self):
         self.pool: Optional[asyncpg.Pool] = None
+
+    # Repository accessors build on demand because self.pool is None
+    # until connect() - same pattern the pre-C1 code already used for
+    # PlaceRepository(self.pool).
+
+    @property
+    def _lookups(self) -> LookupRepository:
+        return LookupRepository(self.pool)
+
+    @property
+    def _addresses(self) -> AddressRepository:
+        return AddressRepository(self.pool)
+
+    @property
+    def _snapshots(self) -> SnapshotRepository:
+        return SnapshotRepository(self.pool)
+
+    @property
+    def _places(self) -> PlaceRepository:
+        return PlaceRepository(self.pool)
 
     async def connect(
         self,
@@ -78,71 +105,27 @@ class DatabaseConnector:
     ) -> Optional[int]:
         """Get the id for a named lookup row, creating it if missing.
 
-        Generic backend for the four get_or_create_<X> public methods.
-        Each entry in _NAMED_LOOKUP_TABLES (offer_types / property_types /
-        statuses / tenure_types) has the same shape: `(id SERIAL,
-        name VARCHAR UNIQUE)`, and the same get-or-create semantics.
-
-        Race-safe: uses `INSERT ... ON CONFLICT (name) DO UPDATE SET
-        name = EXCLUDED.name RETURNING id`. The previous shape (SELECT
-        then INSERT) had a TOCTOU window where two concurrent callers
-        could both fall through the SELECT and one would crash with
-        UniqueViolationError. The ON CONFLICT idiom is one round-trip
-        and never races - the `DO UPDATE` is a no-op that exists only
-        to make RETURNING fire on the conflict path.
-
-        Returns None when `name` is None or empty (mirrors prior
-        behaviour - callers rely on this to skip the FK).
+        Delegates to LookupRepository. Kept on the facade (including the
+        leading underscore) because tests and the four typed shims call
+        it directly.
         """
-        if not name:
-            return None
-        if table not in _NAMED_LOOKUP_TABLES:
-            # Defence-in-depth: the table goes into SQL via f-string so
-            # only whitelisted values are accepted. Reaching this branch
-            # is always a programming error, never user input.
-            raise ValueError(f"Unknown lookup table: {table!r}")
-
-        async with self.pool.acquire() as conn:
-            row_id, inserted = await conn.fetchrow(
-                # The CASE in the SELECT tells the caller whether the row
-                # was newly inserted (the OR conflict-update path doesn't
-                # distinguish), so we can log once per genuinely new entry.
-                f"""WITH ins AS (
-                        INSERT INTO {table} (name) VALUES ($1)
-                        ON CONFLICT (name) DO UPDATE
-                            SET name = EXCLUDED.name
-                        RETURNING id, (xmax = 0) AS inserted
-                    )
-                    SELECT id, inserted FROM ins""",
-                name,
-            )
-
-        if inserted:
-            # `name` is a reserved key on logging.LogRecord (it stores
-            # the logger name), so the column is logged as `lookup_name`
-            # in `extra` - any other name collides and the call raises
-            # KeyError "Attempt to overwrite 'name' in LogRecord".
-            logger.info(
-                "Created new named lookup row",
-                extra={"table": table, "lookup_name": name, "id": row_id},
-            )
-        return row_id
+        return await self._lookups.get_or_create(table, name)
 
     async def get_or_create_offer_type(self, offer_type_name: str) -> Optional[int]:
         """Get offer type ID, creating it if it doesn't exist."""
-        return await self._get_or_create_named("offer_types", offer_type_name)
+        return await self._lookups.get_or_create_offer_type(offer_type_name)
 
     async def get_or_create_property_type(self, property_type_name: str) -> Optional[int]:
         """Get property type ID, creating it if it doesn't exist."""
-        return await self._get_or_create_named("property_types", property_type_name)
+        return await self._lookups.get_or_create_property_type(property_type_name)
 
     async def get_or_create_status(self, status_name: str) -> Optional[int]:
         """Get status ID, creating it if it doesn't exist."""
-        return await self._get_or_create_named("statuses", status_name)
+        return await self._lookups.get_or_create_status(status_name)
 
     async def get_or_create_tenure_type(self, tenure_name: str) -> Optional[int]:
         """Get tenure type ID, creating it if it doesn't exist."""
-        return await self._get_or_create_named("tenure_types", tenure_name)
+        return await self._lookups.get_or_create_tenure_type(tenure_name)
 
     async def get_or_create_place(
         self,
@@ -157,18 +140,8 @@ class DatabaseConnector:
         the places table shared with the geocoding worker. Existing
         postcodes keep their current parent on this path (the geocoding
         worker is the one that re-parents postcodes).
-
-        Args:
-            name: Name of the place (e.g., "Essex", "Chelmsford", "Springfield")
-            place_type: Type of place ('county', 'town', 'locality', 'postcode')
-            parent_id: ID of parent place (None for counties, town_id for localities, etc.)
-
-        Returns:
-            Place ID or None if name is None
         """
-        return await PlaceRepository(self.pool).get_or_create_place(
-            name, place_type, parent_id
-        )
+        return await self._places.get_or_create_place(name, place_type, parent_id)
 
     async def get_or_create_hierarchical_place(
         self,
@@ -186,16 +159,10 @@ class DatabaseConnector:
         Delegates to db.places.PlaceRepository.build_hierarchy - the
         shared chain builder also used by the geocoding worker.
 
-        Args:
-            county: County name
-            town: Town name
-            locality: Locality name
-            postcode: Postcode value
-
         Returns:
             ID of the most specific place (postcode > locality > town > county), or None if all are None
         """
-        hierarchy = await PlaceRepository(self.pool).build_hierarchy(
+        hierarchy = await self._places.build_hierarchy(
             county=county,
             town=town,
             locality=locality,
@@ -204,52 +171,8 @@ class DatabaseConnector:
         return hierarchy.most_specific_id
 
     async def get_town_id_from_postcode(self, postcode: str) -> Optional[int]:
-        """
-        Get town_id by traversing up the places hierarchy from a postcode
-
-        Args:
-            postcode: Postcode string (e.g., "GU1 1AA")
-
-        Returns:
-            Town ID or None if not found
-        """
-        if not postcode:
-            return None
-
-        postcode = postcode.strip().upper()
-
-        async with self.pool.acquire() as conn:
-            # Find the postcode in places table
-            postcode_row = await conn.fetchrow("""
-                SELECT id, parent_id
-                FROM places
-                WHERE name = $1 AND place_type = 'postcode'
-            """, postcode)
-
-            if not postcode_row:
-                return None
-
-            # Traverse up the hierarchy to find the town
-            current_id = postcode_row['parent_id']
-
-            while current_id:
-                place = await conn.fetchrow("""
-                    SELECT id, place_type, parent_id
-                    FROM places
-                    WHERE id = $1
-                """, current_id)
-
-                if not place:
-                    return None
-
-                # Found a town!
-                if place['place_type'] == 'town':
-                    return place['id']
-
-                # Keep traversing up
-                current_id = place['parent_id']
-
-            return None
+        """Get town_id by traversing up the places hierarchy from a postcode."""
+        return await self._places.get_town_id_from_postcode(postcode)
 
     async def get_or_create_address(
         self,
@@ -258,282 +181,25 @@ class DatabaseConnector:
         display_address: Optional[str] = None,
         coordinates: Optional[Dict] = None,
     ) -> Optional[int]:
-        """
-        Get or create an address
-
-        Args:
-            building: Building/street name (address_line1)
-            place_id: Reference to place (usually locality or town)
-            display_address: Full formatted address
-            coordinates: Optional dict with 'latitude'/'longitude' from the
-                scraped property. When present, used in step 3b to reuse an
-                existing geocoded canonical row at the same coordinates -
-                avoiding the INSERT-stub-then-geocoder-merges churn that the
-                async geocoder otherwise resolves post-hoc.
-
-        Returns:
-            Address ID or None if all fields are None
-        """
-        # If no meaningful address data, return None
-        if not any([building, place_id]):
-            return None
-
-        async with self.pool.acquire() as conn:
-            # 1. Exact match by display_address
-            if display_address:
-                address_id = await conn.fetchval(
-                    """SELECT id FROM addresses
-                       WHERE display_address = $1""",
-                    display_address
-                )
-                if address_id:
-                    return address_id
-
-            # 2. Exact match by (building, place_id)
-            address_id = await conn.fetchval(
-                """SELECT id FROM addresses
-                   WHERE building IS NOT DISTINCT FROM $1
-                   AND place_id IS NOT DISTINCT FROM $2""",
-                building,
-                place_id
-            )
-            if address_id:
-                return address_id
-
-            # 3. If incoming place_id is null (truncated address from Rightmove),
-            #    prefer an existing row for the same building that has a place_id —
-            #    but ONLY when there is exactly one such canonical row AND the new
-            #    display_address mentions that row's place name. The unguarded
-            #    "exactly one canonical row" rule was the source of the Lincoln
-            #    Road regression: a Reading property arriving with a partial
-            #    postcode (so place_id=NULL) silently merged into the Stevenage
-            #    canonical row, because Stevenage was the only "Lincoln Road" in
-            #    the DB at the time. Requiring the canonical place name to appear
-            #    as a whole token in the new full_address prevents cross-town
-            #    merges while still healing re-scrapes of the same property that
-            #    happen to lose the postcode.
-            if place_id is None and building:
-                candidate = await conn.fetchrow(
-                    """SELECT a.id, p.name AS place_name
-                       FROM addresses a
-                       JOIN places p ON p.id = a.place_id
-                       WHERE a.building = $1
-                         AND a.place_id IS NOT NULL
-                         AND (
-                             SELECT COUNT(*) FROM addresses
-                             WHERE building = $1 AND place_id IS NOT NULL
-                         ) = 1""",
-                    building
-                )
-                if (candidate and candidate['place_name']
-                        and display_address
-                        and re.search(
-                            r'\b' + re.escape(candidate['place_name']) + r'\b',
-                            display_address, re.IGNORECASE)):
-                    return candidate['id']
-
-            # 3b. Coordinate-based dedup. The geocoder runs the same logic
-            #     post-hoc (find_canonical_address_by_coordinates), which
-            #     inserts a stub here and then merges it into the canonical
-            #     row, moving properties.address_id, deleting the stub.
-            #     Catching it at insert time eliminates that churn for the
-            #     common case (~24% of geocoded addresses per nightly run).
-            #     Strict coord equality only - same as the geocoder's check.
-            if (coordinates
-                    and coordinates.get('latitude') is not None
-                    and coordinates.get('longitude') is not None):
-                canonical_id = await conn.fetchval(
-                    """SELECT a.id
-                       FROM addresses a
-                       JOIN properties p ON p.address_id = a.id
-                       WHERE p.latitude  = $1
-                         AND p.longitude = $2
-                         AND a.place_id IS NOT NULL
-                       LIMIT 1""",
-                    coordinates['latitude'],
-                    coordinates['longitude'],
-                )
-                if canonical_id:
-                    return canonical_id
-
-            # 4. Create new address
-            address_id = await conn.fetchval(
-                """INSERT INTO addresses (building, place_id, display_address)
-                   VALUES ($1, $2, $3) RETURNING id""",
-                building,
-                place_id,
-                display_address
-            )
-            logger.info(
-                "Created new address",
-                extra={
-                    "building": building,
-                    "place_id": place_id,
-                    "address_id": address_id,
-                },
-            )
-            return address_id
-
-    async def get_latest_snapshot(self, property_id: str) -> Optional[Dict]:
-        """Get the most recent snapshot for a property.
-
-        Returns lookup IDs (status_id, property_type_id, etc.) AND their
-        resolved names (status, property_type, etc.) plus the joined
-        address display string. The names are needed by
-        `_handle_removed_property` to write an *inherited* removed
-        snapshot via insert_property's name->ID resolution; the legacy
-        has_changes() caller only consumes the IDs and ignores the new
-        columns.
-        """
-        async with self.pool.acquire() as conn:
-            # Pattern B: drive the row pick via v_property_latest so
-            # this site shares the single "latest snapshot per
-            # property" contract with the other callers; the joins
-            # still resolve lookup names because the view selects
-            # every column of the underlying row.
-            row = await conn.fetchrow("""
-                SELECT
-                    p.property_id, p.price, p.status_id,
-                    p.bedrooms, p.bathrooms,
-                    p.property_type_id, p.description,
-                    p.latitude, p.longitude,
-                    p.offer_type_id, p.reduced_on, p.added_on,
-                    p.size, p.council_tax_band, p.tenure_id,
-                    p.address_id,
-                    a.display_address           AS full_address,
-                    s.name                      AS status,
-                    pt.name                     AS property_type,
-                    ot.name                     AS offer_type,
-                    tt.name                     AS tenure
-                FROM v_property_latest p
-                LEFT JOIN addresses      a  ON a.id  = p.address_id
-                LEFT JOIN statuses       s  ON s.id  = p.status_id
-                LEFT JOIN property_types pt ON pt.id = p.property_type_id
-                LEFT JOIN offer_types    ot ON ot.id = p.offer_type_id
-                LEFT JOIN tenure_types   tt ON tt.id = p.tenure_id
-                WHERE p.property_id = $1
-            """, property_id)
-            return dict(row) if row else None
-
-    async def has_changes(self, property_id: str, new_data: Dict) -> bool:
-        """
-        Check if the new data differs from the latest snapshot.
-
-        Returns True if changed vs latest (should insert new snapshot).
-        Returns False if identical to latest (skip insertion).
-
-        Tracks changes in critical fields: price, offer_type_id, status_id, reduced_on
-
-        Note: Compares against the latest snapshot only, not all historical snapshots.
-        This means a property that returns to a previous price/status will still
-        generate a new snapshot and trigger a notification.
-        """
-        async with self.pool.acquire() as conn:
-            # Pattern B: read from v_property_latest (Alembic 014) so
-            # this caller shares the single "latest snapshot per
-            # property" contract with get_all_properties_latest,
-            # _backfill_coordinates, image_tasks.update_property_images_in_db,
-            # and freshness_audit. The view encodes the DISTINCT ON / ORDER BY
-            # shape once - we just SELECT.
-            latest = await conn.fetchrow("""
-                SELECT price, status_id, offer_type_id, reduced_on
-                FROM v_property_latest
-                WHERE property_id = $1
-            """, property_id)
-
-        if not latest:
-            # No previous snapshot, this is a new property
-            return True
-
-        # offer_type_id stays null-safe: a null price qualifier cannot be told
-        # apart from a failed extraction, so only a non-null change counts.
-        new_offer_type_id = new_data.get('offer_type_id')
-        offer_type_changed = (new_offer_type_id is not None
-                              and new_offer_type_id != latest['offer_type_id'])
-
-        # status_id: the parser reports whether badge extraction failed. When it
-        # succeeded, a null status is a genuine "no badge" - so a transition both
-        # to and from null (SOLD STC appearing or being removed) is a real change.
-        new_status_id = new_data.get('status_id')
-        if new_data.get('status_extraction_failed'):
-            status_changed = False
-        else:
-            status_changed = new_status_id != latest['status_id']
-
-        if (latest['price'] == new_data.get('price') and
-                not offer_type_changed and
-                not status_changed and
-                latest['reduced_on'] == new_data.get('reduced_on')):
-            # Debug: hot-path no-op, off at INFO so Loki isn't flooded
-            # with one record per skipped property in every Phase 2 run.
-            logger.debug(
-                "No changes vs. latest snapshot",
-                extra={"property_id": property_id},
-            )
-            return False
-
-        # Build a single structured changes event so Loki/Grafana can
-        # query "which properties moved price more than £20k this
-        # week" without parsing four separate log lines per property.
-        changes: dict = {}
-        if latest['price'] != new_data.get('price'):
-            changes["price"] = {"from": latest['price'], "to": new_data.get('price')}
-        if offer_type_changed:
-            changes["offer_type_id"] = {"from": latest['offer_type_id'], "to": new_offer_type_id}
-        if status_changed:
-            changes["status_id"] = {"from": latest['status_id'], "to": new_status_id}
-        if latest['reduced_on'] != new_data.get('reduced_on'):
-            changes["reduced_on"] = {
-                "from": str(latest['reduced_on']) if latest['reduced_on'] else None,
-                "to": new_data.get('reduced_on'),
-            }
-        logger.info(
-            "Property change detected vs. latest snapshot",
-            extra={"property_id": property_id, "changes": changes},
+        """Get or create an address (delegates to AddressRepository)."""
+        return await self._addresses.get_or_create_address(
+            building=building,
+            place_id=place_id,
+            display_address=display_address,
+            coordinates=coordinates,
         )
 
-        return True
+    async def get_latest_snapshot(self, property_id: str) -> Optional[Dict]:
+        """Get the most recent snapshot for a property, with lookup names resolved."""
+        return await self._snapshots.get_latest_snapshot(property_id)
+
+    async def has_changes(self, property_id: str, new_data: Dict) -> bool:
+        """Check if the new data differs from the latest snapshot."""
+        return await self._snapshots.has_changes(property_id, new_data)
 
     async def _backfill_coordinates(self, property_id: str, coordinates: dict):
-        """
-        Update latitude/longitude on the latest snapshot if currently NULL.
-
-        Called when has_changes() returns False (no snapshot inserted) but the
-        freshly scraped data has coordinates that the stored snapshot is missing.
-        This heals gaps caused by coordinate extraction outages without creating
-        duplicate snapshots.
-
-        Args:
-            property_id: Rightmove property ID
-            coordinates: Dict with 'latitude' and 'longitude' keys
-        """
-        async with self.pool.acquire() as conn:
-            # Pattern B: scope the candidate via v_property_latest.
-            # The view returns exactly one row per property_id (the
-            # latest snapshot); the AND latitude IS NULL filter then
-            # only fires when that row actually needs the backfill -
-            # same semantics as the previous inline DISTINCT ON.
-            updated = await conn.fetchval("""
-                UPDATE properties
-                SET latitude  = $1,
-                    longitude = $2
-                WHERE id = (
-                    SELECT id FROM v_property_latest
-                    WHERE property_id = $3
-                      AND latitude IS NULL
-                )
-                RETURNING id
-            """, coordinates["latitude"], coordinates["longitude"], property_id)
-
-        if updated:
-            logger.info(
-                "Backfilled coordinates on latest snapshot",
-                extra={
-                    "property_id": property_id,
-                    "lat": coordinates["latitude"],
-                    "lon": coordinates["longitude"],
-                },
-            )
+        """Update latitude/longitude on the latest snapshot if currently NULL."""
+        await self._snapshots.backfill_coordinates(property_id, coordinates)
 
     async def insert_property(self, data: Dict, town_name: Optional[str] = None) -> tuple[bool, str]:
         """
@@ -685,36 +351,15 @@ class DatabaseConnector:
                 await self._backfill_coordinates(property_id, coordinates)
 
             # Insert new snapshot
-            async with self.pool.acquire() as conn:
-                await conn.execute(
-                    """
-                    INSERT INTO properties (
-                        id, property_id, offer_type_id, property_type_id, status_id,
-                        address_id, price,
-                        latitude, longitude,
-                        bedrooms, bathrooms, description,
-                        added_on, reduced_on, size, tenure_id, council_tax_band
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-                    """,
-                    str(uuid.uuid4()),
-                    property_id,
-                    offer_type_id,
-                    property_type_id,
-                    status_id,
-                    address_id,
-                    data.get("price"),
-                    coordinates.get("latitude"),
-                    coordinates.get("longitude"),
-                    data.get("bedrooms"),
-                    data.get("bathrooms"),
-                    data.get("description"),
-                    data.get("added_on"),
-                    data.get("reduced_on"),
-                    data.get("size"),
-                    tenure_type_id,
-                    data.get("council_tax_band")
-                )
-                return (True, 'inserted')
+            await self._snapshots.insert_snapshot(
+                data,
+                offer_type_id=offer_type_id,
+                property_type_id=property_type_id,
+                status_id=status_id,
+                tenure_type_id=tenure_type_id,
+                address_id=address_id,
+            )
+            return (True, 'inserted')
         except Exception:
             # Caller (scraper_service) sees `(False, 'error')` and
             # routes to its own audit-feed write. logger.exception
@@ -727,81 +372,21 @@ class DatabaseConnector:
             return (False, 'error')
 
     async def get_property_latest(self, property_id: str) -> Optional[Dict]:
-        """Get the latest snapshot for a property by ID.
-
-        Pattern B: reads from v_property_latest (Alembic 014) so this
-        caller shares the single "latest snapshot per property"
-        contract with has_changes, _backfill_coordinates, image_tasks
-        update path, freshness_audit, and get_all_properties_latest.
-        """
-        async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT * FROM v_property_latest WHERE property_id = $1",
-                property_id
-            )
-            return dict(row) if row else None
+        """Get the latest snapshot for a property by ID."""
+        return await self._snapshots.get_property_latest(property_id)
 
     async def get_property_history(self, property_id: str) -> list:
         """Get all snapshots for a property (history)"""
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT * FROM properties WHERE property_id = $1 ORDER BY created_at DESC",
-                property_id
-            )
-            return [dict(row) for row in rows]
+        return await self._snapshots.get_property_history(property_id)
 
     async def get_all_properties_latest(self) -> list:
-        """Get the latest snapshot for each unique property.
-
-        Reads from the `v_property_latest` view (Alembic 014) so the
-        DISTINCT ON shape isn't duplicated across callers.
-        """
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch("SELECT * FROM v_property_latest")
-            return [dict(row) for row in rows]
+        """Get the latest snapshot for each unique property."""
+        return await self._snapshots.get_all_properties_latest()
 
     async def get_snapshot_count(self, property_id: str) -> int:
         """Get the number of snapshots for a property"""
-        async with self.pool.acquire() as conn:
-            result = await conn.fetchval(
-                "SELECT COUNT(*) FROM properties WHERE property_id = $1",
-                property_id
-            )
-            return result or 0
+        return await self._snapshots.get_snapshot_count(property_id)
 
     async def get_stats(self) -> Dict:
         """Get database statistics"""
-        async with self.pool.acquire() as conn:
-            # Total snapshots
-            total_snapshots = await conn.fetchval("SELECT COUNT(*) FROM properties")
-
-            # Unique properties
-            unique_properties = await conn.fetchval(
-                "SELECT COUNT(DISTINCT property_id) FROM properties"
-            )
-
-            # Average price from latest snapshots only.
-            # Reads v_property_latest (Alembic 014) so the per-property
-            # DISTINCT ON isn't re-inlined.
-            avg_price = await conn.fetchval("""
-                SELECT AVG(price) FROM v_property_latest WHERE price IS NOT NULL
-            """)
-
-            # Properties with price changes
-            price_changes = await conn.fetchval("""
-                SELECT COUNT(DISTINCT property_id)
-                FROM (
-                    SELECT property_id, COUNT(DISTINCT price) as price_count
-                    FROM properties
-                    WHERE price IS NOT NULL
-                    GROUP BY property_id
-                    HAVING COUNT(DISTINCT price) > 1
-                ) as changed
-            """)
-
-            return {
-                "total_snapshots": total_snapshots,
-                "unique_properties": unique_properties,
-                "average_price": f"£{avg_price:,.2f}" if avg_price else "N/A",
-                "properties_with_price_changes": price_changes or 0
-            }
+        return await self._snapshots.get_stats()
