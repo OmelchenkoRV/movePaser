@@ -479,6 +479,7 @@ class TestAddressRepository:
         """Reassign + delete must run inside a single transaction so a
         crash between them cannot orphan the duplicate address row"""
         mock_conn = MagicMock()
+        mock_conn.fetchrow = AsyncMock(return_value={'id': 10})
         mock_conn.execute = AsyncMock(side_effect=['UPDATE 3', 'DELETE 1'])
 
         repo = AddressRepository(mock_conn)
@@ -499,6 +500,41 @@ class TestAddressRepository:
         assert update_call.args[1:] == (20, 10)
         assert "DELETE FROM addresses" in delete_call.args[0]
         assert delete_call.args[1:] == (10,)
+
+    @pytest.mark.asyncio
+    async def test_merge_duplicate_address_locks_duplicate_row(self):
+        """The duplicate row must be locked (FOR UPDATE) inside the
+        transaction so a concurrent update_address_with_place cannot
+        re-point it at a place mid-merge"""
+        mock_conn = MagicMock()
+        mock_conn.fetchrow = AsyncMock(return_value={'id': 10})
+        mock_conn.execute = AsyncMock(side_effect=['UPDATE 3', 'DELETE 1'])
+
+        repo = AddressRepository(mock_conn)
+        await repo.merge_duplicate_address(duplicate_id=10, target_id=20)
+
+        mock_conn.fetchrow.assert_awaited_once()
+        lock_call = mock_conn.fetchrow.await_args
+        assert "FOR UPDATE" in lock_call.args[0]
+        assert "FROM addresses" in lock_call.args[0]
+        assert lock_call.args[1:] == (10,)
+
+    @pytest.mark.asyncio
+    async def test_merge_duplicate_address_row_already_gone(self):
+        """If the duplicate row vanished (concurrent merge won), the merge
+        is a no-op: returns 0 and issues no UPDATE/DELETE"""
+        mock_conn = MagicMock()
+        mock_conn.fetchrow = AsyncMock(return_value=None)
+        mock_conn.execute = AsyncMock()
+
+        repo = AddressRepository(mock_conn)
+        rows_moved = await repo.merge_duplicate_address(
+            duplicate_id=10,
+            target_id=20
+        )
+
+        assert rows_moved == 0
+        mock_conn.execute.assert_not_awaited()
 
 
 # ============================================================================

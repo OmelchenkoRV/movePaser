@@ -259,6 +259,52 @@ class PlaceRepository:
             postcode_id=postcode_id,
         )
 
+    async def get_town_id_from_postcode(self, postcode: str) -> Optional[int]:
+        """
+        Get town_id by traversing up the places hierarchy from a postcode
+
+        Args:
+            postcode: Postcode string (e.g., "GU1 1AA")
+
+        Returns:
+            Town ID or None if not found
+        """
+        if not postcode:
+            return None
+
+        postcode = postcode.strip().upper()
+
+        # Find the postcode in places table
+        postcode_row = await self.conn.fetchrow("""
+            SELECT id, parent_id
+            FROM places
+            WHERE name = $1 AND place_type = 'postcode'
+        """, postcode)
+
+        if not postcode_row:
+            return None
+
+        # Traverse up the hierarchy to find the town
+        current_id = postcode_row['parent_id']
+
+        while current_id:
+            place = await self.conn.fetchrow("""
+                SELECT id, place_type, parent_id
+                FROM places
+                WHERE id = $1
+            """, current_id)
+
+            if not place:
+                return None
+
+            if place['place_type'] == 'town':
+                return place['id']
+
+            # Keep traversing up
+            current_id = place['parent_id']
+
+        return None
+
     def _validate_hierarchy(
         self,
         place_type: PlaceType,
