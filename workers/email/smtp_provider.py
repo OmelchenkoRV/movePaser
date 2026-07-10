@@ -5,6 +5,7 @@ Supports Ionos, Gmail, Outlook, Yahoo, and any SMTP server.
 """
 import logging
 import smtplib
+import time
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from typing import List
@@ -13,6 +14,23 @@ from .constants import SMTP_PROVIDER_DETECTION
 
 
 logger = logging.getLogger(__name__)
+
+
+# Ionos occasionally accepts the TCP connection then drops it before the
+# 220 greeting ("Connection unexpectedly closed"). A fresh connection
+# moments later succeeds, so transient connection-level errors are
+# retried with a short backoff. Auth failures and SMTP protocol errors
+# (bad recipient, etc.) are NOT in this tuple - retrying those is
+# pointless and delays the failure report.
+_TRANSIENT_ERRORS = (
+    smtplib.SMTPServerDisconnected,
+    smtplib.SMTPConnectError,
+    ConnectionError,
+    TimeoutError,
+)
+_MAX_ATTEMPTS = 3
+_RETRY_BACKOFF_SECONDS = 2
+_CONNECT_TIMEOUT_SECONDS = 30
 
 
 class SMTPProvider:
@@ -96,24 +114,7 @@ class SMTPProvider:
             html_part = MIMEText(html_content, 'html')
             msg.attach(html_part)
 
-            # Connect to SMTP server
-            logger.info(
-                "Connecting to SMTP server",
-                extra={
-                    "provider": self.provider,
-                    "host": self.host,
-                    "port": self.port,
-                },
-            )
-            server = smtplib.SMTP(self.host, self.port)
-
-            if self.use_tls:
-                server.starttls()
-
-            # Login and send
-            server.login(self.username, self.password)
-            server.sendmail(self.from_email, to_emails, msg.as_string())
-            server.quit()
+            self._deliver(to_emails, msg)
 
             logger.info(
                 "Email sent via SMTP",
@@ -167,6 +168,50 @@ class SMTPProvider:
                 recipients=0,
                 error_message=str(e)
             )
+
+    def _deliver(self, to_emails: List[str], msg) -> None:
+        """
+        Connect, authenticate and send, retrying transient connection
+        failures.
+
+        The context manager closes the connection even when the send
+        fails partway (the old explicit quit() leaked the socket on
+        error). send() is synchronous by design, so the backoff sleep
+        blocks the caller - worst case ~6s across the retries.
+        """
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            try:
+                logger.info(
+                    "Connecting to SMTP server",
+                    extra={
+                        "provider": self.provider,
+                        "host": self.host,
+                        "port": self.port,
+                        "attempt": attempt,
+                    },
+                )
+                with smtplib.SMTP(
+                    self.host, self.port, timeout=_CONNECT_TIMEOUT_SECONDS
+                ) as server:
+                    if self.use_tls:
+                        server.starttls()
+                    server.login(self.username, self.password)
+                    server.sendmail(self.from_email, to_emails, msg.as_string())
+                return
+            except _TRANSIENT_ERRORS as e:
+                if attempt == _MAX_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "Transient SMTP connection failure; retrying",
+                    extra={
+                        "provider": self.provider,
+                        "host": self.host,
+                        "attempt": attempt,
+                        "max_attempts": _MAX_ATTEMPTS,
+                        "error_message": str(e),
+                    },
+                )
+                time.sleep(_RETRY_BACKOFF_SECONDS * attempt)
 
     def _log_auth_help(self):
         """Emit provider-specific authentication-failure remediation text.
