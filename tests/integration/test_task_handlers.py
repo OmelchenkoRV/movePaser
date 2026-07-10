@@ -246,6 +246,11 @@ class TestEmailHandlerIntegration:
     """
     email_handler calls send_new_snapshots_notification which queries the DB
     for users and property snapshots. We mock SMTP so no real email is sent.
+
+    EMAIL_SERVICE is pinned to 'smtp' because it is computed from env vars
+    at import time — in CI there are no SMTP_* vars, so without the pin
+    the run reports 'SMTP service not configured' and email_handler
+    (correctly) raises instead of exercising the no-recipients path.
     """
 
     async def test_returns_success_when_no_recipients(self):
@@ -253,16 +258,27 @@ class TestEmailHandlerIntegration:
         If there are no users with notifications enabled the handler should
         still return success (no error for empty recipient list).
         """
-        with patch("workers.email.tasks.SMTPProvider"):
+        with patch("workers.email.tasks.SMTPProvider"), \
+                patch("workers.email.tasks.EMAIL_SERVICE", "smtp"):
             result = await email_handler({"minutes": 1})
 
         assert result["status"] == "success"
 
     async def test_recipients_key_is_integer(self):
-        with patch("workers.email.tasks.SMTPProvider"):
+        with patch("workers.email.tasks.SMTPProvider"), \
+                patch("workers.email.tasks.EMAIL_SERVICE", "smtp"):
             result = await email_handler({"minutes": 1})
 
         assert isinstance(result["recipients"], int)
+
+    async def test_unconfigured_smtp_fails_the_task(self):
+        """
+        With no SMTP credentials the task must raise (so the queue records
+        the failure) rather than complete silently.
+        """
+        with patch("workers.email.tasks.EMAIL_SERVICE", "none"):
+            with pytest.raises(RuntimeError, match="not configured"):
+                await email_handler({"minutes": 1})
 
     async def test_minutes_param_respected(self):
         """
