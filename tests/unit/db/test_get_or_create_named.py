@@ -107,7 +107,7 @@ class TestGetOrCreateNamedInsertPath:
         callers don't need to repeat this for audit."""
         connector, calls = _make_connector(fetchrow_returns=(42, True))
 
-        with caplog.at_level(logging.INFO, logger="db.database"):
+        with caplog.at_level(logging.INFO, logger="db.repositories.lookups"):
             result = await connector._get_or_create_named("statuses", "SOLD STC")
 
         assert result == 42
@@ -133,7 +133,7 @@ class TestGetOrCreateNamedExistingPath:
         fired). No creation log - the row isn't new from our POV."""
         connector, _ = _make_connector(fetchrow_returns=(7, False))
 
-        with caplog.at_level(logging.INFO, logger="db.database"):
+        with caplog.at_level(logging.INFO, logger="db.repositories.lookups"):
             result = await connector._get_or_create_named("statuses", "SOLD STC")
 
         assert result == 7
