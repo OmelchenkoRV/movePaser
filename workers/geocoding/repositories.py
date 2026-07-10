@@ -186,8 +186,9 @@ class AddressRepository:
         Merge duplicate address into existing one
 
         Steps (atomic — single transaction):
-            1. Reassign all properties from duplicate to target
-            2. Delete duplicate address
+            1. Lock the duplicate address row (SELECT ... FOR UPDATE)
+            2. Reassign all properties from duplicate to target
+            3. Delete duplicate address
 
         Without the transaction a crash between the two statements left
         the duplicate row behind with zero properties (re-found and
@@ -195,14 +196,37 @@ class AddressRepository:
         a concurrent geocode could point a property at the duplicate
         between the UPDATE and the DELETE.
 
+        The row lock closes the remaining race: a concurrent
+        update_address_with_place targeting the duplicate row blocks on
+        the lock until the merge commits, then matches zero rows because
+        the row is deleted — instead of re-pointing the duplicate at a
+        place mid-merge. If the row is already gone (a concurrent merge
+        won), the merge is a no-op returning 0.
+
         Args:
             duplicate_id: Address ID to remove
             target_id: Address ID to keep
 
         Returns:
-            Number of properties reassigned
+            Number of properties reassigned (0 if the duplicate row no
+            longer exists)
         """
         async with self.conn.transaction():
+            locked = await self.conn.fetchrow(
+                "SELECT id FROM addresses WHERE id = $1 FOR UPDATE",
+                duplicate_id
+            )
+            if locked is None:
+                logger.warning(
+                    "Duplicate address vanished before merge "
+                    "(concurrent merge likely won)",
+                    extra={
+                        "duplicate_address_id": duplicate_id,
+                        "target_address_id": target_id,
+                    },
+                )
+                return 0
+
             result = await self.conn.execute(
                 """
                 UPDATE properties
