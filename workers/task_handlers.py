@@ -193,9 +193,26 @@ async def email_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
             lambda: send_new_snapshots_notification(minutes=minutes)
         )
 
-        recipients = (
-            result.get('recipients', 0) if isinstance(result, dict) else 0
-        )
+        if not isinstance(result, dict):
+            result = {}
+
+        if result.get('status') == 'error':
+            raise RuntimeError(result.get('message', 'Email task failed'))
+
+        # A failed recipient must fail the task so the queue's
+        # retry/backoff machinery engages and error_message is recorded -
+        # otherwise the job shows completed while sends silently failed.
+        # The retry is idempotent: snapshots for successfully-notified
+        # users are already marked, so only failed recipients are
+        # re-attempted.
+        failed = result.get('failed_recipients', 0)
+        if failed:
+            raise RuntimeError(
+                f"SMTP send failed for {failed} of "
+                f"{result.get('total_recipients', '?')} recipients"
+            )
+
+        recipients = result.get('recipients_sent', 0)
         logger.info(
             "Email sent",
             extra={"task_id": task_id, "recipients": recipients},

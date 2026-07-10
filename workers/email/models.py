@@ -275,9 +275,10 @@ class NotificationStats:
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON serialization"""
         return {
-            'status': 'success',
+            'status': 'success' if self.failed_recipients == 0 else 'partial_failure',
             'recipients_sent': self.emails_sent,
             'total_recipients': self.total_recipients,
             'total_snapshots': self.total_snapshots_sent,
+            'failed_recipients': self.failed_recipients,
             'success_rate': round(self.success_rate, 2)
         }

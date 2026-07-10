@@ -417,8 +417,11 @@ class TestEmailHandler:
         assert result["status"] == "success"
 
     async def test_returns_recipients_count(self):
+        # 'recipients_sent' is the key NotificationStats.to_dict() emits;
+        # the handler used to read a nonexistent 'recipients' key and
+        # always reported 0.
         with patch("workers.email.send_new_snapshots_notification",
-                   return_value={"recipients": 5}):
+                   return_value={"recipients_sent": 5}):
             result = await email_handler({"minutes": 60})
 
         assert result["recipients"] == 5
@@ -458,6 +461,38 @@ class TestEmailHandler:
         with patch("workers.email.send_new_snapshots_notification",
                    side_effect=RuntimeError("smtp failed")):
             with pytest.raises(RuntimeError, match="smtp failed"):
+                await email_handler({})
+
+    async def test_failed_recipients_fail_the_task(self):
+        """A run with failed sends must raise so the task queue retries
+        and records error_message - not complete silently"""
+        with patch("workers.email.send_new_snapshots_notification",
+                   return_value={
+                       "status": "partial_failure",
+                       "recipients_sent": 1,
+                       "total_recipients": 2,
+                       "failed_recipients": 1,
+                   }):
+            with pytest.raises(RuntimeError, match="1 of 2 recipients"):
+                await email_handler({})
+
+    async def test_failed_recipients_skip_chain_completion(self):
+        with patch("workers.email.send_new_snapshots_notification",
+                   return_value={"failed_recipients": 2, "total_recipients": 2}), \
+             patch("workers.scheduler.handle_task_completion",
+                   new_callable=AsyncMock) as mock_chain:
+            with pytest.raises(RuntimeError):
+                await email_handler({}, task_id=20)
+
+        mock_chain.assert_not_awaited()
+
+    async def test_error_status_fails_the_task(self):
+        """SMTP-not-configured returns status='error' - must raise, not
+        complete the task"""
+        with patch("workers.email.send_new_snapshots_notification",
+                   return_value={"status": "error",
+                                 "message": "SMTP service not configured"}):
+            with pytest.raises(RuntimeError, match="not configured"):
                 await email_handler({})
 
 
