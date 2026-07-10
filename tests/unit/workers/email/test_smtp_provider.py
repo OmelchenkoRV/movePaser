@@ -79,6 +79,9 @@ class TestSMTPSend:
         server.login = MagicMock()
         server.sendmail = MagicMock()
         server.quit = MagicMock()
+        # send() uses the connection as a context manager
+        server.__enter__.return_value = server
+        server.__exit__.return_value = False
         return server
 
     def test_returns_success_result(self):
@@ -134,18 +137,33 @@ class TestSMTPSend:
 # ---------------------------------------------------------------------------
 
 class TestSMTPSendErrors:
+    def _auth_failing_server(self):
+        server = MagicMock()
+        server.login = MagicMock(
+            side_effect=smtplib.SMTPAuthenticationError(535, b"auth failed")
+        )
+        server.__enter__.return_value = server
+        server.__exit__.return_value = False
+        return server
+
     def test_auth_error_returns_failure(self):
-        with patch("smtplib.SMTP") as mock_smtp_cls:
-            mock_smtp_cls.return_value.starttls = MagicMock()
-            mock_smtp_cls.return_value.login = MagicMock(
-                side_effect=smtplib.SMTPAuthenticationError(535, b"auth failed")
-            )
+        with patch("smtplib.SMTP", return_value=self._auth_failing_server()):
             result = _provider().send(["a@b.com"], "sub", "html")
         assert result.success is False
         assert "Authentication" in result.error_message
 
+    def test_auth_error_is_not_retried(self):
+        with patch(
+            "smtplib.SMTP", return_value=self._auth_failing_server()
+        ) as mock_smtp_cls, patch("workers.email.smtp_provider.time.sleep") as mock_sleep:
+            result = _provider().send(["a@b.com"], "sub", "html")
+        assert result.success is False
+        assert mock_smtp_cls.call_count == 1
+        mock_sleep.assert_not_called()
+
     def test_generic_exception_returns_failure(self):
-        with patch("smtplib.SMTP", side_effect=ConnectionRefusedError("refused")):
+        with patch("smtplib.SMTP", side_effect=ConnectionRefusedError("refused")), \
+                patch("workers.email.smtp_provider.time.sleep"):
             result = _provider().send(["a@b.com"], "sub", "html")
         assert result.success is False
         assert result.error_message is not None
@@ -154,6 +172,53 @@ class TestSMTPSendErrors:
         with patch("smtplib.SMTP", side_effect=Exception("boom")):
             result = _provider().send(["a@b.com"], "sub", "html")
         assert result.recipients == 0
+
+
+# ---------------------------------------------------------------------------
+# send – transient-error retry
+#
+# Ionos sporadically closes the connection before the SMTP greeting
+# (SMTPServerDisconnected: "Connection unexpectedly closed"); a fresh
+# connection moments later succeeds, so send() retries those.
+# ---------------------------------------------------------------------------
+
+class TestSMTPSendRetries:
+    def _mock_server(self):
+        server = MagicMock()
+        server.__enter__.return_value = server
+        server.__exit__.return_value = False
+        return server
+
+    def test_transient_disconnect_retried_then_succeeds(self):
+        server = self._mock_server()
+        with patch(
+            "smtplib.SMTP",
+            side_effect=[
+                smtplib.SMTPServerDisconnected("Connection unexpectedly closed"),
+                server,
+            ],
+        ) as mock_smtp_cls, patch("workers.email.smtp_provider.time.sleep") as mock_sleep:
+            result = _provider().send(["a@b.com"], "sub", "html")
+        assert result.success is True
+        assert mock_smtp_cls.call_count == 2
+        mock_sleep.assert_called_once()
+        server.sendmail.assert_called_once()
+
+    def test_exhausted_retries_return_failure(self):
+        with patch(
+            "smtplib.SMTP",
+            side_effect=smtplib.SMTPServerDisconnected("Connection unexpectedly closed"),
+        ) as mock_smtp_cls, patch("workers.email.smtp_provider.time.sleep"):
+            result = _provider().send(["a@b.com"], "sub", "html")
+        assert result.success is False
+        assert "unexpectedly closed" in result.error_message
+        assert mock_smtp_cls.call_count == 3
+
+    def test_connection_uses_timeout(self):
+        server = self._mock_server()
+        with patch("smtplib.SMTP", return_value=server) as mock_smtp_cls:
+            _provider().send(["a@b.com"], "sub", "html")
+        assert mock_smtp_cls.call_args.kwargs.get("timeout") is not None
 
 
 # ---------------------------------------------------------------------------
