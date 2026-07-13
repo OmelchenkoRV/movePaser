@@ -49,3 +49,12 @@ select = [
 "scraper/utils_pom/url_utils.py" = ["T201"]
 "workers/minio_config.py" = ["T201"]
 "workers/task_queue.py" = ["T201"]
+
+[tool.coverage.run]
+# Jinja2 compiles email templates to Python code objects that carry the
+# template's .html filename, so coverage traces them whenever a test
+# renders a template. The HTML reporter then tries to tokenize the
+# template as Python source and crashes with INTERNALERROR
+# (SyntaxError on the CSS, e.g. "max-width: 800px"). Excluding the
+# templates keeps the report to real Python modules.
+omit = ["*/templates/*"]
