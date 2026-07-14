@@ -48,6 +48,29 @@ async def extract_price_qualifier(page, property_id):
     try:
         qualifier_script = """
         () => {
+            // New packed format: window.__PAGE_MODEL.data is a JSON array where
+            // the prices schema is the object holding both "primaryPrice" and
+            // "displayPriceQualifier" keys, each pointing at the index of its
+            // value. Requiring primaryPrice alongside avoids matching the
+            // search-card analytics schema (key "priceQualifier", value the
+            // literal string "None"). The schema's position varies per page,
+            // so scan for it rather than hardcoding an index.
+            if (window.__PAGE_MODEL && window.__PAGE_MODEL.data) {
+                try {
+                    const data = JSON.parse(window.__PAGE_MODEL.data);
+                    for (let i = 0; i < data.length; i++) {
+                        const entry = data[i];
+                        if (entry && typeof entry === 'object' && !Array.isArray(entry)
+                                && 'primaryPrice' in entry && 'displayPriceQualifier' in entry) {
+                            const ref = entry.displayPriceQualifier;
+                            const value = (typeof ref === 'number') ? data[ref] : ref;
+                            // Properties without a qualifier resolve to "".
+                            return (typeof value === 'string' && value.trim()) ? value : null;
+                        }
+                    }
+                } catch (e) {}
+            }
+            // Legacy fallback: old PAGE_MODEL structure
             if (window.PAGE_MODEL && window.PAGE_MODEL.propertyData && window.PAGE_MODEL.propertyData.prices) {
                 return window.PAGE_MODEL.propertyData.prices.displayPriceQualifier || null;
             }
