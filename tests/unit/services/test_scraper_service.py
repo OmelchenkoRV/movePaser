@@ -325,6 +325,48 @@ class TestScraperService:
         # Should record error
         mock_property_scrapes_service.manager.record_scrape.assert_called()
 
+    async def test_smart_scrape_empty_extraction_marks_failed(
+        self,
+        scraper_service,
+        mock_property_detail_page,
+        mock_property_state_service,
+        mock_database
+    ):
+        """
+        Page rendered non-listing content (consent interstitial): all core
+        extractors miss, but description can latch onto cookie-policy text.
+        Must be treated as an error, never persisted as a snapshot.
+        (Regression: property 172330115 emailed a 'Price not available -
+        N/A bed Unknown type' card with a Google Analytics description.)
+        """
+        property_state = {
+            'property_id': '172330115',
+            'url': 'https://test.url/properties/172330115/',
+            'scrape_hash': 'old_hash'
+        }
+
+        mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
+            return_value=[property_state]
+        )
+        mock_property_state_service.manager.claim_property = AsyncMock(return_value=True)
+        mock_property_detail_page.is_removed = AsyncMock(return_value=False)
+        mock_property_detail_page.extract_details = AsyncMock(return_value={
+            'property_id': '172330115',
+            'price': None,
+            'full_address': None,
+            'bedrooms': None,
+            'property_type': None,
+            'description': 'Google Analytics helps measure the website traffic...',
+            'status': None,
+        })
+
+        result = await scraper_service.smart_scrape()
+
+        assert result['total_checked'] == 1
+        assert result['errors'] == 1
+        assert result['inserted'] == 0
+        mock_database.insert_property.assert_not_called()
+
     async def test_smart_scrape_watchdog_cancels_hung_scrape(
         self,
         mock_search_results_page,
