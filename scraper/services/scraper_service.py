@@ -346,6 +346,21 @@ class ScraperService:
             # Extract details
             data = await self.detail_page.extract_details()
 
+            # Empty-extraction guard: when the page rendered something other
+            # than a listing (consent interstitial, bot-block page), every
+            # extractor misses but the description fallback can still latch
+            # onto cookie-policy text under its own "Description" heading.
+            # Persisting that produces a "Price not available - N/A bed
+            # Unknown type" snapshot AND an email. Mark failed instead so
+            # the property is retried next cycle.
+            if self._extraction_is_empty(data):
+                return await self._handle_error(
+                    property_id,
+                    "Extraction returned no property data "
+                    "(price/address/bedrooms/type all missing) - "
+                    "page likely failed to render"
+                )
+
             price = data.get('price', 0)
             status = data.get('status', 'Unknown')
 
@@ -589,6 +604,14 @@ class ScraperService:
                     },
                     exc_info=True,
                 )
+
+    @staticmethod
+    def _extraction_is_empty(data: Dict) -> bool:
+        """True when no core listing field was extracted - not a real listing page."""
+        return all(
+            data.get(key) is None
+            for key in ("price", "full_address", "bedrooms", "property_type")
+        )
 
     @staticmethod
     def _empty_result() -> Dict:
