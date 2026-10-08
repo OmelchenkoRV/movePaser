@@ -23,6 +23,9 @@
                 <span style="background: #fd7e14; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">UNDER OFFER</span>
             {% elif snapshot.is_reserved %}
                 <span style="background: #e8590c; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">RESERVED</span>
+            {# Already reduced on Rightmove when first seen - previous price unknown #}
+            {% elif snapshot.is_reduced_before_tracking %}
+                <span style="background: #6f42c1; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">PRICE REDUCED</span>
             {% else %}
                 <span style="background: #28a745; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">NEW</span>
             {% endif %}
