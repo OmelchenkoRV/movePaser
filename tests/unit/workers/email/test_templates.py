@@ -49,6 +49,7 @@ class MockSnapshot:
         self.is_price_increased = kwargs.get('is_price_increased', False)
         self.is_back_to_market = kwargs.get('is_back_to_market', False)
         self.is_off_the_market = kwargs.get('is_off_the_market', False)
+        self.is_reduced_before_tracking = kwargs.get('is_reduced_before_tracking', False)
 
 
 def truncate_description(description: str, max_length: int = 500) -> str:
@@ -300,6 +301,25 @@ def test_new_reserved_property_renders_reserved_not_new(jinja_env):
 
     assert 'RESERVED' in html
     assert '#e8590c' in html
+    assert '>NEW<' not in html
+
+
+def test_new_already_reduced_renders_price_reduced_not_new(jinja_env):
+    """Regression for property 92211792: first snapshot already carries a
+    Rightmove 'Reduced on' date. Render PRICE REDUCED (no 'was' amount -
+    the previous price is unknown), not the green NEW badge."""
+    template = jinja_env.get_template('property_card.html')
+    snapshot = MockSnapshot(
+        property_id='92211792',
+        change_type=ChangeType.NEW,
+        reduced_on='08/10/2026',
+        is_reduced_before_tracking=True,
+    )
+    html = template.render(snapshot=snapshot)
+
+    assert 'PRICE REDUCED' in html
+    assert '#6f42c1' in html
+    assert '(was' not in html
     assert '>NEW<' not in html
 
 

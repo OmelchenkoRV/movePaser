@@ -209,6 +209,12 @@ class TestReservedBadge:
         )
         assert snap.primary_badge is Badge.RESERVED
 
+    def test_new_reserved_with_reduced_on_stays_reserved(self):
+        """Inactive status outranks an earlier reduction on first snapshot."""
+        snap = _snapshot(change_type=ChangeType.NEW, status="RESERVED",
+                         reduced_on="08/10/2026")
+        assert snap.primary_badge is Badge.RESERVED
+
     def test_reserved_back_to_available_is_back_to_market(self):
         snap = _snapshot(
             change_type=ChangeType.STATUS_CHANGE,
@@ -240,6 +246,69 @@ class TestReservedBadge:
         summary = summarize_badges(snaps)
         assert "1 Reserved" in summary
         assert "1 new" in summary
+
+
+# ---------------------------------------------------------------------------
+# Already reduced when first seen
+# ---------------------------------------------------------------------------
+
+
+class TestReducedBeforeTracking:
+    """Regression for property 92211792: first snapshot already shows a
+    Rightmove 'Reduced on' date but rendered as a green NEW badge."""
+
+    SEEN = datetime(2026, 10, 8, 14, 30)
+
+    def test_new_with_reduced_on_is_price_reduced(self):
+        snap = _snapshot(change_type=ChangeType.NEW, reduced_on="08/10/2026",
+                         created_at=self.SEEN)
+        assert snap.is_reduced_before_tracking is True
+        assert snap.primary_badge is Badge.PRICE_REDUCED
+
+    def test_reduction_exactly_7_days_old_counts(self):
+        snap = _snapshot(change_type=ChangeType.NEW, reduced_on="01/10/2026",
+                         created_at=self.SEEN)
+        assert snap.primary_badge is Badge.PRICE_REDUCED
+
+    def test_reduction_8_days_old_stays_new(self):
+        snap = _snapshot(change_type=ChangeType.NEW, reduced_on="30/09/2026",
+                         created_at=self.SEEN)
+        assert snap.is_reduced_before_tracking is False
+        assert snap.primary_badge is Badge.NEW
+
+    def test_window_measured_from_snapshot_not_now(self):
+        """An email sent late must not flip the badge."""
+        snap = _snapshot(change_type=ChangeType.NEW, reduced_on="01/01/2020",
+                         created_at=datetime(2020, 1, 3))
+        assert snap.primary_badge is Badge.PRICE_REDUCED
+
+    def test_unparseable_reduced_on_stays_new(self):
+        snap = _snapshot(change_type=ChangeType.NEW, reduced_on="2026-10-08",
+                         created_at=self.SEEN)
+        assert snap.primary_badge is Badge.NEW
+
+    def test_new_without_reduced_on_stays_new(self):
+        snap = _snapshot(change_type=ChangeType.NEW, reduced_on=None)
+        assert snap.is_reduced_before_tracking is False
+        assert snap.primary_badge is Badge.NEW
+
+    def test_only_applies_to_first_snapshot(self):
+        """A later other_change with reduced_on set is still UPDATED."""
+        snap = _snapshot(change_type=ChangeType.OTHER_CHANGE,
+                         reduced_on="08/10/2026")
+        assert snap.is_reduced_before_tracking is False
+        assert snap.primary_badge is Badge.UPDATED
+
+    def test_new_sold_with_reduced_on_stays_sold(self):
+        snap = _snapshot(change_type=ChangeType.NEW, status="SOLD STC",
+                         reduced_on="08/10/2026", created_at=self.SEEN)
+        assert snap.primary_badge is Badge.SOLD_STC
+
+    def test_summary_counts_as_price_reduced(self):
+        summary = summarize_badges(
+            [_snapshot(change_type=ChangeType.NEW, reduced_on="08/10/2026",
+                       created_at=self.SEEN)])
+        assert summary == "1 price reduced"
 
 
 # ---------------------------------------------------------------------------

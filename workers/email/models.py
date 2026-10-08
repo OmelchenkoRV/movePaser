@@ -5,9 +5,13 @@ All models use dataclasses for clean, type-safe data structures.
 """
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
 from typing import List, Optional
+
+# A first snapshot only gets PRICE REDUCED if Rightmove's 'Reduced on'
+# date is this recent; older reductions are stale news and stay NEW.
+RECENT_REDUCTION_WINDOW = timedelta(days=7)
 
 
 class ChangeType(str, Enum):
@@ -80,6 +84,28 @@ class PropertySnapshot:
                 and self.previous_price is not None
                 and self.price is not None
                 and self.price > self.previous_price)
+
+    @property
+    def is_reduced_before_tracking(self) -> bool:
+        """First snapshot of a listing Rightmove marks as recently reduced.
+
+        Typically a property whose price drop just brought it into the
+        search range. We have no previous snapshot, so the old price is
+        unknown - but 'NEW' would hide the reduction Rightmove reports.
+
+        Only reductions within RECENT_REDUCTION_WINDOW of the snapshot
+        count: Rightmove keeps showing 'Reduced on' for months, so an old
+        cut on a listing first seen via a new search is not news.
+        reduced_on is the scraper's dd/mm/yyyy string; unparseable values
+        fall back to NEW.
+        """
+        if self.change_type != ChangeType.NEW or not self.reduced_on:
+            return False
+        try:
+            reduced = datetime.strptime(self.reduced_on, '%d/%m/%Y').date()
+        except ValueError:
+            return False
+        return self.created_at.date() - reduced <= RECENT_REDUCTION_WINDOW
 
     @property
     def is_sold_stc(self) -> bool:
@@ -160,6 +186,8 @@ class PropertySnapshot:
                 return Badge.UNDER_OFFER
             if self.is_reserved:
                 return Badge.RESERVED
+            if self.is_reduced_before_tracking:
+                return Badge.PRICE_REDUCED
             return Badge.NEW
         if self.change_type == ChangeType.PRICE_CHANGE:
             if self.is_sold_stc:
