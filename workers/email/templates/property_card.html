@@ -65,7 +65,7 @@
                 <span style="background: #e8590c; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">RESERVED</span>
             {% else %}
                 <span style="background: #17a2b8; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">
-                    STATUS: {{ snapshot.status }} (was {{ snapshot.previous_status }})
+                    STATUS: {{ snapshot.status or 'AVAILABLE' }} (was {{ snapshot.previous_status or 'AVAILABLE' }})
                 </span>
             {% endif %}
 

@@ -130,13 +130,19 @@ class PropertySnapshot:
 
     @property
     def is_back_to_market(self) -> bool:
-        """Check if property returned to market from a sold/under-offer/reserved state"""
+        """Check if property returned to market from an inactive state.
+
+        Inactive = sold / under offer / reserved / off the market. The
+        OFF THE MARKET case is a re-listing (e.g. a sale fell through and
+        the agent put it back up).
+        """
         return (
             self.change_type == ChangeType.STATUS_CHANGE
             and self.previous_status is not None
             and ('SOLD' in self.previous_status.upper()
                  or 'UNDER OFFER' in self.previous_status.upper()
-                 or 'RESERVED' in self.previous_status.upper())
+                 or 'RESERVED' in self.previous_status.upper()
+                 or 'OFF THE MARKET' in self.previous_status.upper())
             and not self.is_sold_stc
             and not self.is_under_offer
             and not self.is_reserved
