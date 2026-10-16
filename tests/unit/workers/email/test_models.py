@@ -224,6 +224,18 @@ class TestReservedBadge:
         assert snap.is_back_to_market is True
         assert snap.primary_badge is Badge.BACK_TO_MARKET
 
+    def test_off_the_market_back_to_available_is_back_to_market(self):
+        """Re-listing after OFF THE MARKET (e.g. sale fell through) is a
+        return to market, not a raw 'STATUS: None' fallback.
+        Real case: 168466874 SOLD STC -> OFF THE MARKET -> NULL."""
+        snap = _snapshot(
+            change_type=ChangeType.STATUS_CHANGE,
+            status=None,
+            previous_status="OFF THE MARKET",
+        )
+        assert snap.is_back_to_market is True
+        assert snap.primary_badge is Badge.BACK_TO_MARKET
+
     def test_under_offer_outranks_reserved_order_preserved(self):
         """SOLD STC and UNDER OFFER are checked before RESERVED; a status
         containing both phrases resolves to the earlier badge."""
