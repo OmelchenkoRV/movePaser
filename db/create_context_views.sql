@@ -101,9 +101,11 @@ property_locations AS (
     LEFT JOIN places place ON a.place_id = place.id
     -- Traverse hierarchy to find parent places
     LEFT JOIN places postcode_parent ON place.parent_id = postcode_parent.id AND postcode_parent.place_type = 'postcode'
+    -- ORDER BY makes the pick deterministic when a locality has several postcodes
     LEFT JOIN LATERAL (
         SELECT name FROM places
         WHERE parent_id = place.id AND place_type = 'postcode'
+        ORDER BY places.name
         LIMIT 1
     ) postcode_child ON true
     LEFT JOIN places locality_parent ON place.parent_id = locality_parent.id AND locality_parent.place_type = 'locality'
