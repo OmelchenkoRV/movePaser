@@ -17,21 +17,21 @@ from workers.minio_config import get_minio_client, ensure_bucket_exists, MINIO_B
 logger = logging.getLogger(__name__)
 
 
-def download_property_images(property_id: str, image_urls: list):
+def download_property_images(listing_id: str, image_urls: list):
     """
     Download images from source URLs and upload to MinIO
 
     Args:
-        property_id: The property ID (e.g., "166323035")
+        listing_id: The property ID (e.g., "166323035")
         image_urls: List of image URLs to download
 
     Returns:
-        dict with property_id and number of images saved
+        dict with listing_id and number of images saved
     """
     logger.info(
         "Processing images for property",
         extra={
-            "property_id": property_id,
+            "listing_id": listing_id,
             "image_count": len(image_urls),
         },
     )
@@ -65,7 +65,7 @@ def download_property_images(property_id: str, image_urls: list):
                 content_type = 'image/jpeg'
 
             # Create object key
-            object_key = f"properties/{property_id}/{idx}.{ext}"
+            object_key = f"properties/{listing_id}/{idx}.{ext}"
 
             # Upload to MinIO
             minio_client.put_object(
@@ -80,7 +80,7 @@ def download_property_images(property_id: str, image_urls: list):
             logger.info(
                 "Uploaded image to MinIO",
                 extra={
-                    "property_id": property_id,
+                    "listing_id": listing_id,
                     "object_key": object_key,
                     "bytes": len(image_data),
                 },
@@ -93,7 +93,7 @@ def download_property_images(property_id: str, image_urls: list):
             logger.warning(
                 "HTTP error downloading image",
                 extra={
-                    "property_id": property_id,
+                    "listing_id": listing_id,
                     "image_index": idx,
                     "url": url,
                 },
@@ -104,7 +104,7 @@ def download_property_images(property_id: str, image_urls: list):
             logger.warning(
                 "Error processing image",
                 extra={
-                    "property_id": property_id,
+                    "listing_id": listing_id,
                     "image_index": idx,
                     "url": url,
                 },
@@ -114,34 +114,34 @@ def download_property_images(property_id: str, image_urls: list):
 
     # If no images were successfully uploaded, raise exception
     if not minio_keys and image_urls:
-        raise Exception(f"Failed to upload any images for property {property_id}")
+        raise Exception(f"Failed to upload any images for property {listing_id}")
 
     # Update database with MinIO keys
-    asyncio.run(update_property_images_in_db(property_id, minio_keys))
+    asyncio.run(update_property_images_in_db(listing_id, minio_keys))
 
     logger.info(
         "Image batch complete",
         extra={
-            "property_id": property_id,
+            "listing_id": listing_id,
             "images_saved": len(minio_keys),
             "images_attempted": len(image_urls),
         },
     )
 
     return {
-        "property_id": property_id,
+        "listing_id": listing_id,
         "images_saved": len(minio_keys),
         "images_attempted": len(image_urls),
         "minio_keys": minio_keys
     }
 
 
-async def update_property_images_in_db(property_id: str, minio_keys: list):
+async def update_property_images_in_db(listing_id: str, minio_keys: list):
     """
     Update the database with MinIO keys for a property
 
     Args:
-        property_id: The property ID
+        listing_id: The property ID
         minio_keys: List of MinIO object keys
     """
     conn = None
@@ -156,35 +156,35 @@ async def update_property_images_in_db(property_id: str, minio_keys: list):
         })
 
         # Update the most recent snapshot for this property via the
-        # v_property_latest view (Alembic 014). The view encapsulates
-        # the DISTINCT ON (property_id) ORDER BY created_at DESC shape,
+        # v_listing_latest view (Alembic 014). The view encapsulates
+        # the DISTINCT ON (listing_id) ORDER BY created_at DESC shape,
         # so this site shares the single "latest snapshot per property"
         # contract with db/database.py and workers/freshness_audit.py
         # instead of re-spelling the same subquery.
         await conn.execute("""
-            UPDATE properties
+            UPDATE listing_snapshots
             SET minio_images = $1
             WHERE id = (
-                SELECT id FROM v_property_latest WHERE property_id = $2
+                SELECT id FROM v_listing_latest WHERE listing_id = $2
             )
-        """, images_data, property_id)
+        """, images_data, listing_id)
 
         logger.info(
             "Updated property with MinIO keys",
             extra={
-                "property_id": property_id,
+                "listing_id": listing_id,
                 "minio_key_count": len(minio_keys),
             },
         )
 
     except Exception:
         # Re-raised so the outer scraper service surfaces the failure
-        # via the audit feed (property_scrapes / processed_events).
+        # via the audit feed (listing_scrapes / processed_events).
         # logger.exception attaches the traceback automatically.
         logger.exception(
             "Failed to update database with MinIO keys",
             extra={
-                "property_id": property_id,
+                "listing_id": listing_id,
                 "minio_key_count": len(minio_keys),
             },
         )

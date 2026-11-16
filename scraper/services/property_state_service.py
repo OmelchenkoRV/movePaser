@@ -26,7 +26,7 @@ class PropertyStateService:
         Insert/update discovered URLs using hash-based change detection.
 
         Args:
-            cards: List of (property_id, url, scrape_hash) tuples
+            cards: List of (listing_id, url, scrape_hash) tuples
 
         Returns:
             Dict with counts: inserted, reset, skipped
@@ -45,47 +45,47 @@ class PropertyStateService:
         """
         return await self.manager.get_properties_to_recheck(limit=limit)
 
-    async def claim_property(self, property_id: str) -> bool:
+    async def claim_property(self, listing_id: str) -> bool:
         """
         Atomically claim property for scraping
 
         Args:
-            property_id: Property ID to claim
+            listing_id: Property ID to claim
 
         Returns:
             True if successfully claimed, False if already claimed
         """
-        return await self.manager.claim_property(property_id)
+        return await self.manager.claim_property(listing_id)
 
-    async def mark_completed(self, property_id: str, scrape_hash: str):
+    async def mark_completed(self, listing_id: str, scrape_hash: str):
         """
         Mark property as successfully scraped
 
         Args:
-            property_id: Property ID
+            listing_id: Property ID
             scrape_hash: Content hash
         """
-        await self.manager.mark_completed(property_id, scrape_hash)
+        await self.manager.mark_completed(listing_id, scrape_hash)
 
-    async def mark_completed_removed(self, property_id: str):
+    async def mark_completed_removed(self, listing_id: str):
         """
         Mark removed property as completed
 
         Args:
-            property_id: Property ID
+            listing_id: Property ID
         """
         removed_hash = compute_scrape_hash(0, 'removed')
-        await self.manager.mark_completed(property_id, removed_hash)
+        await self.manager.mark_completed(listing_id, removed_hash)
 
-    async def mark_failed(self, property_id: str, error_message: str):
+    async def mark_failed(self, listing_id: str, error_message: str):
         """
         Mark property scrape as failed
 
         Args:
-            property_id: Property ID
+            listing_id: Property ID
             error_message: Error description
         """
-        await self.manager.mark_failed(property_id, error_message)
+        await self.manager.mark_failed(listing_id, error_message)
 
     async def recover_crashed_scrapes(self, timeout_minutes: int = 30) -> int:
         """

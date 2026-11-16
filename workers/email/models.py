@@ -46,7 +46,7 @@ class Badge(str, Enum):
 class PropertySnapshot:
     """Property snapshot with change detection"""
     snapshot_id: int
-    property_id: str
+    listing_id: str
     url: str
     price: Optional[int]
     bedrooms: Optional[str]

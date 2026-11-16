@@ -5,16 +5,16 @@
 CREATE OR REPLACE VIEW latest_properties_with_full_location AS
 WITH latest_props AS (
     -- Get the most recent snapshot for each property
-    SELECT DISTINCT ON (property_id)
+    SELECT DISTINCT ON (listing_id)
         p.*
-    FROM properties p
-    ORDER BY p.property_id, p.created_at DESC
+    FROM listing_snapshots p
+    ORDER BY p.listing_id, p.created_at DESC
 ),
 property_locations AS (
     -- Get location data by traversing the places hierarchy
     SELECT
         lp.id,
-        lp.property_id,
+        lp.listing_id,
         ps.url,
         lp.price,
         lp.bedrooms,
@@ -68,7 +68,7 @@ property_locations AS (
         s.name as status,
         tt.name as tenure
     FROM latest_props lp
-    LEFT JOIN property_state ps ON lp.property_id = ps.property_id
+    LEFT JOIN listing_state ps ON lp.listing_id = ps.listing_id
     LEFT JOIN addresses a ON lp.address_id = a.id
     LEFT JOIN places place ON a.place_id = place.id
     -- Traverse hierarchy to find parent places
@@ -116,7 +116,7 @@ $$ LANGUAGE plpgsql;
 -- Create a simplified view with just the most important columns
 CREATE OR REPLACE VIEW properties_summary AS
 SELECT
-    property_id,
+    listing_id,
     url,
     price,
     bedrooms,

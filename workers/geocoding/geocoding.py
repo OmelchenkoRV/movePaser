@@ -137,7 +137,7 @@ async def reverse_geocode_single_address(address_id: int) -> bool:
             """
             SELECT a.id, p.latitude, p.longitude, a.place_id, a.building
             FROM addresses a
-            JOIN properties p ON p.address_id = a.id
+            JOIN listing_snapshots p ON p.address_id = a.id
             WHERE a.id = $1
               AND p.latitude IS NOT NULL
               AND p.longitude IS NOT NULL

@@ -43,7 +43,7 @@ class PropertyStateManager:
         difference between the input size and the returned rows.
 
         Args:
-            cards: List of (property_id, url, scrape_hash) tuples
+            cards: List of (listing_id, url, scrape_hash) tuples
 
         Returns:
             Dict with counts: inserted (new), reset (hash changed), skipped (no change)
@@ -51,18 +51,18 @@ class PropertyStateManager:
         if not cards:
             return {'inserted': 0, 'reset': 0, 'skipped': 0}
 
-        property_ids = [c[0] for c in cards]
+        listing_ids = [c[0] for c in cards]
         urls = [c[1] for c in cards]
         hashes = [c[2] for c in cards]
 
         async with self.pool.acquire() as conn:
             rows = await conn.fetch("""
-                INSERT INTO property_state AS ps
-                    (property_id, url, scrape_status, scrape_hash)
-                SELECT property_id, url, 'idle', scrape_hash
+                INSERT INTO listing_state AS ps
+                    (listing_id, url, scrape_status, scrape_hash)
+                SELECT listing_id, url, 'idle', scrape_hash
                 FROM unnest($1::text[], $2::text[], $3::text[])
-                    AS t(property_id, url, scrape_hash)
-                ON CONFLICT (property_id) DO UPDATE
+                    AS t(listing_id, url, scrape_hash)
+                ON CONFLICT (listing_id) DO UPDATE
                     SET url = EXCLUDED.url,
                         scrape_status = 'idle',
                         scrape_hash = EXCLUDED.scrape_hash,
@@ -71,7 +71,7 @@ class PropertyStateManager:
                     WHERE ps.scrape_status = 'completed'
                       AND ps.scrape_hash IS DISTINCT FROM EXCLUDED.scrape_hash
                 RETURNING (xmax = 0) AS was_insert
-            """, property_ids, urls, hashes)
+            """, listing_ids, urls, hashes)
 
         inserted = sum(1 for r in rows if r['was_insert'])
         reset = sum(1 for r in rows if not r['was_insert'])
@@ -85,7 +85,7 @@ class PropertyStateManager:
 
     async def claim_property(
         self,
-        property_id: str
+        listing_id: str
     ) -> Optional[Dict]:
         """
         Atomically claim a property for scraping (crash-safe)
@@ -94,26 +94,26 @@ class PropertyStateManager:
         If property is already pending, returns None.
 
         Args:
-            property_id: Property ID to claim
+            listing_id: Property ID to claim
 
         Returns:
             Property record if claimed, None if already in progress
         """
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow("""
-                UPDATE property_state
+                UPDATE listing_state
                 SET scrape_status = 'pending',
                     last_checked_at = now()
-                WHERE property_id = $1
+                WHERE listing_id = $1
                   AND scrape_status IN ('idle', 'failed')
                 RETURNING *
-            """, property_id)
+            """, listing_id)
 
             return dict(row) if row else None
 
     async def mark_completed(
         self,
-        property_id: str,
+        listing_id: str,
         scrape_hash: Optional[str] = None
     ) -> bool:
         """
@@ -131,26 +131,26 @@ class PropertyStateManager:
         """
         async with self.pool.acquire() as conn:
             result = await conn.execute("""
-                UPDATE property_state
+                UPDATE listing_state
                 SET scrape_status = 'completed',
                     retry_count = 0,
                     last_error = NULL,
                     scrape_hash = $2
-                WHERE property_id = $1
+                WHERE listing_id = $1
                   AND scrape_status = 'pending'
-            """, property_id, scrape_hash)
+            """, listing_id, scrape_hash)
 
             updated = result == "UPDATE 1"
             if not updated:
                 logger.warning(
                     "mark_completed skipped: row not in 'pending' state",
-                    extra={"property_id": property_id, "result": result},
+                    extra={"listing_id": listing_id, "result": result},
                 )
             return updated
 
     async def mark_failed(
         self,
-        property_id: str,
+        listing_id: str,
         error_message: str
     ) -> bool:
         """
@@ -164,19 +164,19 @@ class PropertyStateManager:
         """
         async with self.pool.acquire() as conn:
             result = await conn.execute("""
-                UPDATE property_state
+                UPDATE listing_state
                 SET scrape_status = 'failed',
                     retry_count = retry_count + 1,
                     last_error = $2
-                WHERE property_id = $1
+                WHERE listing_id = $1
                   AND scrape_status = 'pending'
-            """, property_id, error_message)
+            """, listing_id, error_message)
 
             updated = result == "UPDATE 1"
             if not updated:
                 logger.warning(
                     "mark_failed skipped: row not in 'pending' state",
-                    extra={"property_id": property_id, "result": result},
+                    extra={"listing_id": listing_id, "result": result},
                 )
             return updated
 
@@ -198,13 +198,13 @@ class PropertyStateManager:
             max_retries: Skip properties with retry_count >= this value
 
         Returns:
-            List of property records (property_id, url, retry_count, etc.)
+            List of property records (listing_id, url, retry_count, etc.)
         """
         async with self.pool.acquire() as conn:
             rows = await conn.fetch("""
-                SELECT property_id, url, scrape_status, retry_count,
+                SELECT listing_id, url, scrape_status, retry_count,
                        last_checked_at, last_error, scrape_hash
-                FROM property_state
+                FROM listing_state
                 WHERE scrape_status IN ('idle', 'failed')
                   AND retry_count < $2
                 ORDER BY last_checked_at NULLS FIRST, retry_count ASC
@@ -215,13 +215,13 @@ class PropertyStateManager:
 
     async def get_property_state(
         self,
-        property_id: str
+        listing_id: str
     ) -> Optional[Dict]:
         """
         Get current state of a property
 
         Args:
-            property_id: Property ID
+            listing_id: Property ID
 
         Returns:
             Property state record or None if not found
@@ -229,9 +229,9 @@ class PropertyStateManager:
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow("""
                 SELECT *
-                FROM property_state
-                WHERE property_id = $1
-            """, property_id)
+                FROM listing_state
+                WHERE listing_id = $1
+            """, listing_id)
 
             return dict(row) if row else None
 
@@ -259,7 +259,7 @@ class PropertyStateManager:
         """
         async with self.pool.acquire() as conn:
             result = await conn.execute("""
-                UPDATE property_state
+                UPDATE listing_state
                 SET scrape_status = 'failed',
                     last_error = 'Scrape timeout or crash (auto-recovered)'
                 WHERE scrape_status = 'pending'
@@ -294,7 +294,7 @@ class PropertyStateManager:
                     MAX(last_checked_at) as last_activity,
                     COUNT(*) FILTER (WHERE last_checked_at > now() - interval '1 hour') as checked_last_hour,
                     COUNT(*) FILTER (WHERE scrape_hash IS NOT NULL) as with_hash
-                FROM property_state
+                FROM listing_state
             """)
 
             return dict(stats)
@@ -314,8 +314,8 @@ class PropertyStateManager:
         """
         async with self.pool.acquire() as conn:
             rows = await conn.fetch("""
-                SELECT property_id, url, retry_count, last_checked_at, last_error
-                FROM property_state
+                SELECT listing_id, url, retry_count, last_checked_at, last_error
+                FROM listing_state
                 WHERE scrape_status = 'failed'
                 ORDER BY retry_count DESC, last_checked_at DESC
                 LIMIT $1
@@ -338,9 +338,9 @@ class PropertyStateManager:
         """
         async with self.pool.acquire() as conn:
             rows = await conn.fetch("""
-                SELECT property_id, url, last_checked_at,
+                SELECT listing_id, url, last_checked_at,
                        EXTRACT(EPOCH FROM (now() - last_checked_at))/60 as minutes_stuck
-                FROM property_state
+                FROM listing_state
                 WHERE scrape_status = 'pending'
                   AND last_checked_at < now() - make_interval(mins => $1)
                 ORDER BY last_checked_at ASC
@@ -354,25 +354,25 @@ class PropertyStateManager:
 
     async def reset_property(
         self,
-        property_id: str
+        listing_id: str
     ) -> bool:
         """
         Reset a property to idle state (for manual intervention)
 
         Args:
-            property_id: Property ID
+            listing_id: Property ID
 
         Returns:
             True if reset
         """
         async with self.pool.acquire() as conn:
             result = await conn.execute("""
-                UPDATE property_state
+                UPDATE listing_state
                 SET scrape_status = 'idle',
                     retry_count = 0,
                     last_error = NULL
-                WHERE property_id = $1
-            """, property_id)
+                WHERE listing_id = $1
+            """, listing_id)
 
             return result == "UPDATE 1"
 
@@ -392,7 +392,7 @@ class PropertyStateManager:
         async with self.pool.acquire() as conn:
             if max_retry_count is not None:
                 result = await conn.execute("""
-                    UPDATE property_state
+                    UPDATE listing_state
                     SET scrape_status = 'idle',
                         retry_count = 0,
                         last_error = NULL
@@ -401,7 +401,7 @@ class PropertyStateManager:
                 """, max_retry_count)
             else:
                 result = await conn.execute("""
-                    UPDATE property_state
+                    UPDATE listing_state
                     SET scrape_status = 'idle',
                         retry_count = 0,
                         last_error = NULL
@@ -413,21 +413,21 @@ class PropertyStateManager:
 
     async def delete_property(
         self,
-        property_id: str
+        listing_id: str
     ) -> bool:
         """
         Delete a property from tracking
 
         Args:
-            property_id: Property ID
+            listing_id: Property ID
 
         Returns:
             True if deleted
         """
         async with self.pool.acquire() as conn:
             result = await conn.execute("""
-                DELETE FROM property_state
-                WHERE property_id = $1
-            """, property_id)
+                DELETE FROM listing_state
+                WHERE listing_id = $1
+            """, listing_id)
 
             return result == "DELETE 1"

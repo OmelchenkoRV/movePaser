@@ -27,7 +27,7 @@ def _snapshot(**overrides) -> PropertySnapshot:
     """Build a PropertySnapshot with sensible defaults; override anything."""
     defaults = dict(
         snapshot_id=1,
-        property_id="P1",
+        listing_id="P1",
         url="https://www.rightmove.co.uk/properties/P1",
         price=300000,
         bedrooms="3",

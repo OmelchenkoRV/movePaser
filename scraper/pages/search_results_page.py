@@ -68,7 +68,7 @@ class SearchResultsPage(BasePage):
         Extract all property links from current page
 
         Returns:
-            List of tuples: (property_id, full_url)
+            List of tuples: (listing_id, full_url)
         """
         links = await self.query_selector_all(self.PROPERTY_LINKS)
 
@@ -83,9 +83,9 @@ class SearchResultsPage(BasePage):
             full_url = "https://www.rightmove.co.uk" + clean
 
             # Extract property ID
-            property_id = extract_property_id(full_url)
-            if property_id:
-                properties.append((property_id, full_url))
+            listing_id = extract_property_id(full_url)
+            if listing_id:
+                properties.append((listing_id, full_url))
 
         return properties
 
@@ -94,7 +94,7 @@ class SearchResultsPage(BasePage):
         Extract property cards with price and status for hash-based change detection.
 
         Returns:
-            List of tuples: (property_id, url, price, status)
+            List of tuples: (listing_id, url, price, status)
             price is an integer (pence stripped) or None if not found
             status is a string (e.g. 'SOLD STC') or None for normal listings
         """
@@ -112,7 +112,7 @@ class SearchResultsPage(BasePage):
             match = __import__('re').search(r'/properties/(\d+)', href)
             if not match:
                 continue
-            property_id = match.group(1)
+            listing_id = match.group(1)
             full_url = 'https://www.rightmove.co.uk' + href.split('#')[0].split('?')[0]
 
             # Extract price
@@ -136,6 +136,6 @@ class SearchResultsPage(BasePage):
                 if status_text and status_text.strip():
                     status = status_text.strip().upper()
 
-            cards.append((property_id, full_url, price, status))
+            cards.append((listing_id, full_url, price, status))
 
         return cards

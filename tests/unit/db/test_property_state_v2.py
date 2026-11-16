@@ -95,7 +95,7 @@ class TestMarkCompletedGuard:
         skipped = [r for r in caplog.records
                    if "mark_completed skipped" in r.message]
         assert len(skipped) == 1
-        assert skipped[0].property_id == "prop1"
+        assert skipped[0].listing_id == "prop1"
 
 
 class TestMarkFailedGuard:
@@ -123,7 +123,7 @@ class TestMarkFailedGuard:
         skipped = [r for r in caplog.records
                    if "mark_failed skipped" in r.message]
         assert len(skipped) == 1
-        assert skipped[0].property_id == "prop1"
+        assert skipped[0].listing_id == "prop1"
 
 
 # ---------------------------------------------------------------------------
@@ -212,7 +212,7 @@ class TestInsertDiscoveredUrlsBatchWithHash:
 
         sql = " ".join(fetch_calls[0][0].split()).lower()
         assert "from unnest($1::text[], $2::text[], $3::text[])" in sql
-        assert "on conflict (property_id) do update" in sql
+        assert "on conflict (listing_id) do update" in sql
         assert "where ps.scrape_status = 'completed'" in sql
         assert "ps.scrape_hash is distinct from excluded.scrape_hash" in sql
         assert "returning (xmax = 0) as was_insert" in sql

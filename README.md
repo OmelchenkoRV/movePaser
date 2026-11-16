@@ -16,11 +16,11 @@ The system scrapes configurable Rightmove search URLs, normalises property data 
 
 - **Custom task queue on PostgreSQL `LISTEN/NOTIFY`** — no Celery, no Redis. Atomic claim semantics with `FOR UPDATE SKIP LOCKED`, exponential backoff, crash recovery, and a built-in cron-style scheduler. One fewer dependency to operate.
 - **Two-phase hash-based scraping** — Phase 1 discovers URLs and hashes each search-result card; Phase 2 only fetches detail pages whose card hash changed. Cuts detail-page traffic by ~10× and keeps the scraper polite.
-- **Immutable snapshot history** — the `properties` table is append-only. A new row is written only when meaningful fields differ from the latest snapshot, giving a full audit trail of price drops, status changes, and re-listings.
+- **Immutable snapshot history** — the `listing_snapshots` table is append-only. A new row is written only when meaningful fields differ from the latest snapshot, giving a full audit trail of price drops, status changes, and re-listings.
 - **Hierarchical places, recursive-CTE friendly** — county → town → locality → postcode in one self-referential table, backfilled from coordinates via Postcodes.io. Geographic queries are clean.
 - **576 unit tests, PR-gated CI, self-gated deploy** — GitHub Actions runs lint (ruff) + unit + integration on every PR; the production deploy workflow has its own unit-test gate before SSH-deploying via Docker Compose. E2E runs nightly on schedule, not on every PR, to keep Actions minutes under control on the free plan.
 - **Per-property watchdog with restart** — every detail-page scrape is wrapped in an `asyncio.wait_for(..., 120s)`. On timeout, the property is marked failed, the Playwright browser is restarted (the tab is poisoned), and the loop continues with the next property — silent Playwright hangs can't take the whole batch down.
-- **Nightly database housekeeping** — a `cleanup` task type runs at 03:00 against a retention policy in code (`workers/task_handlers.py::RETENTION`). Walks `task_queue`, `property_scrapes`, `processed_events`, `user_notifications`, and `email_batches`; each step runs in its own transaction so one failure doesn't roll back the rest.
+- **Nightly database housekeeping** — a `cleanup` task type runs at 03:00 against a retention policy in code (`workers/task_handlers.py::RETENTION`). Walks `task_queue`, `listing_scrapes`, `processed_events`, `user_notifications`, and `email_batches`; each step runs in its own transaction so one failure doesn't roll back the rest.
 - **Daily freshness audit** — a lightweight HTTP-only `freshness_audit` task runs at 08:00, walks the 100 oldest `completed` properties (skipping already off-the-market ones), parses Rightmove's SSR `__PAGE_MODEL`, and re-queues for Phase 2 anything showing a removal banner or price/status drift vs the latest snapshot. Closes the gap where Phase 1's card-hash check stops seeing a property once it leaves the searchable pages — without this, removed and sold-STC properties stayed frozen at their last-known-good snapshot forever.
 - **Alembic-only schema** — a single consolidated baseline (`alembic/versions/012`) creates the entire current schema idempotently. The old `init_schema()` Python method (~395 lines of CREATE statements) and 16 standalone `db/migrate_*.sql` files were deleted; the dual source of truth caused repeated drift bugs (CREATE INDEX on a table the DB had dropped, etc.). Fresh databases run `alembic stamp 011 && alembic upgrade head`; production runs `alembic upgrade head` on every deploy. One place to look, one place to edit.
 
@@ -81,9 +81,9 @@ Workers subscribe via `LISTEN <channel>`; producers enqueue tasks and `NOTIFY` t
 `db/property_state_v2.py` and `workers/postgres_worker.py`. Tasks are rows; workers claim with:
 
 ```sql
-UPDATE property_state
+UPDATE listing_state
 SET scrape_status = 'pending', last_checked_at = now()
-WHERE property_id = $1
+WHERE listing_id = $1
   AND scrape_status IN ('idle', 'failed')
 RETURNING *;
 ```
@@ -94,7 +94,7 @@ A successful `RETURNING *` is the lock. `LISTEN`/`NOTIFY` wakes idle workers imm
 
 `scraper/services/scraper_service.py`.
 
-**Phase 1** loads each search page, extracts every result card's `(property_id, url, price, status)`, computes a SHA-256 over `{price, status}`, and either inserts a new row in `property_state` or resets an existing row to `idle` *only if* its hash changed:
+**Phase 1** loads each search page, extracts every result card's `(listing_id, url, price, status)`, computes a SHA-256 over `{price, status}`, and either inserts a new row in `listing_state` or resets an existing row to `idle` *only if* its hash changed:
 
 ```python
 scrape_hash = compute_scrape_hash_from_card(price, status)
@@ -105,7 +105,7 @@ scrape_hash = compute_scrape_hash_from_card(price, status)
 
 ### 3. Immutable snapshot history
 
-The `properties` table never UPDATEs property data — every meaningful change is a new row. `has_changes(property_id, new_data)` in `db/database.py` compares against the latest row on the tracked fields:
+The `listing_snapshots` table never UPDATEs listing data — every meaningful change is a new row. `has_changes(listing_id, new_data)` in `db/database.py` compares against the latest row on the tracked fields:
 
 ```
 price | offer_type_id | status_id | reduced_on
@@ -142,7 +142,7 @@ Removed-detection short-circuits to "not removed" the moment any of those say "l
 
 ### 9. Audit-feed parity for non-success scrape outcomes
 
-`scraper/services/scraper_service.py`. Both the per-property watchdog timeout and the Playwright crash-phrase path (`Target crashed`, `Page crashed`, `Target closed`, `Browser closed`) write a `property_scrapes` row in addition to flipping `property_state.scrape_status`. Previously only the success path persisted; *"what failed today?"* SQL returned 0 rows even on days with crashes and timeouts, making post-mortem impossible. With parity, the audit feed groups cleanly by message — `Scrape timeout (>120s) - watchdog` vs `Target crashed` — and the difference between page-side fragility and our timeout policy is visible at a glance.
+`scraper/services/scraper_service.py`. Both the per-property watchdog timeout and the Playwright crash-phrase path (`Target crashed`, `Page crashed`, `Target closed`, `Browser closed`) write a `listing_scrapes` row in addition to flipping `listing_state.scrape_status`. Previously only the success path persisted; *"what failed today?"* SQL returned 0 rows even on days with crashes and timeouts, making post-mortem impossible. With parity, the audit feed groups cleanly by message — `Scrape timeout (>120s) - watchdog` vs `Target crashed` — and the difference between page-side fragility and our timeout policy is visible at a glance.
 
 ### 10. Crash-phrase short-circuit in `extract_property_details`
 
@@ -244,7 +244,13 @@ movePaser/
 │                                    # 015 = claim_next_task() PG function
 │                                    # (the FOR UPDATE SKIP LOCKED claim
 │                                    # contract lives in one place,
-│                                    # introspectable from psql)
+│                                    # introspectable from psql),
+│                                    # 019 = rename to the listing vocabulary
+│                                    # (properties -> listing_snapshots,
+│                                    # property_state -> listing_state,
+│                                    # property_scrapes -> listing_scrapes,
+│                                    # property_id -> listing_id,
+│                                    # v_property_latest -> v_listing_latest)
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner
@@ -290,12 +296,12 @@ Each item below was a real production bug, traced to root cause, fixed, and guar
 
 - **Two parallel implementations of "is removed"** drifted apart. The scraper service called `PropertyDetailPage.is_removed()` *before* `extract_details()`, so a fix to the parser-side check did nothing. Resolution: extract `has_property_details()` into `scraper/utils_pom/page_signals.py` and have both callers use it. The duplication is what allowed the bug.
 - **Email Summary line miscount** vs card badges, because the subject counted by raw `change_type` while badges applied extra logic. Resolution: a single `summarize_badges()` derived from a `primary_badge` property — the subject, body Summary, and card render all read from the same model.
-- **The change-detection short-circuit hid badge transitions**. Phase 2 compared the new content hash to `property_state.scrape_hash`, but Phase 1 *overwrites* that hash with the latest card state — so legitimately "badge appeared, then was removed" sequences could be silently swallowed. Resolution: drop the short-circuit; `has_changes()` against the last snapshot is the only authority.
+- **The change-detection short-circuit hid badge transitions**. Phase 2 compared the new content hash to `listing_state.scrape_hash`, but Phase 1 *overwrites* that hash with the latest card state — so legitimately "badge appeared, then was removed" sequences could be silently swallowed. Resolution: drop the short-circuit; `has_changes()` against the last snapshot is the only authority.
 - **Sidebar widget lozenges misattributed to the main listing**. Two active Reading properties shipped emails badged `SOLD STC` / `UNDER OFFER` because `get_status()` used broad selectors (`span[class*="sold"]`, `*[class*="propertyStatus"]`) and substring keyword matching, both of which matched the "Recently sold & under offer — See similar nearby properties" widget. Resolution: drop the broad selectors, use exact-phrase matching for the canonical status set, and run the lozenge scan inside JS with an ancestor walk that excludes any candidate inside a similar-properties subtree (decision #7).
 - **`NEW HOME` lozenge ordering produced spurious `BACK TO MARKET` emails**. After the scope-aware scan landed, the JS returned the *first* lozenge it found. Listings render `NEW HOME` first and `SOLD STC` second, so the parser recorded `status=NULL`, change-detection saw `previous_status=SOLD STC` → `status=NULL`, and `is_back_to_market` fired. Resolution: return *all* surviving candidates from the JS scan; Python picks the first one whose text matches the canonical status set.
 - **Address cross-town merge ("Lincoln Road" Reading → Stevenage)**. A new Reading listing parsed with a partial postcode (`RG2`) which the parser correctly leaves as `NULL`; the address lookup then fell through to a "single canonical row" fallback in `get_or_create_address` and silently merged the property into the only existing `Lincoln Road` row, which happened to be in Stevenage. Resolution: the fallback now requires the canonical row's `places.name` to appear as a whole token in the new `full_address` before merging. Cross-county merges fail the check and a fresh row is created.
 - **Obfuscated CSS classes rotated mid-deploy and ate the description field**. The four `data-testid` + obfuscated-class selectors for the description block all missed on a freshly-listed property; the email shipped with an empty body. Resolution: add a heading-based JS fallback (`<h3>Description</h3>` then walk siblings for a >80-char text block) and a `__PAGE_MODEL.data` walk for `description`/`text`/`summary` pointers. Selectors first, structural fallbacks second.
-- **Non-success scrape outcomes were invisible to SQL**. Watchdog timeouts only updated `property_state.scrape_status`; the same applied to `Target crashed`. `SELECT * FROM property_scrapes WHERE scrape_status='failed' AND scraped_at > now() - interval '7 days'` returned zero rows on days when both had fired. Resolution: write a `property_scrapes` row from both paths so the audit feed groups cleanly by error category (decision #9).
+- **Non-success scrape outcomes were invisible to SQL**. Watchdog timeouts only updated `listing_state.scrape_status`; the same applied to `Target crashed`. `SELECT * FROM listing_scrapes WHERE scrape_status='failed' AND scraped_at > now() - interval '7 days'` returned zero rows on days when both had fired. Resolution: write a `listing_scrapes` row from both paths so the audit feed groups cleanly by error category (decision #9).
 - **Nightly cleanup blocked by orphaned `task_chains` rows**. The first cleanup run logged `FAILED — task_chains_parent_task_id_fkey ... Key (id)=(312) is still referenced from table "task_chains"`. Tasks that crash before `handle_task_completion()` leak their chain row, and the FK with no `ON DELETE` clause turns them into a permanent block. Resolution: migrate the FK to `ON DELETE CASCADE` (Alembic `004`). Per-step transaction isolation in the handler meant only this one step rolled back; the other five tables purged cleanly.
 - **Removed properties stuck at last-known-good snapshot forever**. The two-phase pipeline only re-scrapes when Phase 1 sees a changed card hash — but Rightmove drops removed listings from search results, so they never trip Phase 1. A SQL audit found 666 "ON SALE in DB" properties with `last_checked_at` >7 days old; a sample of three included two actually-removed and one actually-SOLD STC. Resolution: a separate `freshness_audit` worker that walks the oldest `completed` properties daily via plain HTTP and re-queues anything that drifted (decision #11).
 - **Removed-snapshot card rendered "Location not available"**. `_handle_removed_property` inherited `full_address` but not `address_id`, and `get_or_create_address(building=None, place_id=None, display_address=...)` has an early-out that returns None when both `building` and `place_id` are absent — so the snapshot was written with `address_id=NULL`, the email's `LEFT JOIN addresses` returned NULL, and the template fell through to "Location not available". Resolution: inherit `address_id` directly and let `insert_property()` short-circuit the resolver when a pre-resolved id is in the data dict.
@@ -316,7 +322,7 @@ Each item below was a real production bug, traced to root cause, fixed, and guar
 Honest priorities, given more time:
 
 - **Split `db/database.py`** (now ~870 lines after the init_schema removal and four lookup-table drops, but still ~30 methods on one class) into focused repositories matching the existing `workers/email/` and `workers/geocoding/` patterns. Decision #12 took ~395 lines out by deleting init_schema; the remaining method ladder is the next target. Tests would be cheaper and changes would be lower-risk.
-- **Finish the `print()` → `logger` migration**. In flight: `workers/postgres_worker.py`, `workers/freshness_audit.py`, `scraper/run_v2_pom.py`, `utils/task_deduplication.py`, `db/property_state_v2.py` are already on `python-json-logger` (the structured logs feed Loki/Grafana with `extra={...}` fields like `property_id`, `task_id`, `worker_id`). Ruff in CI enforces `T201` (no new `print()`); the `[tool.ruff.lint.per-file-ignores]` table in `pyproject.toml` lists the 18 files still on legacy prints — that list IS the backlog, deleted entry-by-entry as each file is converted. Once empty, the per-file-ignores table is removed and the codebase is print-free by construction.
+- **Finish the `print()` → `logger` migration**. In flight: `workers/postgres_worker.py`, `workers/freshness_audit.py`, `scraper/run_v2_pom.py`, `utils/task_deduplication.py`, `db/property_state_v2.py` are already on `python-json-logger` (the structured logs feed Loki/Grafana with `extra={...}` fields like `listing_id`, `task_id`, `worker_id`). Ruff in CI enforces `T201` (no new `print()`); the `[tool.ruff.lint.per-file-ignores]` table in `pyproject.toml` lists the 18 files still on legacy prints — that list IS the backlog, deleted entry-by-entry as each file is converted. Once empty, the per-file-ignores table is removed and the codebase is print-free by construction.
 - **Add a small "page version" probe** that diffs scraped DOM signals against a recorded baseline once a day. The freshness audit (decision #11) already detects status/price drift via HTTP; extending it to flag PAGE_MODEL schema changes would catch a Rightmove DOM rename before it triggers a wave of false-positive notifications.
 - **Bot-resilience layer**: when a detail-page scrape returns less data than the scraper saw an hour ago, treat as a transient failure with backoff instead of writing a snapshot. Easier to add now that `has_property_details()` is the single gate.
 - **Proactive cross-town merge audit**. The single-canonical-row fallback in `get_or_create_address` was guarded after the Lincoln Road incident (decision in *Lessons learned*), but historical merges from before the guard still surface one at a time as users notice ("this Reading property shows a Stevenage address"). A weekly job that fetches a sample URL per multi-property `address_id` and compares the rendered address to the stored `display_address` would find them all in one pass.

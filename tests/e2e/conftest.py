@@ -47,12 +47,12 @@ async def clean_test_data(db_connection):
     """Clean up test data before and after E2E tests"""
     # Cleanup before test
     await db_connection.execute(
-        "DELETE FROM properties WHERE property_id LIKE 'e2e_test_%'"
+        "DELETE FROM listing_snapshots WHERE listing_id LIKE 'e2e_test_%'"
     )
 
     yield
 
     # Cleanup after test
     await db_connection.execute(
-        "DELETE FROM properties WHERE property_id LIKE 'e2e_test_%'"
+        "DELETE FROM listing_snapshots WHERE listing_id LIKE 'e2e_test_%'"
     )

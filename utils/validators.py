@@ -15,12 +15,12 @@ class ValidationError(Exception):
     pass
 
 
-def validate_property_id(property_id: Any) -> int:
+def validate_property_id(listing_id: Any) -> int:
     """
     Validate Rightmove property ID
 
     Args:
-        property_id: Raw property ID (int or string)
+        listing_id: Raw property ID (int or string)
 
     Returns:
         Validated property ID as integer
@@ -29,12 +29,12 @@ def validate_property_id(property_id: Any) -> int:
         ValidationError: If property ID is invalid
     """
     try:
-        pid = int(property_id)
+        pid = int(listing_id)
         if pid <= 0 or pid > 999_999_999:
             raise ValidationError(f"Property ID out of range: {pid}")
         return pid
     except (ValueError, TypeError):
-        raise ValidationError(f"Invalid property ID: {property_id}")
+        raise ValidationError(f"Invalid property ID: {listing_id}")
 
 
 def validate_price(price: Any) -> Optional[int]:

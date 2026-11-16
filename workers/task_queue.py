@@ -404,15 +404,15 @@ async def trigger_email(minutes: int = 1440, priority: int = 5) -> int:
     return await enqueue_task('email', {'minutes': minutes}, priority=priority)
 
 
-async def trigger_image_download(property_id: str, image_urls: List[str], priority: int = 0) -> int:
+async def trigger_image_download(listing_id: str, image_urls: List[str], priority: int = 0) -> int:
     """
     Trigger image download task
 
     Replaces: from workers.image_tasks import download_property_images;
-              download_property_images.delay(property_id, image_urls)
+              download_property_images.delay(listing_id, image_urls)
 
     Args:
-        property_id: Property ID
+        listing_id: Property ID
         image_urls: List of image URLs to download
         priority: Task priority (default 0)
 
@@ -421,6 +421,6 @@ async def trigger_image_download(property_id: str, image_urls: List[str], priori
     """
     return await enqueue_task(
         'image',
-        {'property_id': property_id, 'image_urls': image_urls},
+        {'listing_id': listing_id, 'image_urls': image_urls},
         priority=priority
     )

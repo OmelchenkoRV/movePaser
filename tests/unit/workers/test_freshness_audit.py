@@ -136,7 +136,7 @@ class TestExtractPriceAndStatus:
 def _signal(**kwargs):
     """Build a FreshnessSignal with sensible defaults."""
     defaults = dict(
-        property_id="P1",
+        listing_id="P1",
         http_status=200,
         removed=False,
         current_price=None,
@@ -149,7 +149,7 @@ def _signal(**kwargs):
 
 def _candidate(**kwargs):
     base = dict(
-        property_id="P1",
+        listing_id="P1",
         latest_price=300000,
         latest_status_name=None,  # i.e. on-sale, no badge
         last_checked_at=None,
@@ -275,7 +275,7 @@ class TestDecideAndApply:
 
         sqls = _executed_sqls(conn)
         assert any("last_checked_at = now()" in s for s in sqls)
-        # The bump took the property_id as its parameter.
+        # The bump took the listing_id as its parameter.
         bump_call = conn.execute.await_args_list[0]
         assert bump_call.args[1] == "P1"
 
@@ -411,7 +411,7 @@ class TestFetchCandidatesExcludesRemoved:
     """Regression guard: fetch_candidates must NOT pull already-removed
     properties into the audit batch.
 
-    Removal is terminal under the same property_id - Rightmove gives
+    Removal is terminal under the same listing_id - Rightmove gives
     re-listings new ids. Including removed properties burns audit
     capacity (and one Rightmove HTTP request each) on confirming
     something we already know.
@@ -428,7 +428,7 @@ class TestFetchCandidatesExcludesRemoved:
             "properties; expected 'off the market' filter in the query"
         )
         # Specifically the LOWER comparison form we use. After the
-        # v_property_latest refactor the filter is on the joined
+        # v_listing_latest refactor the filter is on the joined
         # statuses.name (aliased s), not on a subquery-aliased column.
         assert "lower(s.name)" in source.lower(), (
             "fetch_candidates must use case-insensitive comparison "
@@ -449,8 +449,8 @@ class TestFetchCandidatesExcludesRemoved:
         # The filter must be in the WHERE clause that runs in production.
         normalised = " ".join(sql.split()).lower()
         assert "lower(s.name) <> 'off the market'" in normalised
-        # The query must read from the v_property_latest view (Alembic
+        # The query must read from the v_listing_latest view (Alembic
         # 014) rather than re-inlining the DISTINCT ON.
-        assert "from v_property_latest" in normalised
+        assert "from v_listing_latest" in normalised
         # And it must still be ordered by last_checked_at NULLS first.
         assert "last_checked_at nulls first" in normalised

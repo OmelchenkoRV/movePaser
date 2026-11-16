@@ -8,7 +8,7 @@ from scraper.extractors.common import is_crash
 logger = logging.getLogger(__name__)
 
 
-async def extract_coordinates(page, property_id) -> dict:
+async def extract_coordinates(page, listing_id) -> dict:
     """Extract latitude and longitude from window.__PAGE_MODEL packed data structure"""
     try:
         coords_script = """
@@ -54,7 +54,7 @@ async def extract_coordinates(page, property_id) -> dict:
             logger.debug(
                 "Coordinates found",
                 extra={
-                    "property_id": property_id,
+                    "listing_id": listing_id,
                     "lat": latitude,
                     "lon": longitude,
                 },
@@ -66,7 +66,7 @@ async def extract_coordinates(page, property_id) -> dict:
         else:
             logger.debug(
                 "Coordinates not found in __PAGE_MODEL or PAGE_MODEL",
-                extra={"property_id": property_id},
+                extra={"listing_id": listing_id},
             )
             return {"latitude": None, "longitude": None}
 
@@ -75,7 +75,7 @@ async def extract_coordinates(page, property_id) -> dict:
             raise
         logger.warning(
             "Failed to extract coordinates",
-            extra={"property_id": property_id},
+            extra={"listing_id": listing_id},
             exc_info=True,
         )
         return {"latitude": None, "longitude": None}

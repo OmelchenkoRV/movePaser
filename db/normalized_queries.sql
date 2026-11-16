@@ -8,9 +8,9 @@
 SELECT * FROM towns ORDER BY name;
 
 -- Count properties per town
-SELECT t.name, COUNT(DISTINCT p.property_id) as property_count
+SELECT t.name, COUNT(DISTINCT p.listing_id) as property_count
 FROM towns t
-LEFT JOIN properties p ON t.id = p.town_id
+LEFT JOIN listing_snapshots p ON t.id = p.town_id
 GROUP BY t.id, t.name
 ORDER BY property_count DESC;
 
@@ -19,8 +19,8 @@ ORDER BY property_count DESC;
 -- ========================================
 
 -- View latest snapshot for all properties with town name
-SELECT DISTINCT ON (p.property_id)
-    p.property_id,
+SELECT DISTINCT ON (p.listing_id)
+    p.listing_id,
     t.name as town,
     p.address_line1,
     p.address_line2,
@@ -30,9 +30,9 @@ SELECT DISTINCT ON (p.property_id)
     p.bedrooms,
     p.property_type,
     p.created_at
-FROM properties p
+FROM listing_snapshots p
 LEFT JOIN towns t ON p.town_id = t.id
-ORDER BY p.property_id, p.created_at DESC;
+ORDER BY p.listing_id, p.created_at DESC;
 
 -- ========================================
 -- SEARCH BY TOWN
@@ -40,11 +40,11 @@ ORDER BY p.property_id, p.created_at DESC;
 
 -- Get all properties in a specific town (latest snapshots)
 WITH latest AS (
-    SELECT DISTINCT ON (property_id) *
-    FROM properties
-    ORDER BY property_id, created_at DESC
+    SELECT DISTINCT ON (listing_id) *
+    FROM listing_snapshots
+    ORDER BY listing_id, created_at DESC
 )
-SELECT l.property_id, l.full_address, l.price, l.status, t.name as town
+SELECT l.listing_id, l.full_address, l.price, l.status, t.name as town
 FROM latest l
 JOIN towns t ON l.town_id = t.id
 WHERE t.name = 'Epsom'
@@ -57,9 +57,9 @@ ORDER BY l.price;
 -- Properties by postcode
 SELECT postcode, COUNT(*) as count
 FROM (
-    SELECT DISTINCT ON (property_id) property_id, postcode
-    FROM properties
-    ORDER BY property_id, created_at DESC
+    SELECT DISTINCT ON (listing_id) listing_id, postcode
+    FROM listing_snapshots
+    ORDER BY listing_id, created_at DESC
 ) latest
 WHERE postcode IS NOT NULL
 GROUP BY postcode
@@ -67,15 +67,15 @@ ORDER BY count DESC;
 
 -- View address components
 SELECT
-    property_id,
+    listing_id,
     address_line1,
     address_line2,
     postcode,
     full_address
 FROM (
-    SELECT DISTINCT ON (property_id) *
-    FROM properties
-    ORDER BY property_id, created_at DESC
+    SELECT DISTINCT ON (listing_id) *
+    FROM listing_snapshots
+    ORDER BY listing_id, created_at DESC
 ) latest
 LIMIT 10;
 
@@ -85,10 +85,10 @@ LIMIT 10;
 
 -- Average price per town (latest snapshots only)
 WITH latest AS (
-    SELECT DISTINCT ON (property_id) *
-    FROM properties
+    SELECT DISTINCT ON (listing_id) *
+    FROM listing_snapshots
     WHERE price IS NOT NULL
-    ORDER BY property_id, created_at DESC
+    ORDER BY listing_id, created_at DESC
 )
 SELECT
     t.name as town,
@@ -107,28 +107,28 @@ ORDER BY avg_price DESC;
 
 -- View price changes for properties in a specific town
 SELECT
-    p.property_id,
+    p.listing_id,
     p.full_address,
     p.price,
     p.status,
     p.created_at,
     t.name as town
-FROM properties p
+FROM listing_snapshots p
 JOIN towns t ON p.town_id = t.id
 WHERE t.name = 'Epsom'
-ORDER BY p.property_id, p.created_at DESC;
+ORDER BY p.listing_id, p.created_at DESC;
 
 -- Properties with price changes in a specific town
 SELECT
-    p.property_id,
+    p.listing_id,
     t.name as town,
     COUNT(DISTINCT p.price) as price_changes,
     MIN(p.price) as lowest_price,
     MAX(p.price) as highest_price
-FROM properties p
+FROM listing_snapshots p
 JOIN towns t ON p.town_id = t.id
 WHERE t.name = 'Epsom' AND p.price IS NOT NULL
-GROUP BY p.property_id, t.name
+GROUP BY p.listing_id, t.name
 HAVING COUNT(DISTINCT p.price) > 1
 ORDER BY price_changes DESC;
 
@@ -138,12 +138,12 @@ ORDER BY price_changes DESC;
 
 -- Comprehensive property report with town
 WITH latest AS (
-    SELECT DISTINCT ON (property_id) *
-    FROM properties
-    ORDER BY property_id, created_at DESC
+    SELECT DISTINCT ON (listing_id) *
+    FROM listing_snapshots
+    ORDER BY listing_id, created_at DESC
 )
 SELECT
-    l.property_id,
+    l.listing_id,
     t.name as town,
     l.address_line1 as street,
     l.postcode,
@@ -163,28 +163,28 @@ ORDER BY t.name, l.price;
 
 -- View all properties with coordinates
 SELECT
-    property_id,
+    listing_id,
     full_address,
     latitude,
     longitude,
     price
 FROM (
-    SELECT DISTINCT ON (property_id) *
-    FROM properties
-    ORDER BY property_id, created_at DESC
+    SELECT DISTINCT ON (listing_id) *
+    FROM listing_snapshots
+    ORDER BY listing_id, created_at DESC
 ) latest
 WHERE latitude IS NOT NULL AND longitude IS NOT NULL;
 
 -- Find properties near a specific location (within ~1km)
 -- Example: Find properties near latitude 51.72749, longitude 0.45546
 WITH latest AS (
-    SELECT DISTINCT ON (property_id) *
-    FROM properties
+    SELECT DISTINCT ON (listing_id) *
+    FROM listing_snapshots
     WHERE latitude IS NOT NULL AND longitude IS NOT NULL
-    ORDER BY property_id, created_at DESC
+    ORDER BY listing_id, created_at DESC
 )
 SELECT
-    property_id,
+    listing_id,
     full_address,
     price,
     latitude,
@@ -205,10 +205,10 @@ SELECT
     COUNT(*) as property_count,
     ROUND(AVG(price)) as avg_price
 FROM (
-    SELECT DISTINCT ON (property_id) *
-    FROM properties
+    SELECT DISTINCT ON (listing_id) *
+    FROM listing_snapshots
     WHERE latitude IS NOT NULL AND longitude IS NOT NULL AND price IS NOT NULL
-    ORDER BY property_id, created_at DESC
+    ORDER BY listing_id, created_at DESC
 ) latest
 GROUP BY lat_area, lon_area
 HAVING COUNT(*) > 1
@@ -217,17 +217,17 @@ ORDER BY property_count DESC;
 -- Export coordinates for mapping (CSV format)
 -- Copy this result to create a CSV for Google Maps or other mapping tools
 SELECT
-    property_id,
+    listing_id,
     full_address,
     price,
     latitude,
     longitude,
     status
 FROM (
-    SELECT DISTINCT ON (property_id) *
-    FROM properties
+    SELECT DISTINCT ON (listing_id) *
+    FROM listing_snapshots
     WHERE latitude IS NOT NULL AND longitude IS NOT NULL
-    ORDER BY property_id, created_at DESC
+    ORDER BY listing_id, created_at DESC
 ) latest
 ORDER BY price;
 
@@ -236,7 +236,7 @@ ORDER BY price;
 -- ========================================
 
 -- Delete all properties from a specific town
--- DELETE FROM properties WHERE town_id = (SELECT id FROM towns WHERE name = 'Epsom');
+-- DELETE FROM listing_snapshots WHERE town_id = (SELECT id FROM towns WHERE name = 'Epsom');
 
 -- Delete a town (will also delete associated properties due to CASCADE)
 -- DELETE FROM towns WHERE name = 'Unknown';

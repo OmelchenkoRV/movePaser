@@ -504,27 +504,27 @@ class TestImageHandler:
     async def test_returns_success_status(self):
         with patch("workers.image_tasks.download_property_images",
                    return_value={"images_saved": 3}):
-            result = await image_handler({"property_id": "abc", "image_urls": ["u1", "u2"]})
+            result = await image_handler({"listing_id": "abc", "image_urls": ["u1", "u2"]})
 
         assert result["status"] == "success"
 
-    async def test_returns_property_id(self):
+    async def test_returns_listing_id(self):
         with patch("workers.image_tasks.download_property_images",
                    return_value={"images_saved": 2}):
-            result = await image_handler({"property_id": "prop_42", "image_urls": []})
+            result = await image_handler({"listing_id": "prop_42", "image_urls": []})
 
-        assert result["property_id"] == "prop_42"
+        assert result["listing_id"] == "prop_42"
 
     async def test_returns_images_saved_count(self):
         with patch("workers.image_tasks.download_property_images",
                    return_value={"images_saved": 7}):
-            result = await image_handler({"property_id": "x", "image_urls": ["a"] * 7})
+            result = await image_handler({"listing_id": "x", "image_urls": ["a"] * 7})
 
         assert result["images_saved"] == 7
 
     async def test_images_saved_zero_when_result_not_dict(self):
         with patch("workers.image_tasks.download_property_images", return_value=None):
-            result = await image_handler({"property_id": "x", "image_urls": []})
+            result = await image_handler({"listing_id": "x", "image_urls": []})
 
         assert result["images_saved"] == 0
 
@@ -532,7 +532,7 @@ class TestImageHandler:
         with patch("workers.image_tasks.download_property_images", return_value={}), \
              patch("workers.scheduler.handle_task_completion",
                    new_callable=AsyncMock) as mock_chain:
-            await image_handler({"property_id": "x", "image_urls": []}, task_id=99)
+            await image_handler({"listing_id": "x", "image_urls": []}, task_id=99)
 
         mock_chain.assert_awaited_once_with(99)
 
@@ -540,12 +540,12 @@ class TestImageHandler:
         with patch("workers.image_tasks.download_property_images",
                    side_effect=IOError("minio unreachable")):
             with pytest.raises(IOError, match="minio unreachable"):
-                await image_handler({"property_id": "x", "image_urls": ["u"]})
+                await image_handler({"listing_id": "x", "image_urls": ["u"]})
 
     async def test_empty_image_urls_handled(self):
         with patch("workers.image_tasks.download_property_images",
                    return_value={"images_saved": 0}):
-            result = await image_handler({"property_id": "x", "image_urls": []})
+            result = await image_handler({"listing_id": "x", "image_urls": []})
 
         assert result["status"] == "success"
         assert result["images_saved"] == 0

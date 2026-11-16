@@ -6,7 +6,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-async def extract_images(page, property_id) -> dict:
+async def extract_images(page, listing_id) -> dict:
     """Collect full-size image URLs; returns {'count': n, 'full': [urls]}."""
     full_images = []
 
@@ -16,7 +16,7 @@ async def extract_images(page, property_id) -> dict:
     logger.debug(
         "Image meta tags discovered",
         extra={
-            "property_id": property_id,
+            "listing_id": listing_id,
             "meta_count": len(meta_elements),
         },
     )
@@ -29,7 +29,7 @@ async def extract_images(page, property_id) -> dict:
         logger.debug(
             "Image meta URL",
             extra={
-                "property_id": property_id,
+                "listing_id": listing_id,
                 "image_url": url,
             },
         )
@@ -44,7 +44,7 @@ async def extract_images(page, property_id) -> dict:
     logger.debug(
         "Image batch captured",
         extra={
-            "property_id": property_id,
+            "listing_id": listing_id,
             "captured_count": len(full_images),
         },
     )

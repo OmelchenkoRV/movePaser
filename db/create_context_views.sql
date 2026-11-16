@@ -6,7 +6,7 @@
 DROP VIEW IF EXISTS properties_summary CASCADE;
 CREATE OR REPLACE VIEW properties_summary_canonical AS
 SELECT
-    property_id,
+    listing_id,
     url,
     price,
     bedrooms,
@@ -34,15 +34,15 @@ ORDER BY created_at DESC;
 -- This view applies market_search context transformations
 CREATE OR REPLACE VIEW properties_summary_market AS
 WITH latest_props AS (
-    SELECT DISTINCT ON (property_id)
+    SELECT DISTINCT ON (listing_id)
         p.*
-    FROM properties p
-    ORDER BY p.property_id, p.created_at DESC
+    FROM listing_snapshots p
+    ORDER BY p.listing_id, p.created_at DESC
 ),
 property_locations AS (
     SELECT
         lp.id,
-        lp.property_id,
+        lp.listing_id,
         ps.url,
         lp.price,
         lp.bedrooms,
@@ -96,7 +96,7 @@ property_locations AS (
         s.name as status,
         tt.name as tenure
     FROM latest_props lp
-    LEFT JOIN property_state ps ON lp.property_id = ps.property_id
+    LEFT JOIN listing_state ps ON lp.listing_id = ps.listing_id
     LEFT JOIN addresses a ON lp.address_id = a.id
     LEFT JOIN places place ON a.place_id = place.id
     -- Traverse hierarchy to find parent places
@@ -143,7 +143,7 @@ property_with_transitions AS (
     ) AS county_resolved
 )
 SELECT
-    property_id,
+    listing_id,
     url,
     price,
     bedrooms,
@@ -176,7 +176,7 @@ SELECT * FROM properties_summary_market;
 DROP FUNCTION IF EXISTS get_properties_by_town(TEXT);
 CREATE OR REPLACE FUNCTION get_properties_by_town(town_name TEXT)
 RETURNS TABLE (
-    property_id VARCHAR,
+    listing_id VARCHAR,
     url VARCHAR,
     price INTEGER,
     bedrooms INTEGER,
@@ -201,7 +201,7 @@ RETURNS TABLE (
 BEGIN
     RETURN QUERY
     SELECT
-        psm.property_id,
+        psm.listing_id,
         psm.url,
         psm.price,
         psm.bedrooms,

@@ -42,34 +42,34 @@ async def extract_property_details(page, url):
     # called by ScraperService before extract_details(). If we got here,
     # the page is a live listing - just extract.
 
-    property_id = url.split("/properties/")[1].split("/")[0]
+    listing_id = url.split("/properties/")[1].split("/")[0]
 
     # status / status_extraction_failed are initialized here (and
     # reassigned after extract_status below) so the dict key order
     # matches the pre-split monolith exactly.
     data = {
         "url": url,
-        "property_id": property_id,
+        "listing_id": listing_id,
         "timestamp": datetime.utcnow(),  # Keep as datetime object, not string
         "removed": False,
         "status": None,
         "status_extraction_failed": False
     }
 
-    data.update(await extract_price(page, property_id))
-    data["price_qualifier"] = await extract_price_qualifier(page, property_id)
-    data.update(await extract_address(page, property_id))
-    data["coordinates"] = await extract_coordinates(page, property_id)
-    data["bedrooms"] = await extract_bedrooms(page, property_id)
-    data["property_type"] = await extract_property_type(page, property_id)
-    data["description"] = await extract_description(page, property_id)
-    data["status"], data["status_extraction_failed"] = await extract_status(page, property_id)
-    data["bathrooms"] = await extract_bathrooms(page, property_id)
-    data["added_on"] = await extract_added_on(page, property_id)
-    data["reduced_on"] = await extract_reduced_on(page, property_id)
-    data["size"] = await extract_size(page, property_id)
-    data["tenure"] = await extract_tenure(page, property_id)
-    data["council_tax_band"] = await extract_council_tax_band(page, property_id)
-    data["images"] = await extract_images(page, property_id)
+    data.update(await extract_price(page, listing_id))
+    data["price_qualifier"] = await extract_price_qualifier(page, listing_id)
+    data.update(await extract_address(page, listing_id))
+    data["coordinates"] = await extract_coordinates(page, listing_id)
+    data["bedrooms"] = await extract_bedrooms(page, listing_id)
+    data["property_type"] = await extract_property_type(page, listing_id)
+    data["description"] = await extract_description(page, listing_id)
+    data["status"], data["status_extraction_failed"] = await extract_status(page, listing_id)
+    data["bathrooms"] = await extract_bathrooms(page, listing_id)
+    data["added_on"] = await extract_added_on(page, listing_id)
+    data["reduced_on"] = await extract_reduced_on(page, listing_id)
+    data["size"] = await extract_size(page, listing_id)
+    data["tenure"] = await extract_tenure(page, listing_id)
+    data["council_tax_band"] = await extract_council_tax_band(page, listing_id)
+    data["images"] = await extract_images(page, listing_id)
 
     return data

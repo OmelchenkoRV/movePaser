@@ -42,8 +42,8 @@ class PropertyRepository:
         rows = await self.conn.fetch("""
             SELECT
                 p.id as snapshot_id,
-                p.property_id,
-                'https://www.rightmove.co.uk/properties/' || p.property_id as url,
+                p.listing_id,
+                'https://www.rightmove.co.uk/properties/' || p.listing_id as url,
                 p.price,
                 p.bedrooms,
                 p.created_at,
@@ -66,7 +66,7 @@ class PropertyRepository:
                     WHEN prev.status_id IS DISTINCT FROM p.status_id THEN 'status_change'
                     ELSE 'other_change'
                 END as change_type
-            FROM properties p
+            FROM listing_snapshots p
             LEFT JOIN property_types pt ON p.property_type_id = pt.id
             LEFT JOIN offer_types ot ON p.offer_type_id = ot.id
             LEFT JOIN statuses st ON p.status_id = st.id
@@ -75,8 +75,8 @@ class PropertyRepository:
             -- Get previous snapshot for this property
             LEFT JOIN LATERAL (
                 SELECT id, price, status_id
-                FROM properties
-                WHERE property_id = p.property_id
+                FROM listing_snapshots
+                WHERE listing_id = p.listing_id
                   AND created_at < p.created_at
                 ORDER BY created_at DESC
                 LIMIT 1
@@ -85,7 +85,7 @@ class PropertyRepository:
 
             -- Check if user was already notified
             LEFT JOIN user_notifications un
-              ON un.property_snapshot_id = p.id
+              ON un.listing_snapshot_id = p.id
               AND un.user_id = $1
 
             WHERE un.user_id IS NULL  -- Not yet notified
@@ -188,11 +188,11 @@ class NotificationRepository:
         for snapshot_id in snapshot_ids:
             await self.conn.execute("""
                 INSERT INTO user_notifications (
-                    user_id, property_snapshot_id,
+                    user_id, listing_snapshot_id,
                     delivery_status, email_batch_id
                 )
                 VALUES ($1, $2, 'sent', $3)
-                ON CONFLICT (user_id, property_snapshot_id) DO NOTHING
+                ON CONFLICT (user_id, listing_snapshot_id) DO NOTHING
             """, user_id, snapshot_id, batch_id)
 
         return batch_id

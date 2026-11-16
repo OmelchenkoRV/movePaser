@@ -57,8 +57,8 @@ COMMENT ON VIEW v_addresses_full IS 'Complete addresses with flattened geographi
 
 -- View: Latest property snapshot with full address
 CREATE OR REPLACE VIEW v_properties_latest AS
-SELECT DISTINCT ON (p.property_id)
-    p.property_id,
+SELECT DISTINCT ON (p.listing_id)
+    p.listing_id,
     p.url,
     p.price,
     p.bedrooms,
@@ -75,10 +75,10 @@ SELECT DISTINCT ON (p.property_id)
     af.locality,
     af.town,
     af.county
-FROM properties p
+FROM listing_snapshots p
 LEFT JOIN addresses a ON p.address_id = a.id
 LEFT JOIN v_addresses_full af ON a.id = af.address_id
-ORDER BY p.property_id, p.created_at DESC;
+ORDER BY p.listing_id, p.created_at DESC;
 
 COMMENT ON VIEW v_properties_latest IS 'Latest snapshot of each property with complete address information';
 
@@ -200,7 +200,7 @@ CREATE OR REPLACE FUNCTION get_properties_in_place(
     place_type TEXT DEFAULT NULL
 )
 RETURNS TABLE(
-    property_id VARCHAR(50),
+    listing_id VARCHAR(50),
     price BIGINT,
     address TEXT,
     postcode TEXT,
@@ -219,19 +219,19 @@ BEGIN
     descendant_places AS (
         SELECT descendant_id as id FROM target_place, get_descendant_places(target_place.id)
     )
-    SELECT DISTINCT ON (p.property_id)
-        p.property_id,
+    SELECT DISTINCT ON (p.listing_id)
+        p.listing_id,
         p.price,
         af.display_address,
         af.postcode,
         af.locality,
         af.town,
         af.county
-    FROM properties p
+    FROM listing_snapshots p
     INNER JOIN addresses a ON p.address_id = a.id
     LEFT JOIN v_addresses_full af ON a.id = af.address_id
     WHERE a.place_id IN (SELECT id FROM descendant_places)
-    ORDER BY p.property_id, p.created_at DESC;
+    ORDER BY p.listing_id, p.created_at DESC;
 END;
 $$ LANGUAGE plpgsql;
 
@@ -260,7 +260,7 @@ WHERE p.id IN (SELECT descendant_id FROM get_descendant_places(
 
 -- Example 5: Get latest properties with full addresses
 SELECT
-    property_id,
+    listing_id,
     price,
     display_address,
     locality || ', ' || town || ', ' || county as full_location,
@@ -290,11 +290,11 @@ ORDER BY path;
 
 -- Example 8: Find all properties with same postcode
 SELECT
-    p.property_id,
+    p.listing_id,
     p.price,
     af.display_address,
     af.postcode
-FROM properties p
+FROM listing_snapshots p
 INNER JOIN addresses a ON p.address_id = a.id
 INNER JOIN v_addresses_full af ON a.id = af.address_id
 WHERE af.postcode = 'CM3 1NZ'
@@ -312,7 +312,7 @@ ORDER BY p.created_at DESC;
 -- CREATE INDEX idx_addresses_place_id ON addresses(place_id);
 -- CREATE INDEX idx_addresses_postcode_id ON addresses(postcode_id);
 -- CREATE INDEX idx_postcodes_postcode ON postcodes(postcode);
--- CREATE INDEX idx_properties_address_id ON properties(address_id);
+-- CREATE INDEX idx_properties_address_id ON listing_snapshots(address_id);
 
 -- ============================================================================
 -- STATISTICS
@@ -322,7 +322,7 @@ ORDER BY p.created_at DESC;
 ANALYZE places;
 ANALYZE postcodes;
 ANALYZE addresses;
-ANALYZE properties;
+ANALYZE listing_snapshots;
 
 -- Show table sizes
 SELECT

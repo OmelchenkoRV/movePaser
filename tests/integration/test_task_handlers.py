@@ -375,7 +375,7 @@ class TestImageHandlerIntegration:
         with patch("workers.image_tasks.download_property_images",
                    return_value={"images_saved": 2}):
             result = await image_handler({
-                "property_id": "integration_test_prop",
+                "listing_id": "integration_test_prop",
                 "image_urls": ["http://example.com/img1.jpg"],
             })
 
@@ -386,7 +386,7 @@ class TestImageHandlerIntegration:
         with patch("workers.image_tasks.download_property_images",
                    return_value={"images_saved": 0}):
             result = await image_handler({
-                "property_id": "integration_test_prop",
+                "listing_id": "integration_test_prop",
                 "image_urls": [],
             })
 

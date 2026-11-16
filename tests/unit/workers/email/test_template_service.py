@@ -21,7 +21,7 @@ def _snapshot(change_type=ChangeType.NEW, price=300000, previous_price=None,
                previous_status=None, snapshot_id=1):
     return PropertySnapshot(
         snapshot_id=snapshot_id,
-        property_id=str(snapshot_id),
+        listing_id=str(snapshot_id),
         url=f"https://rightmove.co.uk/properties/{snapshot_id}",
         price=price,
         bedrooms="3",
@@ -127,7 +127,7 @@ class TestRenderPropertyUpdatesEmail:
         )
         assert "Bob" in html
 
-    def test_contains_property_id(self, svc):
+    def test_contains_listing_id(self, svc):
         html = svc.render_property_updates_email(
             recipient_name="Alice",
             snapshots=[_snapshot(snapshot_id=99999)],
@@ -187,7 +187,7 @@ class TestRenderPriceAlertEmail:
 
     def test_returns_non_empty_html(self, svc):
         html = svc.render_price_alert_email(
-            property_id="123",
+            listing_id="123",
             old_price=450000,
             new_price=420000,
             property_data=self._property_data(),
@@ -195,9 +195,9 @@ class TestRenderPriceAlertEmail:
         )
         assert len(html) > 500
 
-    def test_contains_property_id(self, svc):
+    def test_contains_listing_id(self, svc):
         html = svc.render_price_alert_email(
-            property_id="123456",
+            listing_id="123456",
             old_price=450000,
             new_price=420000,
             property_data=self._property_data(),
@@ -206,7 +206,7 @@ class TestRenderPriceAlertEmail:
 
     def test_price_decreased_direction(self, svc):
         html = svc.render_price_alert_email(
-            property_id="1",
+            listing_id="1",
             old_price=450000,
             new_price=420000,
             property_data=self._property_data(),
@@ -215,7 +215,7 @@ class TestRenderPriceAlertEmail:
 
     def test_price_increased_direction(self, svc):
         html = svc.render_price_alert_email(
-            property_id="1",
+            listing_id="1",
             old_price=400000,
             new_price=430000,
             property_data=self._property_data(),
@@ -224,7 +224,7 @@ class TestRenderPriceAlertEmail:
 
     def test_generated_at_defaults_when_none(self, svc):
         html = svc.render_price_alert_email(
-            property_id="1",
+            listing_id="1",
             old_price=400000,
             new_price=380000,
             property_data=self._property_data(),

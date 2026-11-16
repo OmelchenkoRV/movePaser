@@ -25,7 +25,7 @@ pytestmark = [
 ]
 
 
-@pytest.mark.skip(reason="PropertyRepository.get_unsent_snapshots_for_user() tries to SELECT url column which doesn't exist in properties table")
+@pytest.mark.skip(reason="PropertyRepository.get_unsent_snapshots_for_user() tries to SELECT url column which doesn't exist in listing_snapshots table")
 @pytest.mark.asyncio
 async def test_new_property_notification_workflow(db_connection, email_test_data):
     """
@@ -52,7 +52,7 @@ async def test_price_reduction_notification_workflow(db_connection):
     Create Property → Reduce Price → Detect → Format → Verify
     """
     # Create test property with price reduction
-    property_id = "e2e_test_456"  # Shorter ID to avoid varchar limits
+    listing_id = "e2e_test_456"  # Shorter ID to avoid varchar limits
 
     try:
         # Get required lookup IDs - skip test if not available
@@ -81,8 +81,8 @@ async def test_price_reduction_notification_workflow(db_connection):
         # Step 1: Insert property with old price
         old_snapshot_id = await db_connection.fetchval(
             """
-            INSERT INTO properties (
-                property_id, url, price, bedrooms, property_type_id, offer_type_id,
+            INSERT INTO listing_snapshots (
+                listing_id, url, price, bedrooms, property_type_id, offer_type_id,
                 status_id, address_id, description, added_on, created_at
             )
             VALUES (
@@ -90,8 +90,8 @@ async def test_price_reduction_notification_workflow(db_connection):
             )
             RETURNING id
             """,
-            property_id,
-            f"https://www.rightmove.co.uk/properties/{property_id}",
+            listing_id,
+            f"https://www.rightmove.co.uk/properties/{listing_id}",
             500000,
             '4',
             property_type_id,
@@ -106,8 +106,8 @@ async def test_price_reduction_notification_workflow(db_connection):
         # Step 2: Insert new snapshot with reduced price
         new_snapshot_id = await db_connection.fetchval(
             """
-            INSERT INTO properties (
-                property_id, url, price, bedrooms, property_type_id, offer_type_id,
+            INSERT INTO listing_snapshots (
+                listing_id, url, price, bedrooms, property_type_id, offer_type_id,
                 status_id, address_id, description, added_on, reduced_on, created_at
             )
             VALUES (
@@ -115,8 +115,8 @@ async def test_price_reduction_notification_workflow(db_connection):
             )
             RETURNING id
             """,
-            property_id,
-            f"https://www.rightmove.co.uk/properties/{property_id}",
+            listing_id,
+            f"https://www.rightmove.co.uk/properties/{listing_id}",
             465000,  # Reduced by £35,000
             '4',
             property_type_id,
@@ -148,7 +148,7 @@ async def test_price_reduction_notification_workflow(db_connection):
         # Find our test property in the results
         test_snapshot = None
         for snapshot in recent_snapshots:
-            if snapshot.property_id == property_id:
+            if snapshot.listing_id == listing_id:
                 test_snapshot = snapshot
                 break
 
@@ -164,8 +164,8 @@ async def test_price_reduction_notification_workflow(db_connection):
     finally:
         # Clean up
         await db_connection.execute(
-            "DELETE FROM properties WHERE property_id = $1",
-            property_id
+            "DELETE FROM listing_snapshots WHERE listing_id = $1",
+            listing_id
         )
 
 
