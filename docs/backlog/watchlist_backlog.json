@@ -1,0 +1,1001 @@
+{
+  "epic": {
+    "key": "epic",
+    "title": "Watchlist and alerts",
+    "summary": "Check every listing of a chosen house more often than the daily batch, push a notification when one changes, and recognise when two listings are the same house. Built on the existing task queue, scheduler, freshness audit and email system.",
+    "goals": [
+      "Detect a change in price or status on any listing of a watched house within 8 hours, and within 1 hour during a hot window.",
+      "Recognise a relist or a second agent's listing as the same house, so it is watched from the moment it is matched.",
+      "Push each change once, straight after it is detected, with the house's other listings beside it.",
+      "Keep the daily email as the full record, with watched houses marked.",
+      "Reuse the existing queue, scheduler, light check, snapshot history and email tracking."
+    ]
+  },
+  "note": "FR, NFR and AC numbers refer to the project's requirements document.",
+  "labels": {
+    "epic": {
+      "color": "5319e7",
+      "description": "A whole piece of work, split into phases"
+    },
+    "phase": {
+      "color": "1d76db",
+      "description": "One deliverable phase of an epic"
+    },
+    "task": {
+      "color": "c5def5",
+      "description": "One unit of work inside a phase"
+    },
+    "optional": {
+      "color": "ededed",
+      "description": "Not needed for the first working version"
+    }
+  },
+  "features": [
+    {
+      "key": "fix-light-check",
+      "short": "Fix",
+      "title": "Fix first: repair the light check",
+      "summary": "A defect in the existing system, shipped on its own before any feature work. `parse_property_data()` in `workers/freshness_audit.py` looks for a page object that Rightmove no longer serves, so the daily freshness audit detects removals only, with no price or status drift.",
+      "covers": [
+        "FR-2.17"
+      ],
+      "accept": [
+        "AC-35"
+      ],
+      "done_when": "AC-35 passes and one audit run on the server reports a readable price for nearly every live listing it checks.",
+      "tasks": [
+        {
+          "title": "Parse the packed page data in the raw HTML",
+          "summary": "Find `window.__PAGE_MODEL = ` and decode exactly one JSON value after it (the script tag holds more statements). Decode the `data` string a second time. Inside the array every number in an object or list is an index into the same array. Follow entry 0 to `propertyData`, then to `prices`, `tags` and `customer`.",
+          "covers": [
+            "FR-2.17"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Read price, sale status and agent from the parsed data",
+          "summary": "Price is `prices.primaryPrice`. The sale status is a tag (`SOLD_STC`, `UNDER_OFFER`, `RESERVED`) that counts only when it matches a name in `statuses` after the existing normalisation; any other tag is ignored and logged. A page that was read and has no status tag is available: report an empty status, not unknown. The agent is `customer.branchId` and `customer.branchDisplayName`.",
+          "covers": [
+            "FR-2.17"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Use the new parser in check_property()",
+          "summary": "Replace `parse_property_data()` and `extract_price_and_status()` with the packed-format parser. Keep the removal detection as it is. If `data` is not plain JSON, treat the page as unreadable.",
+          "covers": [
+            "FR-2.17"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Count unreadable pages in the audit summary",
+          "summary": "Add a counter for pages that loaded but gave neither price nor status, so a future change in the page format is visible in the run summary.",
+          "covers": [
+            "FR-2.17"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Fixtures and tests for the parser",
+          "summary": "Keep saved raw pages as fixtures, one Sold STC and one available. Test that the parser returns price, status and branch ID, and that a different stored price leads to a drift re-queue.",
+          "covers": [
+            "FR-2.17"
+          ],
+          "accept": [
+            "AC-35"
+          ]
+        },
+        {
+          "title": "Verify the fix on the server",
+          "summary": "Run one freshness audit and confirm that it reports a readable price for nearly every live listing it checks, and that drift re-queues appear again.",
+          "covers": [],
+          "accept": []
+        }
+      ]
+    },
+    {
+      "key": "phase-0",
+      "short": "P0",
+      "title": "Phase 0: rename to the listing vocabulary",
+      "summary": "\"Property\" means two things today, the advert and the house. The advert becomes a listing everywhere. This phase changes names only and is merged and deployed before any feature work.",
+      "covers": [
+        "NFR-14"
+      ],
+      "accept": [
+        "AC-28"
+      ],
+      "done_when": "The full test suite passes, one daily chain runs clean after the deploy, and a search of the code finds `property_id` only in comments about Rightmove's own ID.",
+      "tasks": [
+        {
+          "title": "Alembic revision 019: rename tables and columns, recreate views",
+          "summary": "In one transaction with a working downgrade: `property_id` to `listing_id` in every table, `properties` to `listing_snapshots`, `property_state` to `listing_state`, `property_scrapes` to `listing_scrapes`, `v_property_latest` to `v_listing_latest`, `user_notifications.property_snapshot_id` to `listing_snapshot_id`. `property_types` stays.",
+          "covers": [
+            "NFR-14"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Update every SQL string and repository to the new names",
+          "summary": "All queries in `db/`, `scraper/` and `workers/`. Python class and function names stay as they are in this phase.",
+          "covers": [
+            "NFR-14"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Update the two analytics view files",
+          "summary": "`db/create_properties_view.sql` and `db/create_context_views.sql` are outside Alembic. Recreate them on the new names, still one row per listing. The view names stay.",
+          "covers": [
+            "NFR-14"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Update task payload keys and the tests",
+          "summary": "Payload keys, fixtures and assertions that use the old names.",
+          "covers": [
+            "NFR-14"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Test upgrade, downgrade and upgrade on a copy of production",
+          "summary": "Row counts unchanged at each step, every renamed object present under its new name, existing test suite green.",
+          "covers": [
+            "NFR-14"
+          ],
+          "accept": [
+            "AC-28"
+          ]
+        },
+        {
+          "title": "Deploy with the worker stopped and confirm one clean daily chain",
+          "summary": "No feature work in the same pull request.",
+          "covers": [
+            "NFR-14"
+          ],
+          "accept": []
+        }
+      ]
+    },
+    {
+      "key": "phase-1",
+      "short": "P1",
+      "title": "Phase 1: tables, agents and watchlist CLI",
+      "summary": "The data model for houses, listings, agents and the watchlist, the agent extractor, and the command-line tool to manage the watchlist.",
+      "covers": [
+        "FR-1",
+        "FR-4.1",
+        "FR-8.1",
+        "FR-8.2",
+        "FR-8.8",
+        "FR-9.1 to FR-9.5",
+        "FR-9.7",
+        "FR-9.8",
+        "NFR-15"
+      ],
+      "accept": [
+        "AC-23",
+        "AC-27"
+      ],
+      "done_when": "AC-23 and AC-27 pass, `manage_watchlist.py list` shows the watched houses and every listing has a dwelling.",
+      "tasks": [
+        {
+          "title": "Alembic revision 020: new tables and the dwelling view",
+          "summary": "`dwellings`, `agents`, `listings`, `listing_matches`, `watchlist`, `push_log`, `listing_image_hashes` and `v_dwelling_latest`, as in the data model.",
+          "covers": [
+            "FR-8.1",
+            "FR-9.3"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Backfill: one dwelling per existing listing",
+          "summary": "Revision 020 gives every existing listing its own dwelling and marks those rows `pre_agent_capture`, so the agent constraint holds for new rows only. Street and postcode come from the listing's address.",
+          "covers": [
+            "FR-4.1",
+            "FR-8.2",
+            "FR-9.5",
+            "FR-9.7"
+          ],
+          "accept": [
+            "AC-27"
+          ]
+        },
+        {
+          "title": "Agent extractor",
+          "summary": "Under `scraper/extractors/`: read `branchId` and `branchDisplayName` from the customer object in the packed page data, with the page markup as a fallback for the name.",
+          "covers": [
+            "FR-9.1",
+            "FR-9.2"
+          ],
+          "accept": [
+            "AC-23"
+          ]
+        },
+        {
+          "title": "Create listing row, dwelling and agent at the first live scrape",
+          "summary": "A new listing gets its `listings` row, its own dwelling and its agent when it is first scraped live. A listing first seen already removed gets none.",
+          "covers": [
+            "FR-4.1",
+            "FR-9.3",
+            "FR-9.4"
+          ],
+          "accept": [
+            "AC-23"
+          ]
+        },
+        {
+          "title": "Repositories for the watchlist, dwellings and agents",
+          "summary": "Under `db/repositories/`. The watchlist is read and written only through its repository, so a later per-user filter has one place to go.",
+          "covers": [
+            "NFR-15"
+          ],
+          "accept": []
+        },
+        {
+          "title": "manage_watchlist.py: add, rm, list and hot",
+          "summary": "In the style of `manage_scheduler.py`. Add by any listing ID with an optional reason; a never-scraped ID gets one light fetch for its agent and is refused if that fails. `list` shows each house with its listings, agents, prices and statuses.",
+          "covers": [
+            "FR-1.1",
+            "FR-1.2",
+            "FR-1.3",
+            "FR-1.4",
+            "FR-1.5",
+            "FR-1.8"
+          ],
+          "accept": []
+        },
+        {
+          "title": "v_dwelling_latest with the representative listing and agents",
+          "summary": "One row per dwelling. Representative: live before off the market; among live, an agreed sale before available; then lowest price; then most recent snapshot. Shows the number of live listings and the agent beside each listing.",
+          "covers": [
+            "FR-8.8",
+            "FR-9.8"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Deactivate a watch 90 days after its last listing went off the market",
+          "summary": "Automatic deactivation, without deleting the row.",
+          "covers": [
+            "FR-1.9"
+          ],
+          "accept": [],
+          "optional": true
+        }
+      ]
+    },
+    {
+      "key": "phase-2",
+      "short": "P2",
+      "title": "Phase 2: targeted scrape",
+      "summary": "Let a scraper task scrape exactly the listings it is given, without URL discovery, so a drifted listing is confirmed in minutes and not in the next daily run.",
+      "covers": [
+        "FR-2.9",
+        "FR-2.10"
+      ],
+      "accept": [
+        "AC-12"
+      ],
+      "done_when": "AC-12 passes and a scraper task without `listing_ids` behaves as before.",
+      "tasks": [
+        {
+          "title": "Accept listing_ids in the scraper task payload",
+          "summary": "Pass it through `scraper.run_v2_pom.main()` and `ScraperService.smart_scrape()`.",
+          "covers": [
+            "FR-2.9"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Skip Phase 1 and scrape exactly the given IDs",
+          "summary": "With `listing_ids`, skip the search-URL loop and fetch those IDs from `listing_state`.",
+          "covers": [
+            "FR-2.9"
+          ],
+          "accept": [
+            "AC-12"
+          ]
+        },
+        {
+          "title": "Skip the geocoding trigger for targeted runs",
+          "summary": "A targeted scrape is followed by the push step, not by geocoding.",
+          "covers": [
+            "FR-2.10"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Tests for targeted and ordinary runs",
+          "summary": "A targeted run visits only the given listings and does no URL discovery. A run without `listing_ids` is unchanged.",
+          "covers": [
+            "FR-2.9"
+          ],
+          "accept": [
+            "AC-12"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "phase-3",
+      "short": "P3",
+      "title": "Phase 3: watchlist check",
+      "summary": "The 15-minute task that checks every listing of each watched house with a light HTTP request and starts a targeted scrape when something changed.",
+      "covers": [
+        "FR-2.1 to FR-2.8",
+        "FR-2.11",
+        "FR-2.12",
+        "FR-2.15",
+        "FR-2.16",
+        "FR-9.6",
+        "NFR-1"
+      ],
+      "accept": [
+        "AC-6",
+        "AC-8",
+        "AC-14",
+        "AC-30"
+      ],
+      "done_when": "AC-6, AC-8, AC-14 and AC-30 pass.",
+      "tasks": [
+        {
+          "title": "Due query over watched houses and their listings",
+          "summary": "In `workers/watchlist.py`. A live listing is due when it is `completed` and its last check is older than the house's effective interval (1 hour in a hot window). A listing stored as off the market is due once every 24 hours.",
+          "covers": [
+            "FR-2.2",
+            "FR-2.3"
+          ],
+          "accept": []
+        },
+        {
+          "title": "watchlist_check handler and its schedule row",
+          "summary": "Register the handler in `TASK_HANDLERS` and add an interval schedule of 900 seconds. A second task is not enqueued while one is pending or claimed.",
+          "covers": [
+            "FR-2.1",
+            "FR-2.12"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Run loop: one listing at a time with a random delay",
+          "summary": "Call `check_property()` then `decide_and_apply()` for each due listing, with 0 to 120 seconds between requests. With no drift only `last_checked_at` is refreshed.",
+          "covers": [
+            "FR-2.5",
+            "FR-2.6"
+          ],
+          "accept": [
+            "AC-6"
+          ]
+        },
+        {
+          "title": "Active hours, quiet window and the scraper-task skip",
+          "summary": "Do nothing outside 07:00 to 21:00 Europe/London. Do nothing from 30 minutes before the daily scrape's next run until 30 minutes after its last run. Skip a run while any scraper task is pending or claimed.",
+          "covers": [
+            "FR-2.4",
+            "FR-2.11",
+            "FR-2.15"
+          ],
+          "accept": [
+            "AC-8",
+            "AC-14",
+            "AC-30"
+          ]
+        },
+        {
+          "title": "Off-market branch in the decision",
+          "summary": "For a listing stored as off the market, a removal signal means unchanged and a live page means it was revived: mark it idle and scrape it.",
+          "covers": [
+            "FR-2.8"
+          ],
+          "accept": []
+        },
+        {
+          "title": "On drift, enqueue one targeted scrape",
+          "summary": "On price drift, status drift or removal, enqueue one high-priority scraper task for the drifted IDs.",
+          "covers": [
+            "FR-2.7"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Count an unreadable page as an error",
+          "summary": "A page that loads, shows no removal text and gives neither price nor status is an error, not unchanged.",
+          "covers": [
+            "FR-2.16"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Request budget",
+          "summary": "Configurable limits: at most 20 watched houses, at most 10 in a hot window, and a daily cap of 300 light requests at which the handler stops.",
+          "covers": [
+            "NFR-1"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Read the agent during the light check and the freshness audit",
+          "summary": "Existing live listings get their agent from the response that is already fetched, with no extra request.",
+          "covers": [
+            "FR-9.6"
+          ],
+          "accept": []
+        }
+      ]
+    },
+    {
+      "key": "phase-4",
+      "short": "P4",
+      "title": "Phase 4: push and marked email",
+      "summary": "An immediate push through self-hosted ntfy for every change to a watched house, and the daily email marked with a WATCHLIST badge.",
+      "covers": [
+        "FR-5.1 to FR-5.7",
+        "FR-5.9 to FR-5.14",
+        "NFR-13",
+        "NFR-15"
+      ],
+      "accept": [
+        "AC-1",
+        "AC-2",
+        "AC-3",
+        "AC-7",
+        "AC-11",
+        "AC-20",
+        "AC-21",
+        "AC-24",
+        "AC-25",
+        "AC-26",
+        "AC-33",
+        "AC-36"
+      ],
+      "done_when": "AC-1, AC-2, AC-3, AC-7, AC-11, AC-20, AC-21, AC-24, AC-25, AC-26, AC-33 and AC-36 pass.",
+      "tasks": [
+        {
+          "title": "Self-hosted ntfy service",
+          "summary": "A service in `docker-compose.prod.yml` behind HTTPS. Anonymous access denied; the publisher and each subscriber have their own token.",
+          "covers": [
+            "NFR-13"
+          ],
+          "accept": []
+        },
+        {
+          "title": "ntfy provider with retry",
+          "summary": "Under `workers/`: an HTTP POST of JSON with topic, title, message, priority, tags and a click link. The sender takes the topic as an argument. Three retries with backoff; a failed push stays unsent in `push_log` and never fails a scrape. With no topic set, log a warning and send nothing.",
+          "covers": [
+            "FR-5.2",
+            "FR-5.9",
+            "FR-5.10",
+            "NFR-15"
+          ],
+          "accept": [
+            "AC-11",
+            "AC-26"
+          ]
+        },
+        {
+          "title": "Push step at the end of every scraper task",
+          "summary": "Find unpushed snapshots of watched houses, written after the house was added and within the last 7 days. Nothing is filtered by change type. Record each event in `push_log` so it is sent once.",
+          "covers": [
+            "FR-5.1",
+            "FR-5.7"
+          ],
+          "accept": [
+            "AC-24",
+            "AC-25",
+            "AC-36"
+          ]
+        },
+        {
+          "title": "Push message content",
+          "summary": "Title with the house and the change. Message with the agent, the status, the status before a removal, the watchlist reason, the house's other listings and the lowest live asking price. Say the house is under offer when any listing has an agreed sale. Priority 4 in a hot window, 3 otherwise.",
+          "covers": [
+            "FR-5.3",
+            "FR-5.4",
+            "FR-5.5",
+            "FR-5.6"
+          ],
+          "accept": [
+            "AC-1",
+            "AC-2",
+            "AC-3",
+            "AC-20",
+            "AC-21",
+            "AC-33"
+          ]
+        },
+        {
+          "title": "Daily email: carry the watch data",
+          "summary": "In `get_unsent_snapshots_for_user()`, join the watchlist through `listings` for the watch flag, reason, agent and the house's other listings. The email keeps its timing, its one-per-user rule and its existing filter.",
+          "covers": [
+            "FR-5.11",
+            "FR-5.13"
+          ],
+          "accept": [
+            "AC-7"
+          ]
+        },
+        {
+          "title": "WATCHLIST badge, ordering and summary count",
+          "summary": "Add the badge to `BADGE_STYLES` and `property_card.html`. Watched cards come first, grouped by house. The subject and summary count watchlist items first.",
+          "covers": [
+            "FR-5.12",
+            "FR-5.13",
+            "FR-5.14"
+          ],
+          "accept": [
+            "AC-7",
+            "AC-25"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "phase-5",
+      "short": "P5",
+      "title": "Phase 5: matching",
+      "summary": "Recognise that two listings are the same house, keep the evidence, and merge their dwellings when the match is confirmed.",
+      "covers": [
+        "FR-4.2 to FR-4.12",
+        "FR-5.8",
+        "FR-8.3 to FR-8.7",
+        "FR-8.9 to FR-8.11",
+        "FR-1.6",
+        "FR-1.7"
+      ],
+      "accept": [
+        "AC-5",
+        "AC-17",
+        "AC-18",
+        "AC-22",
+        "AC-31"
+      ],
+      "done_when": "AC-5, AC-17, AC-18, AC-22 and AC-31 pass, and the known duplicate pairs share a dwelling after a manual confirm.",
+      "tasks": [
+        {
+          "title": "Location matcher with the same-agent rule",
+          "summary": "Run on each new listing against live listings, listings off the market in the last 90 days, and every listing of a watched house. A location match needs equal bedrooms, type and street, close coordinates, and sizes within 5% when both are known. Two listings live at once from one agent never match.",
+          "covers": [
+            "FR-4.2",
+            "FR-4.3",
+            "FR-4.4"
+          ],
+          "accept": [
+            "AC-22"
+          ]
+        },
+        {
+          "title": "Store matches as evidence",
+          "summary": "One row per pair in `listing_matches` with confidence and basis. A location match alone is always `POSSIBLE`.",
+          "covers": [
+            "FR-4.5",
+            "FR-4.6"
+          ],
+          "accept": [
+            "AC-5"
+          ]
+        },
+        {
+          "title": "Merge and rebuild logic for dwellings",
+          "summary": "A `MATCH` moves the newer dwelling's listings to the older one in one transaction. The survivor keeps its own details and takes those it lacks. A watch moves to the survivor. Rejecting a match rebuilds membership from the remaining matches, and the watch stays with the listing it was added through.",
+          "covers": [
+            "FR-4.7",
+            "FR-4.8",
+            "FR-4.10",
+            "FR-8.4",
+            "FR-1.6",
+            "FR-1.7"
+          ],
+          "accept": [
+            "AC-17",
+            "AC-18"
+          ]
+        },
+        {
+          "title": "manage_dwellings.py",
+          "summary": "Show a dwelling with all its listings, set its house number, postcode and notes with the source of the address, and confirm or reject a match. A dwelling can be addressed by any of its listing IDs.",
+          "covers": [
+            "FR-8.3",
+            "FR-8.9"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Address rules",
+          "summary": "Store a house number that opens a listing's display address. Same number, street and postcode is a match on address. Two dwellings with different known house numbers are never merged automatically. Fields follow Land Registry naming (PAON, SAON).",
+          "covers": [
+            "FR-8.5",
+            "FR-8.6",
+            "FR-8.7"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Relist, duplicate and possible-match badges",
+          "summary": "Derive relist or duplicate from the listings in a dwelling. A match with a listing that looks like a completed sale raises no relist alert.",
+          "covers": [
+            "FR-4.9",
+            "FR-4.11",
+            "FR-4.12"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Push a new match that involves a watched house",
+          "summary": "Confirmed or possible, once per pair and confidence.",
+          "covers": [
+            "FR-5.8"
+          ],
+          "accept": [
+            "AC-5"
+          ]
+        },
+        {
+          "title": "Analytics views: one row per dwelling",
+          "summary": "Rebuild `latest_properties_with_full_location` and `properties_summary_market` on the dwelling view, and add `dwelling_id`, `live_listings` and `first_added_on`.",
+          "covers": [
+            "FR-8.10",
+            "FR-8.11"
+          ],
+          "accept": [
+            "AC-31"
+          ]
+        },
+        {
+          "title": "Check against the known duplicate pairs",
+          "summary": "After a manual confirm, each known pair shares one dwelling.",
+          "covers": [],
+          "accept": []
+        }
+      ]
+    },
+    {
+      "key": "phase-6",
+      "short": "P6",
+      "title": "Phase 6: more change types and hardening",
+      "summary": "Changes the first version does not see, the alerts that show the check itself is failing, and verdicts on houses.",
+      "covers": [
+        "FR-2.13",
+        "FR-2.14",
+        "FR-3.4 to FR-3.6",
+        "FR-6",
+        "FR-8.12 to FR-8.15",
+        "NFR-2",
+        "NFR-6",
+        "NFR-10"
+      ],
+      "accept": [
+        "AC-9",
+        "AC-10",
+        "AC-13",
+        "AC-32",
+        "AC-34"
+      ],
+      "done_when": "AC-9, AC-10, AC-13, AC-32 and AC-34 pass.",
+      "tasks": [
+        {
+          "title": "Offer-type badge",
+          "summary": "Name the old and new offer type on the card; return the previous offer type from `get_unsent_snapshots_for_user()`.",
+          "covers": [
+            "FR-3.4"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Description flag phrases",
+          "summary": "Extend `has_changes()` to report a change when the set of flag phrases in the description differs, and add a badge naming the phrase.",
+          "covers": [
+            "FR-3.5",
+            "FR-3.6"
+          ],
+          "accept": [
+            "AC-13"
+          ]
+        },
+        {
+          "title": "24-hour full scrape of watched listings",
+          "summary": "The watchlist check adds a live listing to its targeted scrape when its last full scrape is older than 24 hours. Outside the daily request cap.",
+          "covers": [
+            "FR-2.14"
+          ],
+          "accept": [
+            "AC-13"
+          ]
+        },
+        {
+          "title": "Error counter and the check-failing alert",
+          "summary": "Count errors in a row per listing; after 5, push one alert per day.",
+          "covers": [
+            "FR-2.13"
+          ],
+          "accept": [
+            "AC-10",
+            "AC-34"
+          ]
+        },
+        {
+          "title": "Back-off on 403 and 429",
+          "summary": "Stop the run, skip all runs for 6 hours and send one alert.",
+          "covers": [
+            "NFR-2"
+          ],
+          "accept": [
+            "AC-9"
+          ]
+        },
+        {
+          "title": "Grafana heartbeat rule",
+          "summary": "Alert when no watchlist run summary has been logged for 12 active hours.",
+          "covers": [
+            "NFR-10"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Daily email additions",
+          "summary": "A section for relists and duplicates found that day, and a line listing watched houses whose checks are failing.",
+          "covers": [
+            "FR-6.1",
+            "FR-6.2"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Alembic revision 021: verdicts on dwellings",
+          "summary": "`dwelling_verdicts` with one verdict per house, the `v_listing_verdicts` view, the verdict column in the dwelling and analytics views, the verdict command in `manage_dwellings.py`, and the merge and split rules.",
+          "covers": [
+            "FR-8.12",
+            "FR-8.13",
+            "FR-8.14",
+            "FR-8.15"
+          ],
+          "accept": [
+            "AC-32"
+          ]
+        },
+        {
+          "title": "Leave rejected houses out of the daily email",
+          "summary": "Read the verdict through `v_listing_verdicts`. A listing that is only a possible match to a rejected house is still shown, with a note.",
+          "covers": [
+            "FR-6.3"
+          ],
+          "accept": [
+            "AC-32"
+          ],
+          "optional": true
+        },
+        {
+          "title": "Purge old push_log rows in the nightly cleanup",
+          "summary": "Rows older than 90 days, the same period as the scrape log.",
+          "covers": [
+            "NFR-6"
+          ],
+          "accept": []
+        }
+      ]
+    },
+    {
+      "key": "phase-7",
+      "short": "P7",
+      "title": "Phase 7: photo matching, tier 1",
+      "summary": "Confirm a location match from reused photos with a perceptual hash and no model.",
+      "covers": [
+        "FR-7.1 to FR-7.7",
+        "FR-7.13"
+      ],
+      "accept": [
+        "AC-4",
+        "AC-15",
+        "AC-16",
+        "AC-19",
+        "AC-29"
+      ],
+      "done_when": "AC-4, AC-15, AC-16, AC-19 and AC-29 pass, and the known duplicate pair merges by photo hash with no manual confirm.",
+      "tasks": [
+        {
+          "title": "Hash each stored photo and store its white share",
+          "summary": "In `download_property_images()`: a 64-bit pHash and the share of near-white pixels on a small thumbnail. Image keys are positional, so replace the row when a key is stored again and remove rows for keys no longer listed. Adds Pillow and imagehash.",
+          "covers": [
+            "FR-7.1",
+            "FR-7.13"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Backfill command for images already in MinIO",
+          "summary": "A one-off command that hashes the stored images.",
+          "covers": [
+            "FR-7.2"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Set the white-canvas threshold from real images",
+          "summary": "After the backfill, list the images with the highest white share, confirm that plans and sketches are among them, and set the threshold. White-canvas images are left out of matching.",
+          "covers": [
+            "FR-7.13"
+          ],
+          "accept": [
+            "AC-29"
+          ]
+        },
+        {
+          "title": "Frequency rule",
+          "summary": "Ignore hashes that appear in more than 5 dwellings, such as EPC charts, logos and placeholders.",
+          "covers": [
+            "FR-7.3"
+          ],
+          "accept": [
+            "AC-16"
+          ]
+        },
+        {
+          "title": "Confirm location candidates by photo hash",
+          "summary": "Two photos match within 8 of 64 bits; two listings match on at least 2 photo pairs. Runs only on location candidates, after the image task. A photo match is stored as `MATCH` with basis `PHOTO_HASH` and merges the dwellings, unless the two have different known house numbers.",
+          "covers": [
+            "FR-7.4",
+            "FR-7.5",
+            "FR-7.6"
+          ],
+          "accept": [
+            "AC-4",
+            "AC-15",
+            "AC-19"
+          ]
+        },
+        {
+          "title": "Wider candidate rule when photos are available",
+          "summary": "Same street, bedrooms and type with pins up to 200 m apart; without a photo match such a candidate stores nothing.",
+          "covers": [
+            "FR-7.7"
+          ],
+          "accept": [],
+          "optional": true
+        },
+        {
+          "title": "Check the known duplicate pair, then measure",
+          "summary": "The known pair merges with no manual confirm. Then measure the share of possible matches that photos confirm, which decides whether tier 2 is built.",
+          "covers": [],
+          "accept": []
+        }
+      ]
+    },
+    {
+      "key": "phase-8",
+      "short": "P8",
+      "title": "Phase 8: photo matching, tier 2",
+      "summary": "Only if phase 7's measurement leaves many possible matches unconfirmed. Compares different photos of the same house with a small embedding model.",
+      "covers": [
+        "FR-7.8 to FR-7.12",
+        "NFR-12"
+      ],
+      "accept": [],
+      "optional": true,
+      "done_when": "Embedding matches are stored for candidates with no hash match, with a threshold set from labelled pairs.",
+      "tasks": [
+        {
+          "title": "Decide from the phase 7 measurement whether tier 2 is needed",
+          "summary": "Build tier 2 only if tier 1 leaves too many location matches unconfirmed.",
+          "covers": [],
+          "accept": []
+        },
+        {
+          "title": "Prerequisites on the server and in CI",
+          "summary": "Install the pgvector package for the production PostgreSQL version, add a swap file, and switch the CI database image to one that includes pgvector.",
+          "covers": [
+            "NFR-12"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Embedding task",
+          "summary": "Its own task type, so the model is never in memory with the browser. DINOv2 ViT-S/14 through ONNX Runtime on CPU, limited to 3 threads.",
+          "covers": [
+            "FR-7.8",
+            "FR-7.12",
+            "NFR-12"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Embeddings table and comparison",
+          "summary": "One 384-dimension vector per image with pgvector, compared by cosine similarity.",
+          "covers": [
+            "FR-7.9"
+          ],
+          "accept": []
+        },
+        {
+          "title": "Threshold from labelled pairs and storing matches",
+          "summary": "At least 2 photo pairs above a threshold set from labelled pairs in the project's own data. Stored as `MATCH` with the embedding basis, only for candidates the location rule proposed.",
+          "covers": [
+            "FR-7.10",
+            "FR-7.11"
+          ],
+          "accept": []
+        }
+      ]
+    },
+    {
+      "key": "phase-9",
+      "short": "P9",
+      "title": "Phase 9: management API and runtime settings",
+      "summary": "Optional. Manage the watchlist and the tunable values without SSH, and replace the hardcoded search URLs.",
+      "covers": [
+        "FR-10"
+      ],
+      "accept": [
+        "AC-37",
+        "AC-38",
+        "AC-39"
+      ],
+      "optional": true,
+      "done_when": "AC-37, AC-38 and AC-39 pass and one daily scrape discovers the same listings from the built URLs as from the hardcoded ones.",
+      "tasks": [
+        {
+          "title": "Search definitions and a URL builder",
+          "summary": "Replace the hardcoded URLs in `scraper/search_urls.py`. A definition holds the area name, region ID, maximum price, minimum bedrooms and property types; shared filters are written once; the query is assembled with `urllib.parse.urlencode` and keeps `displayLocationIdentifier`. A refactor of existing code that can ship at any time.",
+          "covers": [
+            "FR-10.7"
+          ],
+          "accept": [
+            "AC-39"
+          ]
+        },
+        {
+          "title": "API app as a second container",
+          "summary": "A FastAPI app from the same image, over the same repositories as the CLIs. Bearer token on every route except a health check, HTTPS through the reverse proxy, digits-only listing IDs, a limit of 30 requests a minute, and a log of every write.",
+          "covers": [
+            "FR-10.1",
+            "FR-10.3"
+          ],
+          "accept": [
+            "AC-37"
+          ]
+        },
+        {
+          "title": "Watchlist routes",
+          "summary": "List, add by listing ID with a reason, deactivate, set or clear the hot window, change the interval. Same rules as the CLI.",
+          "covers": [
+            "FR-10.2"
+          ],
+          "accept": [
+            "AC-37"
+          ]
+        },
+        {
+          "title": "Settings table with typed defaults",
+          "summary": "`app_settings` for cross-cutting tunables only. Defaults stay in code, a missing row means the default, and an invalid value is ignored with a warning. Secrets stay in the environment and per-task values stay in the task payload.",
+          "covers": [
+            "FR-10.4",
+            "FR-10.5"
+          ],
+          "accept": [
+            "AC-38"
+          ]
+        },
+        {
+          "title": "Settings routes",
+          "summary": "List every setting with its default and current value, change one, reset one. The same routes show and change the watchlist schedule's task payload. A change takes effect at the next run.",
+          "covers": [
+            "FR-10.6"
+          ],
+          "accept": [
+            "AC-38"
+          ]
+        },
+        {
+          "title": "Search areas table and routes",
+          "summary": "Store the definitions in `search_areas`, seeded with the current searches, with routes to list, add, enable or disable, and change the price cap.",
+          "covers": [
+            "FR-10.8"
+          ],
+          "accept": [],
+          "optional": true
+        }
+      ]
+    }
+  ]
+}
