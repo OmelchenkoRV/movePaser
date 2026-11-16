@@ -141,7 +141,26 @@ jobs:
               build
           EOF
 
+      - name: Stop the worker before migrations
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
+            cd /opt/movepaser
+
+            # Migrations can rename or alter tables the running worker
+            # queries. Stopping it first means no task runs against a
+            # schema it does not expect. The deploy step below starts it
+            # again on the new code; if the migration fails, the step
+            # after it restarts the old worker instead.
+            echo "Stopping the worker..."
+            docker compose \
+              --env-file .env.prod \
+              -f docker-compose.yml \
+              -f docker-compose.prod.yml \
+              stop postgres_worker
+          EOF
+
       - name: Run database migrations
+        id: migrate
         run: |
           ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
             cd /opt/movepaser
@@ -165,6 +184,24 @@ jobs:
               echo "✗ Migration failed!"
               exit 1
             fi
+          EOF
+
+      - name: Restart the previous worker if migrations failed
+        if: failure() && steps.migrate.outcome == 'failure'
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
+            cd /opt/movepaser
+
+            # Alembic runs the whole upgrade in one transaction, so a failed
+            # migration leaves the schema as the stopped worker expects it.
+            # `start` reuses that stopped container with its old image; it
+            # does not pick up the image built above.
+            echo "Migration failed; restarting the previous worker..."
+            docker compose \
+              --env-file .env.prod \
+              -f docker-compose.yml \
+              -f docker-compose.prod.yml \
+              start postgres_worker
           EOF
 
       - name: Deploy with Docker Compose
