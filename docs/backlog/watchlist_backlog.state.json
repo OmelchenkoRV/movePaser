@@ -1,0 +1,626 @@
+{
+  "repo": "OmelchenkoRV/movePaser",
+  "issues": {
+    "epic": {
+      "number": 90,
+      "id": 6405503389,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/90",
+      "linked": false,
+      "in_project": true
+    },
+    "fix-light-check": {
+      "number": 91,
+      "id": 6405503954,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/91",
+      "linked": true,
+      "in_project": true
+    },
+    "fix-light-check/parse-the-packed-page-data-in-the-raw-html": {
+      "number": 92,
+      "id": 6405504485,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/92",
+      "linked": true,
+      "in_project": true
+    },
+    "fix-light-check/read-price-sale-status-and-agent-from-the-parsed-data": {
+      "number": 93,
+      "id": 6405504932,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/93",
+      "linked": true,
+      "in_project": true
+    },
+    "fix-light-check/use-the-new-parser-in-check-property": {
+      "number": 94,
+      "id": 6405505376,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/94",
+      "linked": true,
+      "in_project": true
+    },
+    "fix-light-check/count-unreadable-pages-in-the-audit-summary": {
+      "number": 95,
+      "id": 6405505808,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/95",
+      "linked": true,
+      "in_project": true
+    },
+    "fix-light-check/fixtures-and-tests-for-the-parser": {
+      "number": 96,
+      "id": 6405506241,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/96",
+      "linked": true,
+      "in_project": true
+    },
+    "fix-light-check/verify-the-fix-on-the-server": {
+      "number": 97,
+      "id": 6405506688,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/97",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-0": {
+      "number": 98,
+      "id": 6405507149,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/98",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-0/alembic-revision-019-rename-tables-and-columns-recreate-view": {
+      "number": 99,
+      "id": 6405507746,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/99",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-0/update-every-sql-string-and-repository-to-the-new-names": {
+      "number": 100,
+      "id": 6405508237,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/100",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-0/update-the-two-analytics-view-files": {
+      "number": 101,
+      "id": 6405508712,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/101",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-0/update-task-payload-keys-and-the-tests": {
+      "number": 102,
+      "id": 6405509210,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/102",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-0/test-upgrade-downgrade-and-upgrade-on-a-copy-of-production": {
+      "number": 103,
+      "id": 6405509686,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/103",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-0/deploy-with-the-worker-stopped-and-confirm-one-clean-daily-c": {
+      "number": 104,
+      "id": 6405510160,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/104",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-1": {
+      "number": 105,
+      "id": 6405510621,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/105",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-1/alembic-revision-020-new-tables-and-the-dwelling-view": {
+      "number": 106,
+      "id": 6405511073,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/106",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-1/backfill-one-dwelling-per-existing-listing": {
+      "number": 107,
+      "id": 6405511542,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/107",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-1/agent-extractor": {
+      "number": 108,
+      "id": 6405512013,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/108",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-1/create-listing-row-dwelling-and-agent-at-the-first-live-scra": {
+      "number": 109,
+      "id": 6405512473,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/109",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-1/repositories-for-the-watchlist-dwellings-and-agents": {
+      "number": 110,
+      "id": 6405512894,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/110",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-1/manage-watchlist-py-add-rm-list-and-hot": {
+      "number": 111,
+      "id": 6405513341,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/111",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-1/v-dwelling-latest-with-the-representative-listing-and-agents": {
+      "number": 112,
+      "id": 6405513777,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/112",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-1/deactivate-a-watch-90-days-after-its-last-listing-went-off-t": {
+      "number": 113,
+      "id": 6405514237,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/113",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-2": {
+      "number": 114,
+      "id": 6405514703,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/114",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-2/accept-listing-ids-in-the-scraper-task-payload": {
+      "number": 115,
+      "id": 6405515195,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/115",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-2/skip-phase-1-and-scrape-exactly-the-given-ids": {
+      "number": 116,
+      "id": 6405515667,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/116",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-2/skip-the-geocoding-trigger-for-targeted-runs": {
+      "number": 117,
+      "id": 6405516157,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/117",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-2/tests-for-targeted-and-ordinary-runs": {
+      "number": 118,
+      "id": 6405516646,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/118",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-3": {
+      "number": 119,
+      "id": 6405517090,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/119",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-3/due-query-over-watched-houses-and-their-listings": {
+      "number": 120,
+      "id": 6405517509,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/120",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-3/watchlist-check-handler-and-its-schedule-row": {
+      "number": 121,
+      "id": 6405517969,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/121",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-3/run-loop-one-listing-at-a-time-with-a-random-delay": {
+      "number": 122,
+      "id": 6405518442,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/122",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-3/active-hours-quiet-window-and-the-scraper-task-skip": {
+      "number": 123,
+      "id": 6405518923,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/123",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-3/off-market-branch-in-the-decision": {
+      "number": 124,
+      "id": 6405519366,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/124",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-3/on-drift-enqueue-one-targeted-scrape": {
+      "number": 125,
+      "id": 6405519936,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/125",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-3/count-an-unreadable-page-as-an-error": {
+      "number": 126,
+      "id": 6405520447,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/126",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-3/request-budget": {
+      "number": 127,
+      "id": 6405520919,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/127",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-3/read-the-agent-during-the-light-check-and-the-freshness-audi": {
+      "number": 128,
+      "id": 6405521396,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/128",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-4": {
+      "number": 129,
+      "id": 6405521868,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/129",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-4/self-hosted-ntfy-service": {
+      "number": 130,
+      "id": 6405522376,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/130",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-4/ntfy-provider-with-retry": {
+      "number": 131,
+      "id": 6405522825,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/131",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-4/push-step-at-the-end-of-every-scraper-task": {
+      "number": 132,
+      "id": 6405523276,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/132",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-4/push-message-content": {
+      "number": 133,
+      "id": 6405523741,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/133",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-4/daily-email-carry-the-watch-data": {
+      "number": 134,
+      "id": 6405524197,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/134",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-4/watchlist-badge-ordering-and-summary-count": {
+      "number": 135,
+      "id": 6405524685,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/135",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-5": {
+      "number": 136,
+      "id": 6405525124,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/136",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-5/location-matcher-with-the-same-agent-rule": {
+      "number": 137,
+      "id": 6405525606,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/137",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-5/store-matches-as-evidence": {
+      "number": 138,
+      "id": 6405526067,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/138",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-5/merge-and-rebuild-logic-for-dwellings": {
+      "number": 139,
+      "id": 6405526478,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/139",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-5/manage-dwellings-py": {
+      "number": 140,
+      "id": 6405526888,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/140",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-5/address-rules": {
+      "number": 141,
+      "id": 6405527350,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/141",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-5/relist-duplicate-and-possible-match-badges": {
+      "number": 142,
+      "id": 6405527837,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/142",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-5/push-a-new-match-that-involves-a-watched-house": {
+      "number": 143,
+      "id": 6405528342,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/143",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-5/analytics-views-one-row-per-dwelling": {
+      "number": 144,
+      "id": 6405528783,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/144",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-5/check-against-the-known-duplicate-pairs": {
+      "number": 145,
+      "id": 6405529197,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/145",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-6": {
+      "number": 146,
+      "id": 6405529623,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/146",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-6/offer-type-badge": {
+      "number": 147,
+      "id": 6405530061,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/147",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-6/description-flag-phrases": {
+      "number": 148,
+      "id": 6405530488,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/148",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-6/24-hour-full-scrape-of-watched-listings": {
+      "number": 149,
+      "id": 6405530996,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/149",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-6/error-counter-and-the-check-failing-alert": {
+      "number": 150,
+      "id": 6405531515,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/150",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-6/back-off-on-403-and-429": {
+      "number": 151,
+      "id": 6405531990,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/151",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-6/grafana-heartbeat-rule": {
+      "number": 152,
+      "id": 6405532435,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/152",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-6/daily-email-additions": {
+      "number": 153,
+      "id": 6405532870,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/153",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-6/alembic-revision-021-verdicts-on-dwellings": {
+      "number": 154,
+      "id": 6405533313,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/154",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-6/leave-rejected-houses-out-of-the-daily-email": {
+      "number": 155,
+      "id": 6405533784,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/155",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-6/purge-old-push-log-rows-in-the-nightly-cleanup": {
+      "number": 156,
+      "id": 6405534215,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/156",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-7": {
+      "number": 157,
+      "id": 6405534729,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/157",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-7/hash-each-stored-photo-and-store-its-white-share": {
+      "number": 158,
+      "id": 6405535201,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/158",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-7/backfill-command-for-images-already-in-minio": {
+      "number": 159,
+      "id": 6405535697,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/159",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-7/set-the-white-canvas-threshold-from-real-images": {
+      "number": 160,
+      "id": 6405536159,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/160",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-7/frequency-rule": {
+      "number": 161,
+      "id": 6405536612,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/161",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-7/confirm-location-candidates-by-photo-hash": {
+      "number": 162,
+      "id": 6405537097,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/162",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-7/wider-candidate-rule-when-photos-are-available": {
+      "number": 163,
+      "id": 6405537544,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/163",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-7/check-the-known-duplicate-pair-then-measure": {
+      "number": 164,
+      "id": 6405538028,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/164",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-8": {
+      "number": 165,
+      "id": 6405538533,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/165",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-8/decide-from-the-phase-7-measurement-whether-tier-2-is-needed": {
+      "number": 166,
+      "id": 6405538997,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/166",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-8/prerequisites-on-the-server-and-in-ci": {
+      "number": 167,
+      "id": 6405539425,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/167",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-8/embedding-task": {
+      "number": 168,
+      "id": 6405539872,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/168",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-8/embeddings-table-and-comparison": {
+      "number": 169,
+      "id": 6405540325,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/169",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-8/threshold-from-labelled-pairs-and-storing-matches": {
+      "number": 170,
+      "id": 6405540770,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/170",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-9": {
+      "number": 171,
+      "id": 6405541213,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/171",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-9/search-definitions-and-a-url-builder": {
+      "number": 172,
+      "id": 6405541679,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/172",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-9/api-app-as-a-second-container": {
+      "number": 173,
+      "id": 6405542119,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/173",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-9/watchlist-routes": {
+      "number": 174,
+      "id": 6405542574,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/174",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-9/settings-table-with-typed-defaults": {
+      "number": 175,
+      "id": 6405543161,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/175",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-9/settings-routes": {
+      "number": 176,
+      "id": 6405543666,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/176",
+      "linked": true,
+      "in_project": true
+    },
+    "phase-9/search-areas-table-and-routes": {
+      "number": 177,
+      "id": 6405544105,
+      "url": "https://github.com/OmelchenkoRV/movePaser/issues/177",
+      "linked": true,
+      "in_project": true
+    }
+  },
+  "project": {
+    "number": 1,
+    "url": "https://github.com/users/OmelchenkoRV/projects/1",
+    "title": "movePaser watchlist"
+  }
+}
