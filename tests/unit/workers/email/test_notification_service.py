@@ -23,7 +23,7 @@ def _snapshot(snapshot_id=1, change_type=ChangeType.NEW, price=300000,
                previous_price=None, previous_status=None, status="Available"):
     return PropertySnapshot(
         snapshot_id=snapshot_id,
-        property_id=str(snapshot_id),
+        listing_id=str(snapshot_id),
         url=f"https://rightmove.co.uk/properties/{snapshot_id}",
         price=price,
         bedrooms="3",

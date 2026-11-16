@@ -66,10 +66,10 @@ async def test_property_repository_get_unsent_snapshots():
         # Snapshots can be empty (no new properties)
         if snapshots:
             first = snapshots[0]
-            assert hasattr(first, 'property_id')
+            assert hasattr(first, 'listing_id')
             assert hasattr(first, 'price')
             assert hasattr(first, 'change_type')
-            assert first.property_id is not None
+            assert first.listing_id is not None
 
     finally:
         await conn.close()
@@ -95,7 +95,7 @@ def test_property_snapshot_model_properties_unit():
     # Test NEW property
     new_snapshot = PropertySnapshot(
         snapshot_id=1,
-        property_id='123456',
+        listing_id='123456',
         url='https://www.rightmove.co.uk/properties/123456',
         price=450000,
         bedrooms='3',
@@ -120,7 +120,7 @@ def test_property_snapshot_model_properties_unit():
     # Test PRICE_REDUCED property
     price_reduced_snapshot = PropertySnapshot(
         snapshot_id=2,
-        property_id='234567',
+        listing_id='234567',
         url='https://www.rightmove.co.uk/properties/234567',
         price=400000,
         bedrooms='3',
@@ -143,7 +143,7 @@ def test_property_snapshot_model_properties_unit():
     # Test PRICE_INCREASED property
     price_increased_snapshot = PropertySnapshot(
         snapshot_id=3,
-        property_id='345678',
+        listing_id='345678',
         url='https://www.rightmove.co.uk/properties/345678',
         price=500000,
         bedrooms='3',
@@ -220,7 +220,7 @@ async def _properties_column_exists(conn, column_name: str) -> bool:
     return await conn.fetchval(
         """SELECT EXISTS (
               SELECT 1 FROM information_schema.columns
-              WHERE table_name = 'properties' AND column_name = $1
+              WHERE table_name = 'listing_snapshots' AND column_name = $1
            )""",
         column_name,
     )
@@ -228,7 +228,7 @@ async def _properties_column_exists(conn, column_name: str) -> bool:
 
 async def _insert_snapshot_pair(
     conn,
-    property_id: str,
+    listing_id: str,
     first_status_id,    # may be None for "available"
     second_status_id,
     first_created_at,
@@ -238,22 +238,22 @@ async def _insert_snapshot_pair(
     """Insert two snapshots for the same property at given timestamps.
     Conditionally satisfies the `url NOT NULL` constraint when the
     column exists in this deployment's schema."""
-    url = f"https://www.rightmove.co.uk/properties/{property_id}"
+    url = f"https://www.rightmove.co.uk/properties/{listing_id}"
     if has_url_column:
         await conn.execute(
-            """INSERT INTO properties (id, property_id, url, status_id, price, created_at)
+            """INSERT INTO listing_snapshots (id, listing_id, url, status_id, price, created_at)
                VALUES (gen_random_uuid(), $1, $2, $3, 300000, $4),
                       (gen_random_uuid(), $1, $2, $5, 300000, $6)""",
-            property_id, url,
+            listing_id, url,
             first_status_id, first_created_at,
             second_status_id, second_created_at,
         )
     else:
         await conn.execute(
-            """INSERT INTO properties (id, property_id, status_id, price, created_at)
+            """INSERT INTO listing_snapshots (id, listing_id, status_id, price, created_at)
                VALUES (gen_random_uuid(), $1, $2, 300000, $3),
                       (gen_random_uuid(), $1, $4, 300000, $5)""",
-            property_id,
+            listing_id,
             first_status_id, first_created_at,
             second_status_id, second_created_at,
         )
@@ -285,7 +285,7 @@ async def test_get_unsent_snapshots_suppresses_inactive_to_off_the_market():
     try:
         # Unique identifiers - the rollback covers us, but using UUIDs
         # means a half-rolled-back failure still leaves no collisions.
-        # Kept short to fit any plausible VARCHAR width on property_id
+        # Kept short to fit any plausible VARCHAR width on listing_id
         # (deployed schemas have ranged from 15 -> 50 across migrations).
         suffix = uuid.uuid4().hex[:6]
         pid_suppress_sold = f"TS_{suffix}"
@@ -329,7 +329,7 @@ async def test_get_unsent_snapshots_suppresses_inactive_to_off_the_market():
         def off_market_rows(pid):
             return [
                 s for s in snapshots
-                if s.property_id == pid and (s.status or "").upper() == "OFF THE MARKET"
+                if s.listing_id == pid and (s.status or "").upper() == "OFF THE MARKET"
             ]
 
         # --- Suppression assertions ---
@@ -355,7 +355,7 @@ async def test_get_unsent_snapshots_suppresses_inactive_to_off_the_market():
         # MARKET follow-up, never the parent transition). ---
         suppressed_initial_sold = [
             s for s in snapshots
-            if s.property_id == pid_suppress_sold
+            if s.listing_id == pid_suppress_sold
                and (s.status or "").upper() == "SOLD STC"
         ]
         assert len(suppressed_initial_sold) == 1, (

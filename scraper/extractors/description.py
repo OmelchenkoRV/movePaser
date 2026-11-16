@@ -8,7 +8,7 @@ from scraper.extractors.common import get_text, is_crash
 logger = logging.getLogger(__name__)
 
 
-async def extract_description(page, property_id):
+async def extract_description(page, listing_id):
     """
     Extract the listing description.
 
@@ -22,7 +22,7 @@ async def extract_description(page, property_id):
         'div.STw8udCxUaBUMfOOZu0iL',
         'div._3nPVwR0HZYQah5tkVJHFh5',
         'div.OD0O7FWw1TjbTD4sdRi1_ div.STw8udCxUaBUMfOOZu0iL',
-    ], property_id)
+    ], listing_id)
     if text:
         return text
 
@@ -60,7 +60,7 @@ async def extract_description(page, property_id):
             raise
         logger.debug(
             "Heading-based description extraction failed; trying PAGE_MODEL",
-            extra={"property_id": property_id},
+            extra={"listing_id": listing_id},
             exc_info=True,
         )
 
@@ -99,7 +99,7 @@ async def extract_description(page, property_id):
             raise
         logger.debug(
             "PAGE_MODEL description extraction failed",
-            extra={"property_id": property_id},
+            extra={"listing_id": listing_id},
             exc_info=True,
         )
 

@@ -114,7 +114,7 @@ class TemplateService:
 
     def render_price_alert_email(
         self,
-        property_id: str,
+        listing_id: str,
         old_price: int,
         new_price: int,
         property_data: Dict[str, Any],
@@ -124,7 +124,7 @@ class TemplateService:
         Render price change alert email
 
         Args:
-            property_id: Property ID
+            listing_id: Property ID
             old_price: Previous price
             new_price: New price
             property_data: Property information dict
@@ -141,7 +141,7 @@ class TemplateService:
         change_color = "red" if price_change > 0 else "green"
 
         context = {
-            'property_id': property_id,
+            'listing_id': listing_id,
             'old_price': old_price,
             'new_price': new_price,
             'price_change': price_change,

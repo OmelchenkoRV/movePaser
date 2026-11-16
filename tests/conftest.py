@@ -128,7 +128,7 @@ def mock_asyncpg_pool():
 def sample_property_data() -> Dict:
     """Sample property data for testing"""
     return {
-        'property_id': '123456789',
+        'listing_id': '123456789',
         'url': 'https://www.rightmove.co.uk/properties/123456789',
         'price': 350000,
         'status': 'For Sale',
@@ -156,10 +156,10 @@ def sample_property_urls() -> List:
 
 
 @pytest.fixture
-def sample_property_state() -> Dict:
+def sample_listing_state() -> Dict:
     """Sample property state for testing"""
     return {
-        'property_id': '123456789',
+        'listing_id': '123456789',
         'url': 'https://www.rightmove.co.uk/properties/123456789',
         'scrape_hash': 'abc123def456',
         'scrape_status': 'idle',
@@ -276,8 +276,8 @@ async def email_test_data(db_connection):
     # Property 1: NEW snapshot
     property_1_id = uuid.uuid4()
     await db_connection.execute("""
-        INSERT INTO properties (
-            id, property_id, url, price, bedrooms, property_type,
+        INSERT INTO listing_snapshots (
+            id, listing_id, url, price, bedrooms, property_type,
             offer_type, status, display_address, description,
             added_on, created_at, change_type
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
@@ -290,8 +290,8 @@ async def email_test_data(db_connection):
     # Property 2: PRICE_CHANGE snapshot
     property_2_id = uuid.uuid4()
     await db_connection.execute("""
-        INSERT INTO properties (
-            id, property_id, url, price, bedrooms, property_type,
+        INSERT INTO listing_snapshots (
+            id, listing_id, url, price, bedrooms, property_type,
             offer_type, status, display_address, description,
             added_on, reduced_on, created_at, change_type, previous_price
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
@@ -306,8 +306,8 @@ async def email_test_data(db_connection):
     # Property 3: STATUS_CHANGE snapshot
     property_3_id = uuid.uuid4()
     await db_connection.execute("""
-        INSERT INTO properties (
-            id, property_id, url, price, bedrooms, property_type,
+        INSERT INTO listing_snapshots (
+            id, listing_id, url, price, bedrooms, property_type,
             offer_type, status, display_address, description,
             added_on, created_at, change_type, previous_status
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
@@ -321,10 +321,10 @@ async def email_test_data(db_connection):
     yield {
         'user_id': user_id,
         'user_email': 'test@example.com',
-        'property_ids': [property_1_id, property_2_id, property_3_id]
+        'listing_ids': [property_1_id, property_2_id, property_3_id]
     }
 
     # Cleanup (optional - database will be recreated in CI anyway)
     # await db_connection.execute("DELETE FROM user_notifications WHERE user_id = $1", user_id)
-    # await db_connection.execute("DELETE FROM properties WHERE id = ANY($1)", [property_1_id, property_2_id, property_3_id])
+    # await db_connection.execute("DELETE FROM listing_snapshots WHERE id = ANY($1)", [property_1_id, property_2_id, property_3_id])
     # await db_connection.execute("DELETE FROM users WHERE id = $1", user_id)

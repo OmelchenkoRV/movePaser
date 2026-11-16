@@ -31,7 +31,7 @@ async def email_test_data(db_connection):
         """
         SELECT
             p.id as snapshot_id,
-            p.property_id,
+            p.listing_id,
             p.price,
             p.bedrooms,
             pt.name as property_type,
@@ -43,7 +43,7 @@ async def email_test_data(db_connection):
             p.added_on,
             p.reduced_on,
             p.created_at
-        FROM properties p
+        FROM listing_snapshots p
         JOIN property_types pt ON p.property_type_id = pt.id
         JOIN offer_types ot ON p.offer_type_id = ot.id
         JOIN statuses s ON p.status_id = s.id

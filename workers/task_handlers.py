@@ -240,20 +240,20 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
     Replaces: workers.image_tasks.download_property_images
 
     Args:
-        payload: Task payload with 'property_id' and 'image_urls' keys
+        payload: Task payload with 'listing_id' and 'image_urls' keys
         task_id: Optional task ID (used for task chains)
 
     Returns:
         Dict with status and images saved count
     """
-    property_id = payload.get('property_id')
+    listing_id = payload.get('listing_id')
     image_urls = payload.get('image_urls', [])
 
     logger.info(
         "Downloading images for property",
         extra={
             "task_id": task_id,
-            "property_id": property_id,
+            "listing_id": listing_id,
             "image_count": len(image_urls),
         },
     )
@@ -266,7 +266,7 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
         loop = asyncio.get_event_loop()
         result = await loop.run_in_executor(
             None,
-            lambda: download_property_images(property_id, image_urls)
+            lambda: download_property_images(listing_id, image_urls)
         )
 
         images_saved = (
@@ -276,7 +276,7 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
             "Images downloaded",
             extra={
                 "task_id": task_id,
-                "property_id": property_id,
+                "listing_id": listing_id,
                 "images_saved": images_saved,
             },
         )
@@ -288,14 +288,14 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
 
         return {
             'status': 'success',
-            'property_id': property_id,
+            'listing_id': listing_id,
             'images_saved': images_saved,
         }
 
     except Exception:
         logger.exception(
             "Image download failed",
-            extra={"task_id": task_id, "property_id": property_id},
+            extra={"task_id": task_id, "listing_id": listing_id},
         )
         raise
 
@@ -308,8 +308,8 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
 # Numbers are days unless otherwise noted.
 RETENTION = {
     'task_queue_days': 7,
-    'property_scrapes_days': 90,
-    'property_scrapes_keep_per_property': 5,
+    'listing_scrapes_days': 90,
+    'listing_scrapes_keep_per_listing': 5,
     'processed_events_days': 90,
     'user_notifications_days': 365,
     'email_batches_days': 90,
@@ -347,23 +347,23 @@ _CLEANUP_STEPS = [
         (),
     ),
     (
-        'property_scrapes', 'property_scrapes',
-        """DELETE FROM property_scrapes
+        'listing_scrapes', 'listing_scrapes',
+        """DELETE FROM listing_scrapes
             WHERE id IN (
                 SELECT id FROM (
                     SELECT id, scraped_at,
                            ROW_NUMBER() OVER (
-                               PARTITION BY property_id
+                               PARTITION BY listing_id
                                ORDER BY scraped_at DESC
                            ) AS row_num
-                    FROM property_scrapes
+                    FROM listing_scrapes
                 ) ranked
                 WHERE scraped_at < now() - make_interval(days => $1)
                   AND row_num > $2
             )""",
         (
-            RETENTION['property_scrapes_days'],
-            RETENTION['property_scrapes_keep_per_property'],
+            RETENTION['listing_scrapes_days'],
+            RETENTION['listing_scrapes_keep_per_listing'],
         ),
     ),
     (

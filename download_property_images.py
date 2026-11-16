@@ -2,7 +2,7 @@
 Download property images from MinIO and save them locally
 
 Usage:
-    python download_property_images.py <property_id>
+    python download_property_images.py <listing_id>
     python download_property_images.py 166323035
     python download_property_images.py 166323035 --output ./downloaded_images
 """
@@ -13,23 +13,23 @@ from minio.error import S3Error
 from workers.minio_config import get_minio_client, MINIO_BUCKET
 
 
-def download_property_images(property_id: str, output_dir: str = "./property_images"):
+def download_property_images(listing_id: str, output_dir: str = "./property_images"):
     """
     Download all images for a property from MinIO
 
     Args:
-        property_id: The property ID (folder name in MinIO)
+        listing_id: The property ID (folder name in MinIO)
         output_dir: Directory to save images (default: ./property_images)
 
     Returns:
         Number of images downloaded
     """
     # Create output directory
-    property_dir = Path(output_dir) / property_id
+    property_dir = Path(output_dir) / listing_id
     property_dir.mkdir(parents=True, exist_ok=True)
 
     print("=" * 80)
-    print(f"DOWNLOADING IMAGES FOR PROPERTY {property_id}")
+    print(f"DOWNLOADING IMAGES FOR PROPERTY {listing_id}")
     print("=" * 80)
     print(f"MinIO Bucket: {MINIO_BUCKET}")
     print(f"Output directory: {property_dir}")
@@ -56,10 +56,10 @@ def download_property_images(property_id: str, output_dir: str = "./property_ima
     print()
 
     # Try different possible prefixes
-    # Structure could be: "property_id/" or "properties/property_id/"
+    # Structure could be: "listing_id/" or "properties/listing_id/"
     possible_prefixes = [
-        f"{property_id}/",
-        f"properties/{property_id}/"
+        f"{listing_id}/",
+        f"properties/{listing_id}/"
     ]
 
     found_prefix = None
@@ -77,7 +77,7 @@ def download_property_images(property_id: str, output_dir: str = "./property_ima
             print(f"  [ERROR] {e}")
 
     if not found_prefix:
-        print(f"\n[ERROR] No images found for property {property_id}")
+        print(f"\n[ERROR] No images found for property {listing_id}")
         print("Available prefixes tried:")
         for p in possible_prefixes:
             print(f"  - {p}")
@@ -138,28 +138,28 @@ def list_all_properties(detailed=False):
         # List all objects in the bucket (recursive to find all files)
         objects = client.list_objects(MINIO_BUCKET, recursive=True)
 
-        property_data = {}  # property_id -> list of files
+        property_data = {}  # listing_id -> list of files
 
         for obj in objects:
-            # Extract property_id from object name
-            # Format: "properties/property_id/0.jpg" or "property_id/image_0.jpg"
+            # Extract listing_id from object name
+            # Format: "properties/listing_id/0.jpg" or "listing_id/image_0.jpg"
             parts = obj.object_name.split('/')
 
             if len(parts) >= 2:
                 # Check if first part is "properties" folder
                 if parts[0] == "properties" and len(parts) >= 3:
-                    # Format: properties/property_id/file
-                    property_id = parts[1]
+                    # Format: properties/listing_id/file
+                    listing_id = parts[1]
                     filename = '/'.join(parts[2:])
                 else:
-                    # Format: property_id/file
-                    property_id = parts[0]
+                    # Format: listing_id/file
+                    listing_id = parts[0]
                     filename = '/'.join(parts[1:])
 
-                if property_id not in property_data:
-                    property_data[property_id] = []
+                if listing_id not in property_data:
+                    property_data[listing_id] = []
 
-                property_data[property_id].append({
+                property_data[listing_id].append({
                     'filename': filename,
                     'size': obj.size,
                     'full_path': obj.object_name
@@ -205,7 +205,7 @@ Examples:
     )
 
     parser.add_argument(
-        'property_id',
+        'listing_id',
         nargs='?',
         help='Property ID to download images for'
     )
@@ -235,17 +235,17 @@ Examples:
         list_all_properties(detailed=args.detailed)
         return
 
-    # Validate property_id
-    if not args.property_id:
+    # Validate listing_id
+    if not args.listing_id:
         parser.print_help()
-        print("\n[ERROR] Please provide a property_id or use --list to see available properties")
+        print("\n[ERROR] Please provide a listing_id or use --list to see available properties")
         return
 
     # Download images
-    count = download_property_images(args.property_id, args.output)
+    count = download_property_images(args.listing_id, args.output)
 
     if count == 0:
-        print("\n[WARNING] No images were downloaded. Check if the property_id is correct.")
+        print("\n[WARNING] No images were downloaded. Check if the listing_id is correct.")
         print("Use --list to see available properties.")
 
 

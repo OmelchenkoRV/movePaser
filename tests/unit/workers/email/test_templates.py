@@ -25,8 +25,8 @@ class MockSnapshot:
     """Mock PropertySnapshot for testing"""
     def __init__(self, **kwargs):
         self.snapshot_id = kwargs.get('snapshot_id', 1)
-        self.property_id = kwargs.get('property_id', '123456')
-        self.url = f"https://www.rightmove.co.uk/properties/{self.property_id}"
+        self.listing_id = kwargs.get('listing_id', '123456')
+        self.url = f"https://www.rightmove.co.uk/properties/{self.listing_id}"
         self.price = kwargs.get('price', 450000)
         self.bedrooms = kwargs.get('bedrooms', '3')
         self.property_type = kwargs.get('property_type', 'Terraced house')
@@ -98,7 +98,7 @@ def test_new_property_email(jinja_env):
 
     snapshots = [
         MockSnapshot(
-            property_id='123456',
+            listing_id='123456',
             price=450000,
             bedrooms='3',
             property_type='Terraced house',
@@ -125,7 +125,7 @@ def test_price_reduced_email(jinja_env):
 
     snapshots = [
         MockSnapshot(
-            property_id='789012',
+            listing_id='789012',
             price=420000,
             previous_price=450000,
             bedrooms='3',
@@ -152,7 +152,7 @@ def test_price_alert_email(jinja_env):
     template = jinja_env.get_template('price_alert_email.html')
 
     html = template.render(
-        property_id='123456',
+        listing_id='123456',
         old_price=450000,
         new_price=420000,
         price_change=-30000,
@@ -180,14 +180,14 @@ def test_multiple_properties_email(jinja_env):
 
     snapshots = [
         MockSnapshot(
-            property_id='111111',
+            listing_id='111111',
             price=350000,
             bedrooms='2',
             property_type='Flat',
             change_type=ChangeType.NEW
         ),
         MockSnapshot(
-            property_id='222222',
+            listing_id='222222',
             price=480000,
             previous_price=520000,
             bedrooms='4',
@@ -196,7 +196,7 @@ def test_multiple_properties_email(jinja_env):
             reduced_on='2026-04-08'
         ),
         MockSnapshot(
-            property_id='333333',
+            listing_id='333333',
             price=395000,
             bedrooms='3',
             property_type='Semi-detached',
@@ -249,7 +249,7 @@ def test_off_the_market_badge_renders_in_property_card(jinja_env):
     """
     template = jinja_env.get_template('property_card.html')
     snapshot = MockSnapshot(
-        property_id='999999',
+        listing_id='999999',
         change_type=ChangeType.STATUS_CHANGE,
         status='OFF THE MARKET',
         previous_status='Available',
@@ -292,7 +292,7 @@ def test_new_reserved_property_renders_reserved_not_new(jinja_env):
     """
     template = jinja_env.get_template('property_card.html')
     snapshot = MockSnapshot(
-        property_id='90607695',
+        listing_id='90607695',
         change_type=ChangeType.NEW,
         status='RESERVED',
         is_reserved=True,
@@ -310,7 +310,7 @@ def test_new_already_reduced_renders_price_reduced_not_new(jinja_env):
     the previous price is unknown), not the green NEW badge."""
     template = jinja_env.get_template('property_card.html')
     snapshot = MockSnapshot(
-        property_id='92211792',
+        listing_id='92211792',
         change_type=ChangeType.NEW,
         reduced_on='08/10/2026',
         is_reduced_before_tracking=True,

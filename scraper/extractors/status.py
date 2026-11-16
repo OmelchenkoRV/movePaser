@@ -8,7 +8,7 @@ from scraper.extractors.common import is_crash
 logger = logging.getLogger(__name__)
 
 
-async def extract_status(page, property_id):
+async def extract_status(page, listing_id):
     """
     Detect the property status badge for THIS listing only.
 
@@ -114,7 +114,7 @@ async def extract_status(page, property_id):
             raise
         logger.warning(
             "Status scan failed",
-            extra={"property_id": property_id},
+            extra={"listing_id": listing_id},
             exc_info=True,
         )
         return None, True
@@ -138,7 +138,7 @@ async def extract_status(page, property_id):
             logger.debug(
                 "Status badge found",
                 extra={
-                    "property_id": property_id,
+                    "listing_id": listing_id,
                     "status": normalized,
                     "selector": selector,
                 },

@@ -15,7 +15,7 @@ PRICE_SELECTORS = [
 ]
 
 
-def _parse_price(price_str, property_id):
+def _parse_price(price_str, listing_id):
     """Convert price string like '£300,000' to integer 300000"""
     if not price_str:
         return None
@@ -27,23 +27,23 @@ def _parse_price(price_str, property_id):
         logger.warning(
             "Could not parse price",
             extra={
-                "property_id": property_id,
+                "listing_id": listing_id,
                 "price_text": price_str,
             },
         )
         return None
 
 
-async def extract_price(page, property_id) -> dict:
+async def extract_price(page, listing_id) -> dict:
     """Extract the display price as an integer plus its original text."""
-    price_text = await get_text(page, PRICE_SELECTORS, property_id)
+    price_text = await get_text(page, PRICE_SELECTORS, listing_id)
     return {
-        "price": _parse_price(price_text, property_id),
+        "price": _parse_price(price_text, listing_id),
         "price_text": price_text,  # Keep original text for reference
     }
 
 
-async def extract_price_qualifier(page, property_id):
+async def extract_price_qualifier(page, listing_id):
     """Extract price qualifier (e.g., 'Offers in Region of', 'Guide Price', etc.)"""
     try:
         qualifier_script = """
@@ -82,7 +82,7 @@ async def extract_price_qualifier(page, property_id):
             logger.debug(
                 "Price qualifier found",
                 extra={
-                    "property_id": property_id,
+                    "listing_id": listing_id,
                     "qualifier": qualifier,
                 },
             )
@@ -93,7 +93,7 @@ async def extract_price_qualifier(page, property_id):
             raise
         logger.warning(
             "Failed to extract price qualifier",
-            extra={"property_id": property_id},
+            extra={"listing_id": listing_id},
             exc_info=True,
         )
         return None

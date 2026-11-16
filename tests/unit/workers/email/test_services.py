@@ -52,7 +52,7 @@ def test_template_service_render_property_update():
     # Create mock snapshot
     mock_snapshot = PropertySnapshot(
         snapshot_id=1,
-        property_id='123456',
+        listing_id='123456',
         url='https://www.rightmove.co.uk/properties/123456',
         price=450000,
         bedrooms='3',
@@ -84,7 +84,7 @@ def test_template_service_render_price_alert():
     templates = TemplateService()
 
     html = templates.render_price_alert_email(
-        property_id='123456',
+        listing_id='123456',
         old_price=450000,
         new_price=420000,
         property_data={
@@ -160,14 +160,14 @@ def test_notification_service_subject_builder():
     """Test NotificationService._build_subject_line()"""
     mock_snapshots = [
         PropertySnapshot(
-            snapshot_id=1, property_id='1', url='', price=450000,
+            snapshot_id=1, listing_id='1', url='', price=450000,
             bedrooms='3', property_type='House', offer_type='For sale',
             status='Available', display_address='Test', description='',
             added_on=None, reduced_on=None, created_at=datetime.now(),
             change_type=ChangeType.NEW
         ),
         PropertySnapshot(
-            snapshot_id=2, property_id='2', url='', price=420000,
+            snapshot_id=2, listing_id='2', url='', price=420000,
             bedrooms='2', property_type='Flat', offer_type='For sale',
             status='Available', display_address='Test', description='',
             added_on=None, reduced_on=None, created_at=datetime.now(),

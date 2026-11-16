@@ -39,7 +39,7 @@ class AddressRepository:
         Fetch addresses that need geocoding
 
         Criteria:
-            - Has coordinates (from properties table)
+            - Has coordinates (from listing_snapshots table)
             - Missing place_id in addresses table
 
         Uses DISTINCT ON to avoid duplicate coordinates.
@@ -55,7 +55,7 @@ class AddressRepository:
             SELECT DISTINCT ON (p.latitude, p.longitude)
                 a.id, p.latitude, p.longitude, a.place_id, a.building
             FROM addresses a
-            JOIN properties p ON p.address_id = a.id
+            JOIN listing_snapshots p ON p.address_id = a.id
             WHERE p.latitude IS NOT NULL
               AND p.longitude IS NOT NULL
               AND a.place_id IS NULL
@@ -129,7 +129,7 @@ class AddressRepository:
             """
             SELECT a.id, a.display_address
             FROM addresses a
-            JOIN properties p ON p.address_id = a.id
+            JOIN listing_snapshots p ON p.address_id = a.id
             WHERE p.latitude = $1
               AND p.longitude = $2
               AND a.place_id IS NOT NULL
@@ -137,7 +137,7 @@ class AddressRepository:
               AND (
                   SELECT COUNT(DISTINCT a2.id)
                   FROM addresses a2
-                  JOIN properties p2 ON p2.address_id = a2.id
+                  JOIN listing_snapshots p2 ON p2.address_id = a2.id
                   WHERE p2.latitude = $1
                     AND p2.longitude = $2
                     AND a2.place_id IS NOT NULL
@@ -229,7 +229,7 @@ class AddressRepository:
 
             result = await self.conn.execute(
                 """
-                UPDATE properties
+                UPDATE listing_snapshots
                 SET address_id = $1
                 WHERE address_id = $2
                 """,

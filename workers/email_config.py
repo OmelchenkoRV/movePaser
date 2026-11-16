@@ -36,7 +36,7 @@ TEMPLATES = {
         'subject': 'New Property Snapshots - {count} properties added',
     },
     'price_alert': {
-        'subject': 'Price Change Alert - Property {property_id}',
+        'subject': 'Price Change Alert - Property {listing_id}',
     },
     'daily_digest': {
         'subject': 'Daily Property Digest - {date}',

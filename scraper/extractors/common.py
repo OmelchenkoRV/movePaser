@@ -19,7 +19,7 @@ def is_crash(exc: BaseException) -> bool:
     return any(phrase in msg for phrase in CRASH_PHRASES)
 
 
-async def get_text(page, selectors_list, property_id):
+async def get_text(page, selectors_list, listing_id):
     """Try multiple selectors and return the first non-empty text match."""
     if isinstance(selectors_list, str):
         selectors_list = [selectors_list]
@@ -40,7 +40,7 @@ async def get_text(page, selectors_list, property_id):
             logger.debug(
                 "Selector failed; trying next",
                 extra={
-                    "property_id": property_id,
+                    "listing_id": listing_id,
                     "selector": selector,
                 },
                 exc_info=True,
@@ -50,7 +50,7 @@ async def get_text(page, selectors_list, property_id):
     logger.debug(
         "No match found for any selector",
         extra={
-            "property_id": property_id,
+            "listing_id": listing_id,
             "selectors": selectors_list,
         },
     )

@@ -496,7 +496,7 @@ class TestAddressRepository:
 
         assert mock_conn.execute.await_count == 2
         update_call, delete_call = mock_conn.execute.await_args_list
-        assert "UPDATE properties" in update_call.args[0]
+        assert "UPDATE listing_snapshots" in update_call.args[0]
         assert update_call.args[1:] == (20, 10)
         assert "DELETE FROM addresses" in delete_call.args[0]
         assert delete_call.args[1:] == (10,)

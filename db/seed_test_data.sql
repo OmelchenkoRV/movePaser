@@ -184,8 +184,8 @@ BEGIN
     SELECT id INTO addr3_id FROM addresses WHERE display_address = 'Surbiton, Surrey';
 
     -- Property 1: NEW snapshot (created 2 hours ago)
-    INSERT INTO properties (
-        id, property_id, property_type_id, offer_type_id, status_id, address_id,
+    INSERT INTO listing_snapshots (
+        id, listing_id, property_type_id, offer_type_id, status_id, address_id,
         url, price, bedrooms, description, added_on, created_at
     ) VALUES (
         property_1_id,
@@ -204,8 +204,8 @@ BEGIN
     ON CONFLICT (id) DO NOTHING;
 
     -- Property 2: PRICE_CHANGE - create previous snapshot first
-    INSERT INTO properties (
-        id, property_id, property_type_id, offer_type_id, status_id, address_id,
+    INSERT INTO listing_snapshots (
+        id, listing_id, property_type_id, offer_type_id, status_id, address_id,
         url, price, bedrooms, description, added_on, created_at
     ) VALUES (
         property_2_prev_id,
@@ -224,8 +224,8 @@ BEGIN
     ON CONFLICT (id) DO NOTHING;
 
     -- Property 2: Current snapshot with reduced price
-    INSERT INTO properties (
-        id, property_id, property_type_id, offer_type_id, status_id, address_id,
+    INSERT INTO listing_snapshots (
+        id, listing_id, property_type_id, offer_type_id, status_id, address_id,
         url, price, bedrooms, description, added_on, reduced_on, created_at
     ) VALUES (
         property_2_id,
@@ -245,8 +245,8 @@ BEGIN
     ON CONFLICT (id) DO NOTHING;
 
     -- Property 3: STATUS_CHANGE - create previous snapshot first
-    INSERT INTO properties (
-        id, property_id, property_type_id, offer_type_id, status_id, address_id,
+    INSERT INTO listing_snapshots (
+        id, listing_id, property_type_id, offer_type_id, status_id, address_id,
         url, price, bedrooms, description, added_on, created_at
     ) VALUES (
         property_3_prev_id,
@@ -265,8 +265,8 @@ BEGIN
     ON CONFLICT (id) DO NOTHING;
 
     -- Property 3: Current snapshot with status change
-    INSERT INTO properties (
-        id, property_id, property_type_id, offer_type_id, status_id, address_id,
+    INSERT INTO listing_snapshots (
+        id, listing_id, property_type_id, offer_type_id, status_id, address_id,
         url, price, bedrooms, description, added_on, created_at
     ) VALUES (
         property_3_id,

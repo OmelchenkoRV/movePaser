@@ -341,7 +341,7 @@ class TestNoEventLoopConflict:
         with patch("workers.image_tasks.download_property_images",
                    return_value={"images_saved": 0}):
             result = await TASK_HANDLERS["image"]({
-                "property_id": "e2e_test", "image_urls": []
+                "listing_id": "e2e_test", "image_urls": []
             })
 
         assert result["status"] == "success"

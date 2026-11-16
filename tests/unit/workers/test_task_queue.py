@@ -445,7 +445,7 @@ class TestTriggerFunctions:
         with patch("workers.task_queue.enqueue_task", new_callable=AsyncMock, return_value=1) as m:
             await trigger_image_download("prop_42", ["img1.jpg", "img2.jpg"])
         payload = m.call_args[0][1]
-        assert payload["property_id"] == "prop_42"
+        assert payload["listing_id"] == "prop_42"
         assert payload["image_urls"] == ["img1.jpg", "img2.jpg"]
 
     async def test_trigger_image_download_task_type(self):

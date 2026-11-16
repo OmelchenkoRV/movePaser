@@ -12,7 +12,7 @@ from scraper.extractors.common import is_crash
 logger = logging.getLogger(__name__)
 
 
-async def extract_size(page, property_id):
+async def extract_size(page, listing_id):
     """Extract property size as integer (numeric value only)"""
     try:
         # Search all elements for size information
@@ -36,7 +36,7 @@ async def extract_size(page, property_id):
                         logger.debug(
                             "Property size found",
                             extra={
-                                "property_id": property_id,
+                                "listing_id": listing_id,
                                 "size": size_int,
                                 "source_text": text.strip(),
                             },
@@ -51,13 +51,13 @@ async def extract_size(page, property_id):
             raise
         logger.debug(
             "Could not extract size",
-            extra={"property_id": property_id},
+            extra={"listing_id": listing_id},
             exc_info=True,
         )
     return None
 
 
-async def extract_tenure(page, property_id):
+async def extract_tenure(page, listing_id):
     """Extract tenure information"""
     try:
         # Search all elements for tenure information
@@ -77,7 +77,7 @@ async def extract_tenure(page, property_id):
                         logger.debug(
                             "Tenure detected",
                             extra={
-                                "property_id": property_id,
+                                "listing_id": listing_id,
                                 "tenure": "Freehold",
                             },
                         )
@@ -86,7 +86,7 @@ async def extract_tenure(page, property_id):
                         logger.debug(
                             "Tenure detected",
                             extra={
-                                "property_id": property_id,
+                                "listing_id": listing_id,
                                 "tenure": "Leasehold",
                             },
                         )
@@ -100,13 +100,13 @@ async def extract_tenure(page, property_id):
             raise
         logger.debug(
             "Could not extract tenure",
-            extra={"property_id": property_id},
+            extra={"listing_id": listing_id},
             exc_info=True,
         )
     return None
 
 
-async def extract_council_tax_band(page, property_id):
+async def extract_council_tax_band(page, listing_id):
     """Extract council tax band (A-H)"""
     try:
         # Strategy 1: Look for specific dt/dd pairs with COUNCIL TAX
@@ -130,7 +130,7 @@ async def extract_council_tax_band(page, property_id):
                         logger.debug(
                             "Council tax band found",
                             extra={
-                                "property_id": property_id,
+                                "listing_id": listing_id,
                                 "council_tax_band": band,
                                 "source": "direct_label",
                             },
@@ -151,7 +151,7 @@ async def extract_council_tax_band(page, property_id):
                                 logger.debug(
                                     "Council tax band found",
                                     extra={
-                                        "property_id": property_id,
+                                        "listing_id": listing_id,
                                         "council_tax_band": band,
                                         "source": "parent_check",
                                     },
@@ -195,7 +195,7 @@ async def extract_council_tax_band(page, property_id):
                 logger.debug(
                     "Council tax band found",
                     extra={
-                        "property_id": property_id,
+                        "listing_id": listing_id,
                         "council_tax_band": band,
                         "source": "javascript",
                     },
@@ -206,7 +206,7 @@ async def extract_council_tax_band(page, property_id):
                 raise
             logger.debug(
                 "JavaScript council tax extraction failed",
-                extra={"property_id": property_id},
+                extra={"listing_id": listing_id},
                 exc_info=True,
             )
 
@@ -215,7 +215,7 @@ async def extract_council_tax_band(page, property_id):
             raise
         logger.debug(
             "Could not extract council tax band",
-            extra={"property_id": property_id},
+            extra={"listing_id": listing_id},
             exc_info=True,
         )
 

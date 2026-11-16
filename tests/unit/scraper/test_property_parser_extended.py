@@ -345,7 +345,7 @@ class TestExtractDetailsDataFields:
         data = await extract_property_details(
             page, "https://www.rightmove.co.uk/properties/12345/sold-house-prices"
         )
-        assert data["property_id"] == "12345"
+        assert data["listing_id"] == "12345"
 
     async def test_url_stored_in_data(self):
         page = _make_page()
@@ -580,7 +580,7 @@ class TestCrashPhraseShortCircuit:
 
         # Should NOT raise; data extraction degrades gracefully.
         data = await extract_property_details(page, URL)
-        assert data["property_id"] == "999"
+        assert data["listing_id"] == "999"
         # Multiple selectors were tried per get_text call - confirms swallow path.
         assert call_count["n"] > 1
 

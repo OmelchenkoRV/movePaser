@@ -115,7 +115,7 @@ class AddressRepository:
                 canonical_id = await conn.fetchval(
                     """SELECT a.id
                        FROM addresses a
-                       JOIN properties p ON p.address_id = a.id
+                       JOIN listing_snapshots p ON p.address_id = a.id
                        WHERE p.latitude  = $1
                          AND p.longitude = $2
                          AND a.place_id IS NOT NULL

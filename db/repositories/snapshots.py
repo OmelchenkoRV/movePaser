@@ -1,8 +1,8 @@
 """
 Property snapshot storage and reads.
 
-Owns the append-only `properties` snapshot table: change detection
-against the latest snapshot (`v_property_latest`, Alembic 014), the raw
+Owns the append-only `listing_snapshots` table: change detection
+against the latest snapshot (`v_listing_latest`, Alembic 014), the raw
 snapshot INSERT, coordinate backfill, and the read/stat queries. The
 insert_property ORCHESTRATION (lookup resolution, place hierarchy,
 address ladder) stays in DatabaseConnector - this repository only
@@ -23,7 +23,7 @@ class SnapshotRepository:
     def __init__(self, pool: asyncpg.Pool):
         self.pool = pool
 
-    async def get_latest_snapshot(self, property_id: str) -> Optional[Dict]:
+    async def get_latest_snapshot(self, listing_id: str) -> Optional[Dict]:
         """Get the most recent snapshot for a property.
 
         Returns lookup IDs (status_id, property_type_id, etc.) AND their
@@ -35,14 +35,14 @@ class SnapshotRepository:
         columns.
         """
         async with self.pool.acquire() as conn:
-            # Pattern B: drive the row pick via v_property_latest so
+            # Pattern B: drive the row pick via v_listing_latest so
             # this site shares the single "latest snapshot per
             # property" contract with the other callers; the joins
             # still resolve lookup names because the view selects
             # every column of the underlying row.
             row = await conn.fetchrow("""
                 SELECT
-                    p.property_id, p.price, p.status_id,
+                    p.listing_id, p.price, p.status_id,
                     p.bedrooms, p.bathrooms,
                     p.property_type_id, p.description,
                     p.latitude, p.longitude,
@@ -54,17 +54,17 @@ class SnapshotRepository:
                     pt.name                     AS property_type,
                     ot.name                     AS offer_type,
                     tt.name                     AS tenure
-                FROM v_property_latest p
+                FROM v_listing_latest p
                 LEFT JOIN addresses      a  ON a.id  = p.address_id
                 LEFT JOIN statuses       s  ON s.id  = p.status_id
                 LEFT JOIN property_types pt ON pt.id = p.property_type_id
                 LEFT JOIN offer_types    ot ON ot.id = p.offer_type_id
                 LEFT JOIN tenure_types   tt ON tt.id = p.tenure_id
-                WHERE p.property_id = $1
-            """, property_id)
+                WHERE p.listing_id = $1
+            """, listing_id)
             return dict(row) if row else None
 
-    async def has_changes(self, property_id: str, new_data: Dict) -> bool:
+    async def has_changes(self, listing_id: str, new_data: Dict) -> bool:
         """
         Check if the new data differs from the latest snapshot.
 
@@ -78,7 +78,7 @@ class SnapshotRepository:
         generate a new snapshot and trigger a notification.
         """
         async with self.pool.acquire() as conn:
-            # Pattern B: read from v_property_latest (Alembic 014) so
+            # Pattern B: read from v_listing_latest (Alembic 014) so
             # this caller shares the single "latest snapshot per
             # property" contract with get_all_properties_latest,
             # backfill_coordinates, image_tasks.update_property_images_in_db,
@@ -86,9 +86,9 @@ class SnapshotRepository:
             # shape once - we just SELECT.
             latest = await conn.fetchrow("""
                 SELECT price, status_id, offer_type_id, reduced_on
-                FROM v_property_latest
-                WHERE property_id = $1
-            """, property_id)
+                FROM v_listing_latest
+                WHERE listing_id = $1
+            """, listing_id)
 
         if not latest:
             # No previous snapshot, this is a new property
@@ -117,7 +117,7 @@ class SnapshotRepository:
             # with one record per skipped property in every Phase 2 run.
             logger.debug(
                 "No changes vs. latest snapshot",
-                extra={"property_id": property_id},
+                extra={"listing_id": listing_id},
             )
             return False
 
@@ -138,12 +138,12 @@ class SnapshotRepository:
             }
         logger.info(
             "Property change detected vs. latest snapshot",
-            extra={"property_id": property_id, "changes": changes},
+            extra={"listing_id": listing_id, "changes": changes},
         )
 
         return True
 
-    async def backfill_coordinates(self, property_id: str, coordinates: dict):
+    async def backfill_coordinates(self, listing_id: str, coordinates: dict):
         """
         Update latitude/longitude on the latest snapshot if currently NULL.
 
@@ -153,32 +153,32 @@ class SnapshotRepository:
         duplicate snapshots.
 
         Args:
-            property_id: Rightmove property ID
+            listing_id: Rightmove property ID
             coordinates: Dict with 'latitude' and 'longitude' keys
         """
         async with self.pool.acquire() as conn:
-            # Pattern B: scope the candidate via v_property_latest.
-            # The view returns exactly one row per property_id (the
+            # Pattern B: scope the candidate via v_listing_latest.
+            # The view returns exactly one row per listing_id (the
             # latest snapshot); the AND latitude IS NULL filter then
             # only fires when that row actually needs the backfill -
             # same semantics as the previous inline DISTINCT ON.
             updated = await conn.fetchval("""
-                UPDATE properties
+                UPDATE listing_snapshots
                 SET latitude  = $1,
                     longitude = $2
                 WHERE id = (
-                    SELECT id FROM v_property_latest
-                    WHERE property_id = $3
+                    SELECT id FROM v_listing_latest
+                    WHERE listing_id = $3
                       AND latitude IS NULL
                 )
                 RETURNING id
-            """, coordinates["latitude"], coordinates["longitude"], property_id)
+            """, coordinates["latitude"], coordinates["longitude"], listing_id)
 
         if updated:
             logger.info(
                 "Backfilled coordinates on latest snapshot",
                 extra={
-                    "property_id": property_id,
+                    "listing_id": listing_id,
                     "lat": coordinates["latitude"],
                     "lon": coordinates["longitude"],
                 },
@@ -203,8 +203,8 @@ class SnapshotRepository:
         async with self.pool.acquire() as conn:
             await conn.execute(
                 """
-                INSERT INTO properties (
-                    id, property_id, offer_type_id, property_type_id, status_id,
+                INSERT INTO listing_snapshots (
+                    id, listing_id, offer_type_id, property_type_id, status_id,
                     address_id, price,
                     latitude, longitude,
                     bedrooms, bathrooms, description,
@@ -212,7 +212,7 @@ class SnapshotRepository:
                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
                 """,
                 str(uuid.uuid4()),
-                data.get("property_id"),
+                data.get("listing_id"),
                 offer_type_id,
                 property_type_id,
                 status_id,
@@ -230,46 +230,46 @@ class SnapshotRepository:
                 data.get("council_tax_band")
             )
 
-    async def get_property_latest(self, property_id: str) -> Optional[Dict]:
+    async def get_property_latest(self, listing_id: str) -> Optional[Dict]:
         """Get the latest snapshot for a property by ID.
 
-        Pattern B: reads from v_property_latest (Alembic 014) so this
+        Pattern B: reads from v_listing_latest (Alembic 014) so this
         caller shares the single "latest snapshot per property"
         contract with has_changes, backfill_coordinates, image_tasks
         update path, freshness_audit, and get_all_properties_latest.
         """
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT * FROM v_property_latest WHERE property_id = $1",
-                property_id
+                "SELECT * FROM v_listing_latest WHERE listing_id = $1",
+                listing_id
             )
             return dict(row) if row else None
 
-    async def get_property_history(self, property_id: str) -> list:
+    async def get_property_history(self, listing_id: str) -> list:
         """Get all snapshots for a property (history)"""
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT * FROM properties WHERE property_id = $1 ORDER BY created_at DESC",
-                property_id
+                "SELECT * FROM listing_snapshots WHERE listing_id = $1 ORDER BY created_at DESC",
+                listing_id
             )
             return [dict(row) for row in rows]
 
     async def get_all_properties_latest(self) -> list:
         """Get the latest snapshot for each unique property.
 
-        Reads from the `v_property_latest` view (Alembic 014) so the
+        Reads from the `v_listing_latest` view (Alembic 014) so the
         DISTINCT ON shape isn't duplicated across callers.
         """
         async with self.pool.acquire() as conn:
-            rows = await conn.fetch("SELECT * FROM v_property_latest")
+            rows = await conn.fetch("SELECT * FROM v_listing_latest")
             return [dict(row) for row in rows]
 
-    async def get_snapshot_count(self, property_id: str) -> int:
+    async def get_snapshot_count(self, listing_id: str) -> int:
         """Get the number of snapshots for a property"""
         async with self.pool.acquire() as conn:
             result = await conn.fetchval(
-                "SELECT COUNT(*) FROM properties WHERE property_id = $1",
-                property_id
+                "SELECT COUNT(*) FROM listing_snapshots WHERE listing_id = $1",
+                listing_id
             )
             return result or 0
 
@@ -277,28 +277,28 @@ class SnapshotRepository:
         """Get database statistics"""
         async with self.pool.acquire() as conn:
             # Total snapshots
-            total_snapshots = await conn.fetchval("SELECT COUNT(*) FROM properties")
+            total_snapshots = await conn.fetchval("SELECT COUNT(*) FROM listing_snapshots")
 
             # Unique properties
             unique_properties = await conn.fetchval(
-                "SELECT COUNT(DISTINCT property_id) FROM properties"
+                "SELECT COUNT(DISTINCT listing_id) FROM listing_snapshots"
             )
 
             # Average price from latest snapshots only.
-            # Reads v_property_latest (Alembic 014) so the per-property
+            # Reads v_listing_latest (Alembic 014) so the per-property
             # DISTINCT ON isn't re-inlined.
             avg_price = await conn.fetchval("""
-                SELECT AVG(price) FROM v_property_latest WHERE price IS NOT NULL
+                SELECT AVG(price) FROM v_listing_latest WHERE price IS NOT NULL
             """)
 
             # Properties with price changes
             price_changes = await conn.fetchval("""
-                SELECT COUNT(DISTINCT property_id)
+                SELECT COUNT(DISTINCT listing_id)
                 FROM (
-                    SELECT property_id, COUNT(DISTINCT price) as price_count
-                    FROM properties
+                    SELECT listing_id, COUNT(DISTINCT price) as price_count
+                    FROM listing_snapshots
                     WHERE price IS NOT NULL
-                    GROUP BY property_id
+                    GROUP BY listing_id
                     HAVING COUNT(DISTINCT price) > 1
                 ) as changed
             """)

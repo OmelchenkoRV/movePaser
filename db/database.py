@@ -189,17 +189,17 @@ class DatabaseConnector:
             coordinates=coordinates,
         )
 
-    async def get_latest_snapshot(self, property_id: str) -> Optional[Dict]:
+    async def get_latest_snapshot(self, listing_id: str) -> Optional[Dict]:
         """Get the most recent snapshot for a property, with lookup names resolved."""
-        return await self._snapshots.get_latest_snapshot(property_id)
+        return await self._snapshots.get_latest_snapshot(listing_id)
 
-    async def has_changes(self, property_id: str, new_data: Dict) -> bool:
+    async def has_changes(self, listing_id: str, new_data: Dict) -> bool:
         """Check if the new data differs from the latest snapshot."""
-        return await self._snapshots.has_changes(property_id, new_data)
+        return await self._snapshots.has_changes(listing_id, new_data)
 
-    async def _backfill_coordinates(self, property_id: str, coordinates: dict):
+    async def _backfill_coordinates(self, listing_id: str, coordinates: dict):
         """Update latitude/longitude on the latest snapshot if currently NULL."""
-        await self._snapshots.backfill_coordinates(property_id, coordinates)
+        await self._snapshots.backfill_coordinates(listing_id, coordinates)
 
     async def insert_property(self, data: Dict, town_name: Optional[str] = None) -> tuple[bool, str]:
         """
@@ -214,7 +214,7 @@ class DatabaseConnector:
             status can be: 'inserted', 'skipped', 'error'
         """
         try:
-            property_id = data.get("property_id")
+            listing_id = data.get("listing_id")
 
             # Get or create offer type (if present)
             price_qualifier = data.get("price_qualifier")
@@ -239,18 +239,18 @@ class DatabaseConnector:
             data["tenure_id"] = tenure_type_id
 
             # Check if data has changed from latest snapshot
-            if not await self.has_changes(property_id, data):
+            if not await self.has_changes(listing_id, data):
                 # Backfill coordinates on the latest snapshot if they were missing
                 # (handles properties scraped before coordinate extraction was fixed)
                 coordinates = data.get("coordinates", {})
                 if coordinates.get("latitude") is not None:
-                    await self._backfill_coordinates(property_id, coordinates)
+                    await self._backfill_coordinates(listing_id, coordinates)
                 # Debug: same chatty no-op as the has_changes debug
                 # event - off at INFO so a stable day doesn't flood
                 # Loki with one record per skipped property.
                 logger.debug(
                     "Skip: no changes vs. latest snapshot",
-                    extra={"property_id": property_id},
+                    extra={"listing_id": listing_id},
                 )
                 return (True, 'skipped')
 
@@ -286,7 +286,7 @@ class DatabaseConnector:
                             logger.debug(
                                 "Town derived from postcode",
                                 extra={
-                                    "property_id": property_id,
+                                    "listing_id": listing_id,
                                     "postcode": postcode_value,
                                     "town": derived_town_name,
                                     "town_place_id": derived_town_id,
@@ -302,7 +302,7 @@ class DatabaseConnector:
                 logger.debug(
                     "Town fallback to search URL value",
                     extra={
-                        "property_id": property_id,
+                        "listing_id": listing_id,
                         "town": town_name,
                     },
                 )
@@ -348,7 +348,7 @@ class DatabaseConnector:
             # Backfill coordinates on older snapshots that are missing them
             # (handles rows created before coordinate extraction was working)
             if coordinates.get("latitude") is not None:
-                await self._backfill_coordinates(property_id, coordinates)
+                await self._backfill_coordinates(listing_id, coordinates)
 
             # Insert new snapshot
             await self._snapshots.insert_snapshot(
@@ -367,25 +367,25 @@ class DatabaseConnector:
             # for triage.
             logger.exception(
                 "Error inserting property",
-                extra={"property_id": data.get("property_id")},
+                extra={"listing_id": data.get("listing_id")},
             )
             return (False, 'error')
 
-    async def get_property_latest(self, property_id: str) -> Optional[Dict]:
+    async def get_property_latest(self, listing_id: str) -> Optional[Dict]:
         """Get the latest snapshot for a property by ID."""
-        return await self._snapshots.get_property_latest(property_id)
+        return await self._snapshots.get_property_latest(listing_id)
 
-    async def get_property_history(self, property_id: str) -> list:
+    async def get_property_history(self, listing_id: str) -> list:
         """Get all snapshots for a property (history)"""
-        return await self._snapshots.get_property_history(property_id)
+        return await self._snapshots.get_property_history(listing_id)
 
     async def get_all_properties_latest(self) -> list:
         """Get the latest snapshot for each unique property."""
         return await self._snapshots.get_all_properties_latest()
 
-    async def get_snapshot_count(self, property_id: str) -> int:
+    async def get_snapshot_count(self, listing_id: str) -> int:
         """Get the number of snapshots for a property"""
-        return await self._snapshots.get_snapshot_count(property_id)
+        return await self._snapshots.get_snapshot_count(listing_id)
 
     async def get_stats(self) -> Dict:
         """Get database statistics"""

@@ -211,7 +211,7 @@ All available pytest markers defined in `pytest.ini`:
 
 **Sample Data**:
 - `sample_property_data`, `sample_property_urls`
-- `sample_property_state`, `sample_search_config`
+- `sample_listing_state`, `sample_search_config`
 
 ### Integration Test Fixtures (`tests/integration/conftest.py`)
 

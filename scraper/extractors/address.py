@@ -62,9 +62,9 @@ def parse_address(address_str: str) -> dict:
     }
 
 
-async def extract_address(page, property_id) -> dict:
+async def extract_address(page, listing_id) -> dict:
     """Extract the display address and its parsed components."""
-    full_address = await get_text(page, ADDRESS_SELECTORS, property_id)
+    full_address = await get_text(page, ADDRESS_SELECTORS, listing_id)
     return {
         "full_address": full_address,
         "address_parts": parse_address(full_address),

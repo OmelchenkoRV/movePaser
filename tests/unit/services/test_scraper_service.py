@@ -177,14 +177,14 @@ class TestScraperService:
         sample_property_data
     ):
         """Property re-scraped but has_changes() finds nothing new -> no snapshot"""
-        property_state = {
-            'property_id': '123456789',
+        listing_state = {
+            'listing_id': '123456789',
             'url': 'https://test.url',
             'scrape_hash': 'abc123'
         }
 
         mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
-            return_value=[property_state]
+            return_value=[listing_state]
         )
         mock_property_state_service.manager.claim_property = AsyncMock(return_value=True)
 
@@ -212,14 +212,14 @@ class TestScraperService:
         sample_property_data
     ):
         """Test scraping property with changes"""
-        property_state = {
-            'property_id': '123456789',
+        listing_state = {
+            'listing_id': '123456789',
             'url': 'https://test.url',
             'scrape_hash': 'old_hash'
         }
 
         mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
-            return_value=[property_state]
+            return_value=[listing_state]
         )
         mock_property_state_service.manager.claim_property = AsyncMock(return_value=True)
 
@@ -247,14 +247,14 @@ class TestScraperService:
         mock_database
     ):
         """Test scraping removed property"""
-        property_state = {
-            'property_id': '123456789',
+        listing_state = {
+            'listing_id': '123456789',
             'url': 'https://test.url',
             'scrape_hash': 'old_hash'
         }
 
         mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
-            return_value=[property_state]
+            return_value=[listing_state]
         )
         mock_property_state_service.manager.claim_property = AsyncMock(return_value=True)
 
@@ -275,14 +275,14 @@ class TestScraperService:
         mock_property_state_service
     ):
         """Test scraping when property already claimed by another worker"""
-        property_state = {
-            'property_id': '123456789',
+        listing_state = {
+            'listing_id': '123456789',
             'url': 'https://test.url',
             'scrape_hash': 'old_hash'
         }
 
         mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
-            return_value=[property_state]
+            return_value=[listing_state]
         )
 
         # Claim fails (already claimed)
@@ -301,14 +301,14 @@ class TestScraperService:
         mock_property_scrapes_service
     ):
         """Test scraping handles errors gracefully"""
-        property_state = {
-            'property_id': '123456789',
+        listing_state = {
+            'listing_id': '123456789',
             'url': 'https://test.url',
             'scrape_hash': 'old_hash'
         }
 
         mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
-            return_value=[property_state]
+            return_value=[listing_state]
         )
         mock_property_state_service.manager.claim_property = AsyncMock(return_value=True)
 
@@ -339,19 +339,19 @@ class TestScraperService:
         (Regression: property 172330115 emailed a 'Price not available -
         N/A bed Unknown type' card with a Google Analytics description.)
         """
-        property_state = {
-            'property_id': '172330115',
+        listing_state = {
+            'listing_id': '172330115',
             'url': 'https://test.url/properties/172330115/',
             'scrape_hash': 'old_hash'
         }
 
         mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
-            return_value=[property_state]
+            return_value=[listing_state]
         )
         mock_property_state_service.manager.claim_property = AsyncMock(return_value=True)
         mock_property_detail_page.is_removed = AsyncMock(return_value=False)
         mock_property_detail_page.extract_details = AsyncMock(return_value={
-            'property_id': '172330115',
+            'listing_id': '172330115',
             'price': None,
             'full_address': None,
             'bedrooms': None,
@@ -401,13 +401,13 @@ class TestScraperService:
 
         mock_property_detail_page.load_property = AsyncMock(side_effect=hang_forever)
 
-        property_state = {
-            'property_id': 'stuck_prop',
+        listing_state = {
+            'listing_id': 'stuck_prop',
             'url': 'https://test.url',
             'scrape_hash': 'h',
         }
         mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
-            return_value=[property_state]
+            return_value=[listing_state]
         )
         mock_property_state_service.manager.claim_property = AsyncMock(return_value=True)
 
@@ -422,19 +422,19 @@ class TestScraperService:
         assert args[0] == 'stuck_prop'
         assert 'watchdog' in args[1].lower()
 
-        # property_scrapes row written so the timeout is visible in the audit
-        # feed (this was the logging gap: previously only property_state was
+        # listing_scrapes row written so the timeout is visible in the audit
+        # feed (this was the logging gap: previously only listing_state was
         # updated and "failed scrapes in the last hour" queries returned 0).
         mock_property_scrapes_service.manager.record_scrape.assert_called()
         scrape_call_kwargs = mock_property_scrapes_service.manager.record_scrape.call_args.kwargs
-        assert scrape_call_kwargs.get('property_id') == 'stuck_prop'
+        assert scrape_call_kwargs.get('listing_id') == 'stuck_prop'
         assert scrape_call_kwargs.get('scrape_status') == 'failed'
         assert 'watchdog' in (scrape_call_kwargs.get('error_message') or '').lower()
 
         # Browser was restarted after the timeout because the page is poisoned
         on_browser_crash.assert_called_once()
 
-    async def test_smart_scrape_target_crashed_records_to_property_scrapes(
+    async def test_smart_scrape_target_crashed_records_to_listing_scrapes(
         self,
         mock_search_results_page,
         mock_property_detail_page,
@@ -445,8 +445,8 @@ class TestScraperService:
         """
         Crash-path audit gap: when extract_details raises "Target crashed"
         (Playwright tab died mid-extraction), the service must write a
-        property_scrapes row AS WELL AS update property_state. Without the
-        property_scrapes write the failure is invisible to "what failed
+        listing_scrapes row AS WELL AS update listing_state. Without the
+        listing_scrapes write the failure is invisible to "what failed
         today" queries (the symptom that produced 0 rows even when crashes
         had happened).
         """
@@ -471,7 +471,7 @@ class TestScraperService:
 
         mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
             return_value=[{
-                'property_id': 'crashed_prop',
+                'listing_id': 'crashed_prop',
                 'url': 'https://test.url',
                 'scrape_hash': 'h',
             }]
@@ -483,15 +483,15 @@ class TestScraperService:
         assert result['total_checked'] == 1
         assert result['errors'] == 1
 
-        # property_state updated
+        # listing_state updated
         mark_failed_args, _ = mock_property_state_service.manager.mark_failed.call_args
         assert mark_failed_args[0] == 'crashed_prop'
         assert 'target crashed' in mark_failed_args[1].lower()
 
-        # AND property_scrapes audit row written - this is what was missing
+        # AND listing_scrapes audit row written - this is what was missing
         mock_property_scrapes_service.manager.record_scrape.assert_called()
         scrape_kwargs = mock_property_scrapes_service.manager.record_scrape.call_args.kwargs
-        assert scrape_kwargs.get('property_id') == 'crashed_prop'
+        assert scrape_kwargs.get('listing_id') == 'crashed_prop'
         assert scrape_kwargs.get('scrape_status') == 'failed'
         assert 'target crashed' in (scrape_kwargs.get('error_message') or '').lower()
 
@@ -532,7 +532,7 @@ class TestHandleRemovedPropertyInheritance:
         # them in the data dict passed to db.insert_property - and
         # crucially must include address_id.
         mock_database.get_latest_snapshot = AsyncMock(return_value={
-            'property_id': '171522491',
+            'listing_id': '171522491',
             'price': 305000,
             'bedrooms': '4',
             'property_type': 'Terraced house',

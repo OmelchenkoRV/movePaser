@@ -144,13 +144,13 @@ class TestExtractPropertyDetails:
 
     async def test_returns_dict_with_required_keys(self, basic_page):
         data = await extract_property_details(basic_page, self.URL)
-        for key in ("url", "property_id", "timestamp", "removed", "price",
+        for key in ("url", "listing_id", "timestamp", "removed", "price",
                     "full_address", "address_parts", "coordinates", "images"):
             assert key in data
 
     async def test_property_id_extracted_from_url(self, basic_page):
         data = await extract_property_details(basic_page, self.URL)
-        assert data["property_id"] == "123456"
+        assert data["listing_id"] == "123456"
 
     async def test_price_parsed_to_int(self):
         page = _make_page(price_text="£350,000")

@@ -187,8 +187,8 @@ class TestSmartScrapeAggregation:
     ):
         """Two properties: one no-change, one changed→inserted."""
         props = [
-            {"property_id": "aaa", "url": "https://u1", "scrape_hash": "same"},
-            {"property_id": "bbb", "url": "https://u2", "scrape_hash": "old"},
+            {"listing_id": "aaa", "url": "https://u1", "scrape_hash": "same"},
+            {"listing_id": "bbb", "url": "https://u2", "scrape_hash": "old"},
         ]
         mock_property_state_service.manager.get_properties_to_recheck = AsyncMock(
             return_value=props

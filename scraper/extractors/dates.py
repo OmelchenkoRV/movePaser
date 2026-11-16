@@ -15,7 +15,7 @@ from scraper.extractors.common import is_crash
 logger = logging.getLogger(__name__)
 
 
-async def _extract_listing_date(page, property_id, verb):
+async def _extract_listing_date(page, listing_id, verb):
     """Scan text blocks for '<verb> ...' date phrasing; verb is 'added' or 'reduced'."""
     label = f"{verb.capitalize()}-on date"
     date_key = f"{verb}_on"
@@ -34,7 +34,7 @@ async def _extract_listing_date(page, property_id, verb):
                         logger.debug(
                             f"{label} inferred",
                             extra={
-                                "property_id": property_id,
+                                "listing_id": listing_id,
                                 date_key: today_str,
                                 "source": "today",
                             },
@@ -48,7 +48,7 @@ async def _extract_listing_date(page, property_id, verb):
                         logger.debug(
                             f"{label} inferred",
                             extra={
-                                "property_id": property_id,
+                                "listing_id": listing_id,
                                 date_key: yesterday_str,
                                 "source": "yesterday",
                             },
@@ -64,7 +64,7 @@ async def _extract_listing_date(page, property_id, verb):
                         logger.debug(
                             f"{label} inferred",
                             extra={
-                                "property_id": property_id,
+                                "listing_id": listing_id,
                                 date_key: past_date_str,
                                 "days_ago": days,
                                 "source": "days_ago",
@@ -79,7 +79,7 @@ async def _extract_listing_date(page, property_id, verb):
                         logger.debug(
                             f"{label} found",
                             extra={
-                                "property_id": property_id,
+                                "listing_id": listing_id,
                                 date_key: date_str,
                                 "source": "explicit",
                             },
@@ -94,17 +94,17 @@ async def _extract_listing_date(page, property_id, verb):
             raise
         logger.debug(
             f"Could not extract '{verb.capitalize()} on' date",
-            extra={"property_id": property_id},
+            extra={"listing_id": listing_id},
             exc_info=True,
         )
     return None
 
 
-async def extract_added_on(page, property_id):
+async def extract_added_on(page, listing_id):
     """Extract 'Added on' date"""
-    return await _extract_listing_date(page, property_id, 'added')
+    return await _extract_listing_date(page, listing_id, 'added')
 
 
-async def extract_reduced_on(page, property_id):
+async def extract_reduced_on(page, listing_id):
     """Extract 'Reduced on' date"""
-    return await _extract_listing_date(page, property_id, 'reduced')
+    return await _extract_listing_date(page, listing_id, 'reduced')

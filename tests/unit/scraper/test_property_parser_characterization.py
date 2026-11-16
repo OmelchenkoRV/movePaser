@@ -116,7 +116,7 @@ async def test_full_output_dict_pinned():
 
     assert data == {
         "url": URL,
-        "property_id": "987654",
+        "listing_id": "987654",
         "removed": False,
         "status": "SOLD STC",
         "status_extraction_failed": False,
@@ -149,7 +149,7 @@ async def test_output_key_order_pinned():
 
     assert list(data.keys()) == [
         "url",
-        "property_id",
+        "listing_id",
         "timestamp",
         "removed",
         "status",

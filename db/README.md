@@ -46,7 +46,7 @@ Each time the scraper runs:
 ### Example
 
 ```
-id (UUID)          | property_id | price     | status    | reduced_on   | created_at
+id (UUID)          | listing_id | price     | status    | reduced_on   | created_at
 -------------------|-------------|-----------|-----------|--------------|-------------------
 abc-123-def        | 169356884   | 300000    | NULL      | NULL         | 2026-01-30 10:00
 xyz-456-ghi        | 169356884   | 290000    | NULL      | 30/01/2026   | 2026-01-31 10:00  ← Price dropped
@@ -68,9 +68,9 @@ A new snapshot is created when **any** of these fields change:
 
 **properties** - Immutable property snapshots
 ```sql
-CREATE TABLE properties (
+CREATE TABLE listing_snapshots (
     id UUID PRIMARY KEY,
-    property_id VARCHAR(50) NOT NULL,
+    listing_id VARCHAR(50) NOT NULL,
     town_id INTEGER REFERENCES towns(id),
     offer_type_id INTEGER REFERENCES offer_types(id),
     property_type_id INTEGER REFERENCES property_types(id),
@@ -125,8 +125,8 @@ CREATE TABLE places (
 ```sql
 -- View price history for a property
 SELECT price, status_id, reduced_on, created_at
-FROM properties
-WHERE property_id = '169356884'
+FROM listing_snapshots
+WHERE listing_id = '169356884'
 ORDER BY created_at DESC;
 ```
 
@@ -135,11 +135,11 @@ ORDER BY created_at DESC;
 ```sql
 -- Properties where price decreased
 WITH ranked AS (
-    SELECT property_id, price, created_at, reduced_on,
-           LAG(price) OVER (PARTITION BY property_id ORDER BY created_at) as prev_price
-    FROM properties
+    SELECT listing_id, price, created_at, reduced_on,
+           LAG(price) OVER (PARTITION BY listing_id ORDER BY created_at) as prev_price
+    FROM listing_snapshots
 )
-SELECT DISTINCT property_id, price, prev_price, reduced_on, created_at
+SELECT DISTINCT listing_id, price, prev_price, reduced_on, created_at
 FROM ranked
 WHERE price < prev_price
 ORDER BY created_at DESC;
@@ -149,8 +149,8 @@ ORDER BY created_at DESC;
 
 ```sql
 -- See when properties went to "SOLD STC"
-SELECT p.property_id, p.full_address, p.price, s.name as status, p.created_at
-FROM properties p
+SELECT p.listing_id, p.full_address, p.price, s.name as status, p.created_at
+FROM listing_snapshots p
 LEFT JOIN statuses s ON p.status_id = s.id
 WHERE s.name LIKE '%SOLD%'
 ORDER BY p.created_at DESC;
@@ -160,23 +160,23 @@ ORDER BY p.created_at DESC;
 
 ```sql
 -- Latest snapshot for each property
-SELECT DISTINCT ON (property_id)
-    property_id, price, full_address, bedrooms, bathrooms,
+SELECT DISTINCT ON (listing_id)
+    listing_id, price, full_address, bedrooms, bathrooms,
     size, council_tax_band, tenure, added_on, reduced_on
-FROM properties
-ORDER BY property_id, created_at DESC;
+FROM listing_snapshots
+ORDER BY listing_id, created_at DESC;
 ```
 
 ### 5. Filter by Property Features
 
 ```sql
 -- Properties with specific criteria
-SELECT DISTINCT ON (property_id) *
-FROM properties
+SELECT DISTINCT ON (listing_id) *
+FROM listing_snapshots
 WHERE size > 1000
   AND council_tax_band IN ('C', 'D')
   AND bathrooms >= '2'
-ORDER BY property_id, created_at DESC, price ASC;
+ORDER BY listing_id, created_at DESC, price ASC;
 ```
 
 ### 6. Geographic Queries (Hierarchical)
@@ -189,14 +189,14 @@ WITH RECURSIVE place_tree AS (
     SELECT p.id FROM places p
     INNER JOIN place_tree pt ON p.parent_id = pt.id
 )
-SELECT DISTINCT ON (p.property_id) p.*
-FROM properties p
+SELECT DISTINCT ON (p.listing_id) p.*
+FROM listing_snapshots p
 WHERE p.postcode_id IN (
     SELECT id FROM places
     WHERE id IN (SELECT id FROM place_tree)
       AND place_type = 'postcode'
 )
-ORDER BY p.property_id, p.created_at DESC;
+ORDER BY p.listing_id, p.created_at DESC;
 ```
 
 ## Database Maintenance
@@ -254,5 +254,5 @@ when their contents were folded into 012.
 - Use provided SQL queries for analysis
 - Old snapshots are kept forever (manual cleanup if needed)
 - Each snapshot is immutable - never modified after creation
-- Use `DISTINCT ON (property_id)` to get latest state
+- Use `DISTINCT ON (listing_id)` to get latest state
 - Leverage window functions for price change analysis

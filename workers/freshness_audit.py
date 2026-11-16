@@ -81,7 +81,7 @@ PROPERTY_DATA_PATTERN = re.compile(
 @dataclass
 class FreshnessSignal:
     """What the lightweight check observed for one property."""
-    property_id: str
+    listing_id: str
     http_status: Optional[int]
     removed: bool
     current_price: Optional[int]
@@ -150,12 +150,12 @@ def extract_price_and_status(
 
 async def check_property(
     session: aiohttp.ClientSession,
-    property_id: str,
+    listing_id: str,
     semaphore: asyncio.Semaphore,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> FreshnessSignal:
     """Single property HTTP check. Polite, low-budget, no JS rendering."""
-    url = f"https://www.rightmove.co.uk/properties/{property_id}"
+    url = f"https://www.rightmove.co.uk/properties/{listing_id}"
     async with semaphore:
         try:
             timeout = aiohttp.ClientTimeout(total=timeout_seconds)
@@ -165,7 +165,7 @@ async def check_property(
                 # "removed by agent" banner most of the time).
                 if resp.status in (404, 410):
                     return FreshnessSignal(
-                        property_id=property_id,
+                        listing_id=listing_id,
                         http_status=resp.status,
                         removed=True,
                         current_price=None,
@@ -173,7 +173,7 @@ async def check_property(
                     )
                 if resp.status != 200:
                     return FreshnessSignal(
-                        property_id=property_id,
+                        listing_id=listing_id,
                         http_status=resp.status,
                         removed=False,
                         current_price=None,
@@ -183,7 +183,7 @@ async def check_property(
                 html = await resp.text()
         except (asyncio.TimeoutError, aiohttp.ClientError) as e:
             return FreshnessSignal(
-                property_id=property_id,
+                listing_id=listing_id,
                 http_status=None,
                 removed=False,
                 current_price=None,
@@ -195,7 +195,7 @@ async def check_property(
     property_data = parse_property_data(html) or {}
     price, status_text = extract_price_and_status(property_data)
     return FreshnessSignal(
-        property_id=property_id,
+        listing_id=listing_id,
         http_status=200,
         removed=removed,
         current_price=price,
@@ -209,30 +209,30 @@ async def fetch_candidates(
 ) -> List[Dict[str, Any]]:
     """Pick `batch_size` completed properties, oldest-checked first.
 
-    Joins property_state with the latest snapshot per property so the
+    Joins listing_state with the latest snapshot per property so the
     drift comparison later doesn't need a second round-trip per row.
     """
-    # Reads v_property_latest (Alembic 014) for the per-property latest
-    # row, then joins property_state for the audit cohort filter and
+    # Reads v_listing_latest (Alembic 014) for the per-property latest
+    # row, then joins listing_state for the audit cohort filter and
     # statuses for the OFF THE MARKET filter. The DISTINCT ON shape
     # used to live inline here; the view extracts it so this query
     # reads top-to-bottom without a subquery indirection.
     #
     # NB: Properties currently OFF THE MARKET are EXCLUDED from the audit
     # pool. The terminal status covers withdrawn, sold-and-delisted, and
-    # re-listing - Rightmove gives re-listings new property_ids, so a
+    # re-listing - Rightmove gives re-listings new listing_ids, so a
     # property currently OFF THE MARKET will never legitimately transition
     # back to 'available' under the same id. Including them burns audit
     # capacity (and a Rightmove HTTP request per check) on confirming what
     # we already know.
     rows = await conn.fetch(
         """
-        SELECT vpl.property_id,
+        SELECT vpl.listing_id,
                vpl.price            AS latest_price,
                s.name               AS latest_status_name,
                ps.last_checked_at
-        FROM v_property_latest vpl
-        JOIN property_state ps ON ps.property_id = vpl.property_id
+        FROM v_listing_latest vpl
+        JOIN listing_state ps ON ps.listing_id = vpl.listing_id
         LEFT JOIN statuses s    ON s.id = vpl.status_id
         WHERE ps.scrape_status = 'completed'
           AND (s.name IS NULL OR LOWER(s.name) <> 'off the market')
@@ -269,7 +269,7 @@ def _normalise(s: Optional[str]) -> str:
     return cleaned
 
 
-async def _mark_idle(conn: asyncpg.Connection, property_id: str) -> None:
+async def _mark_idle(conn: asyncpg.Connection, listing_id: str) -> None:
     # Also bumps last_checked_at. The audit HAS just checked this property
     # over HTTP - the re-queue only signals that Phase 2 should confirm
     # with Playwright. Without bumping the timestamp, re-queued rows
@@ -278,22 +278,22 @@ async def _mark_idle(conn: asyncpg.Connection, property_id: str) -> None:
     # be far below the audit's nominal capacity (~37/day net vs ~100/day
     # configured).
     await conn.execute(
-        """UPDATE property_state
+        """UPDATE listing_state
               SET scrape_status   = 'idle',
                   retry_count     = 0,
                   last_error      = NULL,
                   last_checked_at = now()
-            WHERE property_id = $1""",
-        property_id,
+            WHERE listing_id = $1""",
+        listing_id,
     )
 
 
-async def _bump_check_timestamp(conn: asyncpg.Connection, property_id: str) -> None:
+async def _bump_check_timestamp(conn: asyncpg.Connection, listing_id: str) -> None:
     await conn.execute(
-        """UPDATE property_state
+        """UPDATE listing_state
               SET last_checked_at = now()
-            WHERE property_id = $1""",
-        property_id,
+            WHERE listing_id = $1""",
+        listing_id,
     )
 
 
@@ -316,7 +316,7 @@ async def decide_and_apply(
                             audit summary understates the true error
                             count (checked won't add up).
     """
-    pid = candidate["property_id"]
+    pid = candidate["listing_id"]
 
     if signal.error is not None:
         return "errors"
@@ -325,7 +325,7 @@ async def decide_and_apply(
         await _mark_idle(conn, pid)
         logger.info(
             "Removal signal detected, re-queued for Phase 2",
-            extra={"property_id": pid, "http_status": signal.http_status},
+            extra={"listing_id": pid, "http_status": signal.http_status},
         )
         return "re_queued_removed"
 
@@ -338,7 +338,7 @@ async def decide_and_apply(
         logger.info(
             "Price drift, re-queued for Phase 2",
             extra={
-                "property_id": pid,
+                "listing_id": pid,
                 "old_price": latest_price,
                 "new_price": signal.current_price,
             },
@@ -359,7 +359,7 @@ async def decide_and_apply(
             logger.info(
                 "Status drift, re-queued for Phase 2",
                 extra={
-                    "property_id": pid,
+                    "listing_id": pid,
                     "old_status": candidate.get("latest_status_name"),
                     "new_status": signal.current_status_text,
                 },
@@ -405,7 +405,7 @@ async def run_freshness_audit(
         }
         async with aiohttp.ClientSession(headers=headers) as session:
             signals = await asyncio.gather(*[
-                check_property(session, c["property_id"], semaphore)
+                check_property(session, c["listing_id"], semaphore)
                 for c in candidates
             ])
 
@@ -426,7 +426,7 @@ async def run_freshness_audit(
                 # bug that made the summary counters not add up.
                 logger.error(
                     "Unknown audit outcome; discarding to keep summary honest",
-                    extra={"outcome": outcome, "property_id": candidate["property_id"]},
+                    extra={"outcome": outcome, "listing_id": candidate["listing_id"]},
                 )
                 stats["errors"] += 1
                 continue
