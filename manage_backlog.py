@@ -58,6 +58,20 @@ def gh(*args: str, stdin: str | None = None) -> str:
     return result.stdout.strip()
 
 
+def gh_retry(*args: str, attempts: int = 4) -> str:
+    """Run a gh command that is safe to repeat, retrying when GitHub itself fails."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return gh(*args)
+        except GhError as e:
+            if attempt == attempts:
+                raise
+            wait = 5 * attempt
+            log.warning("GitHub call failed (%s). Trying again in %d seconds.", str(e).splitlines()[0][:120], wait)
+            time.sleep(wait)
+    raise AssertionError("unreachable")
+
+
 def slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:60]
 
@@ -238,7 +252,7 @@ def fill_project(repo: str, title: str, items: list[dict], state: dict, state_pa
         record = state["issues"][item["key"]]
         if record["in_project"]:
             continue
-        gh("project", "item-add", number, "--owner", owner, "--url", record["url"])
+        gh_retry("project", "item-add", number, "--owner", owner, "--url", record["url"])
         record["in_project"] = True
         save_state(state_path, state)
         time.sleep(pause)
