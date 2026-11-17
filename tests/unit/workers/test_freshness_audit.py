@@ -2,8 +2,8 @@
 Unit tests for workers/freshness_audit.py.
 
 Covers:
-- Pure helpers (`detect_removal`, `parse_property_data`,
-  `extract_price_and_status`) - no network, no DB.
+- Pure helpers (`detect_removal`, `decode_page_model`, `read_listing_page`,
+  `parse_price`, `resolve_status`) - no network, no DB.
 - `decide_and_apply()` outcomes for the four code paths:
     - removal signal -> re_queued_removed (UPDATE to idle)
     - price drift    -> re_queued_drift   (UPDATE to idle)
@@ -11,27 +11,94 @@ Covers:
     - no drift       -> unchanged         (UPDATE last_checked_at)
     - error          -> error             (no UPDATE)
 - `check_property()` short-circuit on 404/410 returning removed=True
-  without parsing HTML.
+  without parsing HTML, and the packed page read on 200.
+- `run_freshness_audit()` summary, including the unreadable-page count.
 - Signatures: the handler is a coroutine and registered in TASK_HANDLERS.
+
+Synthetic pages are built with pack_page(), which packs a nested
+structure the way Rightmove does. Saved real pages live in
+tests/fixtures/rightmove/ and are tested in test_freshness_audit_fixtures.py.
 """
+import asyncio
 import inspect
 import json
+import logging
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 
+from workers import freshness_audit
 from workers.freshness_audit import (
+    DEFAULT_STATUS_TAGS,
     FreshnessSignal,
+    ListingPage,
     detect_removal,
-    parse_property_data,
-    extract_price_and_status,
+    decode_page_model,
+    read_listing_page,
+    parse_price,
+    resolve_status,
+    fetch_known_statuses,
     decide_and_apply,
     check_property,
     fetch_candidates,
+    run_freshness_audit,
 )
 from workers.task_handlers import TASK_HANDLERS, freshness_audit_handler
 
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
+
+
+# ---------------------------------------------------------------------------
+# Synthetic packed pages
+# ---------------------------------------------------------------------------
+
+
+def pack(root):
+    """Flatten a nested structure into Rightmove's packed array.
+
+    Entry 0 is the root. Inside every object and list each value is
+    replaced by the index of the entry that holds it.
+    """
+    packed = []
+
+    def add(value):
+        index = len(packed)
+        packed.append(None)
+        if isinstance(value, dict):
+            packed[index] = {k: add(v) for k, v in value.items()}
+        elif isinstance(value, list):
+            packed[index] = [add(v) for v in value]
+        else:
+            packed[index] = value
+        return index
+
+    add(root)
+    return packed
+
+
+def pack_page(root, after=';window.__CONFIG = {"a": {"b": 1}};'):
+    """A listing page whose script tag holds the packed model and, like the
+    real page, more statements after it."""
+    outer = {"data": json.dumps(pack(root)), "encoding": "on"}
+    return (
+        "<html><head><script>window.__PAGE_MODEL = "
+        f"{json.dumps(outer)}{after}</script></head>"
+        '<body><div data-testid="primaryPrice">ignored</div></body></html>'
+    )
+
+
+def listing_root(price="£350,000", tags=("SOLD_STC",), branch_id=1234,
+                 branch_name="Example Estates, Townsville", **extra):
+    property_data = {
+        "id": "100000001",
+        "status": {"published": True, "archived": False},
+        "prices": {"primaryPrice": price, "displayPriceQualifier": ""},
+        "customer": {"branchId": branch_id, "branchDisplayName": branch_name},
+    }
+    if tags is not None:
+        property_data["tags"] = list(tags)
+    property_data.update(extra)
+    return {"propertyData": property_data, "metadata": {"currencyCode": "GBP"}}
 
 
 # ---------------------------------------------------------------------------
@@ -58,6 +125,18 @@ class TestDetectRemoval:
         html = "<p>This PROPERTY has been REMOVED by the agent.</p>"
         assert detect_removal(html) is True
 
+    def test_phrase_split_by_react_comment_markers(self):
+        """How the current server-rendered page carries the phrase."""
+        html = (
+            '<div class="G06CN0MiLVQm18HQo9V0">This property has been removed by the '
+            "<!-- -->agent<!-- -->.</div>"
+        )
+        assert detect_removal(html) is True
+
+    def test_phrase_split_across_lines(self):
+        html = "<p>This property has been\n   removed by the agent.</p>"
+        assert detect_removal(html) is True
+
     def test_live_page_html_returns_false(self):
         # Live page: neither signal present.
         html = '<div data-testid="primaryPrice">£300,000</div>'
@@ -76,56 +155,168 @@ class TestDetectRemoval:
         assert detect_removal(html) is False
 
 
-class TestParsePropertyData:
-    def test_extracts_propertydata_object(self):
+class TestDecodePageModel:
+    def test_decodes_packed_array(self):
+        packed = decode_page_model(pack_page(listing_root()))
+        assert isinstance(packed, list)
+        assert isinstance(packed[0], dict)
+        assert "propertyData" in packed[0]
+
+    def test_stops_after_one_json_value(self):
+        """The script tag carries more statements after the assignment,
+        some with braces of their own. Only the first value is decoded."""
+        html = pack_page(listing_root(), after='; window.x = {"data": "nope"}; if (a) { b(); }')
+        assert decode_page_model(html) is not None
+
+    def test_none_when_page_model_absent(self):
+        assert decode_page_model("<html><body>no page model here</body></html>") is None
+
+    def test_none_for_legacy_property_data_only(self):
+        """The legacy assignment the old parser read is not enough."""
         html = (
-            '<script>window.PAGE_MODEL.propertyData = '
+            "<script>window.PAGE_MODEL.propertyData = "
+            '{"prices":{"primaryPrice":"£300,000"}};</script>'
+        )
+        assert decode_page_model(html) is None
+
+    def test_none_when_data_is_not_plain_json(self):
+        html = '<script>window.__PAGE_MODEL = {"data": "H4sIAAAAAAAA/6tWSkksSVSyUkpKLE5VqgUA", "encoding": "on"};</script>'
+        assert decode_page_model(html) is None
+
+    def test_none_when_outer_value_is_broken(self):
+        html = "<script>window.__PAGE_MODEL = {data: broken};</script>"
+        assert decode_page_model(html) is None
+
+    def test_none_when_data_is_not_an_array(self):
+        outer = {"data": json.dumps({"propertyData": {}}), "encoding": "on"}
+        html = f"<script>window.__PAGE_MODEL = {json.dumps(outer)};</script>"
+        assert decode_page_model(html) is None
+
+
+class TestParsePrice:
+    @pytest.mark.parametrize("text, expected", [
+        ("£300,000", 300000),
+        ("  £1,250,000 pcm", 1250000),
+        ("Guide Price £425,000", 425000),
+        ("£300,000 to £325,000", 300000),
+        ("POA", None),
+        ("", None),
+        (None, None),
+        (350000, None),
+    ])
+    def test_parse_price(self, text, expected):
+        assert parse_price(text) == expected
+
+
+class TestReadListingPage:
+    def test_reads_price_tags_and_agent(self):
+        page = read_listing_page(pack_page(listing_root()))
+        assert page == ListingPage(
+            price=350000,
+            tags=["SOLD_STC"],
+            branch_id=1234,
+            branch_name="Example Estates, Townsville",
+        )
+
+    def test_page_without_tags_entry_has_tags_none(self):
+        page = read_listing_page(pack_page(listing_root(tags=None)))
+        assert page.tags is None
+        assert page.price == 350000
+
+    def test_page_with_empty_tags_has_empty_list(self):
+        page = read_listing_page(pack_page(listing_root(tags=())))
+        assert page.tags == []
+
+    def test_several_tags_kept_in_order(self):
+        page = read_listing_page(pack_page(listing_root(tags=("NEW_HOME", "UNDER_OFFER"))))
+        assert page.tags == ["NEW_HOME", "UNDER_OFFER"]
+
+    def test_price_on_application_reads_as_none(self):
+        page = read_listing_page(pack_page(listing_root(price="POA")))
+        assert page.price is None
+        assert page.tags == ["SOLD_STC"]
+
+    def test_status_entry_is_not_read_as_sale_status(self):
+        """propertyData.status only says published/archived; the sale
+        status comes from tags alone."""
+        page = read_listing_page(pack_page(listing_root(tags=(), status="SOLD_STC")))
+        assert page.tags == []
+        assert resolve_status(page.tags, DEFAULT_STATUS_TAGS) == ("", [])
+
+    def test_none_without_property_data(self):
+        assert read_listing_page(pack_page({"metadata": {}})) is None
+
+    def test_none_for_legacy_page(self):
+        html = (
+            "<script>window.PAGE_MODEL.propertyData = "
             '{"prices":{"primaryPrice":"£300,000"},"status":"FOR_SALE"};</script>'
         )
-        result = parse_property_data(html)
-        assert result is not None
-        assert result["prices"]["primaryPrice"] == "£300,000"
-        assert result["status"] == "FOR_SALE"
+        assert read_listing_page(html) is None
 
-    def test_returns_none_when_pattern_absent(self):
-        html = "<html><body>no page model here</body></html>"
-        assert parse_property_data(html) is None
+    def test_references_outside_the_array_read_as_missing(self):
+        """Negative numbers are markers, and a broken index must not raise."""
+        packed = pack(listing_root())
+        root = packed[0]
+        property_data = packed[root["propertyData"]]
+        property_data["prices"] = -1
+        property_data["customer"] = len(packed) + 10
+        outer = {"data": json.dumps(packed), "encoding": "on"}
+        html = f"<script>window.__PAGE_MODEL = {json.dumps(outer)};</script>"
 
-    def test_returns_none_on_invalid_json(self):
-        html = "<script>window.PAGE_MODEL.propertyData = {invalid json};</script>"
-        assert parse_property_data(html) is None
+        page = read_listing_page(html)
+
+        assert page.price is None
+        assert page.branch_id is None
+        assert page.branch_name is None
+        assert page.tags == ["SOLD_STC"]
+
+    def test_tags_held_inline_are_read_too(self):
+        packed = pack(listing_root(tags=()))
+        property_data = packed[packed[0]["propertyData"]]
+        packed[property_data["tags"]] = ["UNDER_OFFER"]
+        outer = {"data": json.dumps(packed), "encoding": "on"}
+        html = f"<script>window.__PAGE_MODEL = {json.dumps(outer)};</script>"
+
+        assert read_listing_page(html).tags == ["UNDER_OFFER"]
 
 
-class TestExtractPriceAndStatus:
-    def test_price_parsed_from_primary_price_string(self):
-        price, status = extract_price_and_status(
-            {"prices": {"primaryPrice": "£300,000"}}
-        )
-        assert price == 300000
+class TestResolveStatus:
+    def test_known_tag_matches_after_normalisation(self):
+        assert resolve_status(["SOLD_STC"], DEFAULT_STATUS_TAGS) == ("SOLD_STC", [])
 
-    def test_price_strips_non_digit_characters(self):
-        price, _ = extract_price_and_status(
-            {"prices": {"primaryPrice": "  £1,250,000 pcm"}}
-        )
-        assert price == 1250000
-
-    def test_price_none_when_missing(self):
-        price, _ = extract_price_and_status({"prices": {}})
-        assert price is None
-
-    def test_status_from_dict_field(self):
-        _, status = extract_price_and_status(
-            {"status": {"publishedStatus": "SOLD_STC"}}
-        )
-        assert status == "SOLD_STC"
-
-    def test_status_from_string_field(self):
-        _, status = extract_price_and_status({"status": "UNDER_OFFER"})
+    def test_unknown_tags_ignored_and_returned(self):
+        status, ignored = resolve_status(["NEW_HOME", "UNDER_OFFER"], DEFAULT_STATUS_TAGS)
         assert status == "UNDER_OFFER"
+        assert ignored == ["NEW_HOME"]
 
-    def test_status_none_when_absent(self):
-        _, status = extract_price_and_status({})
-        assert status is None
+    def test_no_matching_tag_means_available(self):
+        assert resolve_status([], DEFAULT_STATUS_TAGS) == ("", [])
+        assert resolve_status(["NEW_HOME"], DEFAULT_STATUS_TAGS) == ("", ["NEW_HOME"])
+
+    def test_no_tags_entry_means_unknown(self):
+        assert resolve_status(None, DEFAULT_STATUS_TAGS) == (None, [])
+
+    def test_tag_counts_only_when_in_statuses(self):
+        status, ignored = resolve_status(["RESERVED"], frozenset({"SOLDSTC"}))
+        assert status == ""
+        assert ignored == ["RESERVED"]
+
+
+class TestFetchKnownStatuses:
+    async def test_normalises_and_drops_off_the_market_and_available(self):
+        conn = MagicMock()
+        conn.fetch = AsyncMock(return_value=[
+            {"name": "SOLD STC"},
+            {"name": "UNDER OFFER"},
+            {"name": "RESERVED"},
+            {"name": "OFF THE MARKET"},
+            {"name": "Available"},
+        ])
+
+        known = await fetch_known_statuses(conn)
+
+        assert known == frozenset({"SOLDSTC", "UNDEROFFER", "RESERVED"})
+        assert "from statuses" in conn.fetch.await_args.args[0].lower()
 
 
 # ---------------------------------------------------------------------------
@@ -358,11 +549,7 @@ class TestCheckPropertyHttp:
         assert signal.removed is True
 
     async def test_200_with_live_page_html_returns_removed_false(self):
-        import asyncio
-        html = (
-            '<script>window.PAGE_MODEL.propertyData = '
-            '{"prices":{"primaryPrice":"£300,000"}};</script>'
-        )
+        html = pack_page(listing_root(price="£300,000", tags=()))
         response = _MockResponse(status=200, text=html)
         session = _mock_session(response)
         semaphore = asyncio.Semaphore(1)
@@ -372,6 +559,90 @@ class TestCheckPropertyHttp:
         assert signal.http_status == 200
         assert signal.removed is False
         assert signal.current_price == 300000
+        # Read, no status tag: available, reported as "" (not unknown).
+        assert signal.current_status_text == ""
+        assert signal.unreadable is False
+        assert signal.branch_id == 1234
+        assert signal.branch_name == "Example Estates, Townsville"
+
+    async def test_200_sold_stc_page_reports_tag(self):
+        session = _mock_session(_MockResponse(status=200, text=pack_page(listing_root())))
+
+        signal = await check_property(session, "P1", asyncio.Semaphore(1))
+
+        assert signal.current_price == 350000
+        assert signal.current_status_text == "SOLD_STC"
+
+    async def test_status_matched_against_passed_statuses(self):
+        session = _mock_session(_MockResponse(status=200, text=pack_page(listing_root())))
+
+        signal = await check_property(
+            session, "P1", asyncio.Semaphore(1),
+            known_statuses=frozenset({"UNDEROFFER"}),
+        )
+
+        assert signal.current_status_text == ""
+
+    async def test_unknown_tag_is_logged(self, caplog):
+        html = pack_page(listing_root(tags=("NEW_HOME",)))
+        session = _mock_session(_MockResponse(status=200, text=html))
+
+        with caplog.at_level(logging.INFO, logger="workers.freshness_audit"):
+            signal = await check_property(session, "P1", asyncio.Semaphore(1))
+
+        assert signal.current_status_text == ""
+        records = [r for r in caplog.records if "match no status" in r.getMessage()]
+        assert records and records[0].tags == "NEW_HOME"
+        assert records[0].listing_id == "P1"
+
+    async def test_200_without_page_model_is_unreadable(self):
+        html = (
+            "<script>window.PAGE_MODEL.propertyData = "
+            '{"prices":{"primaryPrice":"£300,000"}};</script>'
+        )
+        session = _mock_session(_MockResponse(status=200, text=html))
+
+        signal = await check_property(session, "P1", asyncio.Semaphore(1))
+
+        assert signal.error is None
+        assert signal.removed is False
+        assert signal.unreadable is True
+        assert signal.current_price is None
+        assert signal.current_status_text is None
+
+    async def test_page_with_status_but_no_price_is_readable(self):
+        session = _mock_session(_MockResponse(status=200, text=pack_page(listing_root(price="POA"))))
+
+        signal = await check_property(session, "P1", asyncio.Semaphore(1))
+
+        assert signal.unreadable is False
+        assert signal.current_price is None
+        assert signal.current_status_text == "SOLD_STC"
+
+    async def test_page_with_neither_price_nor_tags_is_unreadable(self):
+        html = pack_page(listing_root(price="POA", tags=None))
+        session = _mock_session(_MockResponse(status=200, text=html))
+
+        signal = await check_property(session, "P1", asyncio.Semaphore(1))
+
+        assert signal.unreadable is True
+
+    async def test_ac35_sold_stc_page_with_new_price_requeues_for_drift(self):
+        """AC-35 on a synthetic page: stored snapshot is available at a
+        different price; the page reads price, Sold STC and branch ID and
+        the listing is re-queued for drift."""
+        session = _mock_session(_MockResponse(status=200, text=pack_page(listing_root())))
+        signal = await check_property(session, "P1", asyncio.Semaphore(1))
+        conn = _capture_conn()
+
+        outcome = await decide_and_apply(
+            conn, _candidate(latest_price=365000, latest_status_name=None), signal,
+        )
+
+        assert (signal.current_price, signal.current_status_text, signal.branch_id) == (
+            350000, "SOLD_STC", 1234,
+        )
+        assert outcome == "re_queued_drift"
 
     async def test_500_returns_error_signal_not_treated_as_removed(self):
         """5xx is a transient/server error: don't act on it, don't queue
@@ -454,3 +725,106 @@ class TestFetchCandidatesExcludesRemoved:
         assert "from v_listing_latest" in normalised
         # And it must still be ordered by last_checked_at NULLS first.
         assert "last_checked_at nulls first" in normalised
+
+
+# ---------------------------------------------------------------------------
+# run_freshness_audit — summary counts
+# ---------------------------------------------------------------------------
+
+
+class TestRunFreshnessAuditSummary:
+    """Drives run_freshness_audit() with a mock connection and a stubbed
+    check_property(), so only the summary logic is under test."""
+
+    @pytest.fixture
+    def audit(self, monkeypatch):
+        candidates = [
+            {"listing_id": "LIVE", "latest_price": 300000, "latest_status_name": None, "last_checked_at": None},
+            {"listing_id": "DRIFT", "latest_price": 300000, "latest_status_name": None, "last_checked_at": None},
+            {"listing_id": "BLANK", "latest_price": 300000, "latest_status_name": None, "last_checked_at": None},
+            {"listing_id": "GONE", "latest_price": 300000, "latest_status_name": None, "last_checked_at": None},
+            {"listing_id": "DOWN", "latest_price": 300000, "latest_status_name": None, "last_checked_at": None},
+        ]
+        signals = {
+            "LIVE": _signal(listing_id="LIVE", current_price=300000, current_status_text=""),
+            "DRIFT": _signal(listing_id="DRIFT", current_price=300000, current_status_text="SOLD_STC"),
+            "BLANK": _signal(listing_id="BLANK", unreadable=True),
+            # Removed pages are often unreadable too; they are not counted.
+            "GONE": _signal(listing_id="GONE", removed=True, unreadable=True),
+            "DOWN": _signal(listing_id="DOWN", http_status=503, error="HTTP 503"),
+        }
+
+        conn = MagicMock()
+        conn.execute = AsyncMock()
+        conn.close = AsyncMock()
+
+        async def fetch(sql, *args):
+            if "from statuses" in sql.lower():
+                return [{"name": "SOLD STC"}, {"name": "OFF THE MARKET"}]
+            return candidates
+
+        conn.fetch = AsyncMock(side_effect=fetch)
+        monkeypatch.setattr(freshness_audit.asyncpg, "connect", AsyncMock(return_value=conn))
+
+        seen_statuses = []
+
+        async def fake_check(session, listing_id, semaphore, timeout_seconds=15, known_statuses=None):
+            seen_statuses.append(known_statuses)
+            return signals[listing_id]
+
+        monkeypatch.setattr(freshness_audit, "check_property", fake_check)
+        return {"conn": conn, "signals": signals, "seen_statuses": seen_statuses}
+
+    async def test_counts_add_up_and_unreadable_is_reported(self, audit):
+        stats = await run_freshness_audit(batch_size=5, concurrency=2)
+
+        assert stats == {
+            "checked": 5,
+            "re_queued_removed": 1,
+            "re_queued_drift": 1,
+            "unchanged": 2,
+            "errors": 1,
+            "unreadable": 1,
+        }
+        buckets = (
+            stats["re_queued_removed"] + stats["re_queued_drift"]
+            + stats["unchanged"] + stats["errors"]
+        )
+        assert buckets == stats["checked"]
+
+    async def test_status_names_loaded_once_and_passed_to_every_check(self, audit):
+        await run_freshness_audit(batch_size=5, concurrency=2)
+
+        assert audit["seen_statuses"] == [frozenset({"SOLDSTC"})] * 5
+        status_queries = [
+            c for c in audit["conn"].fetch.await_args_list
+            if "from statuses" in c.args[0].lower()
+        ]
+        assert len(status_queries) == 1
+
+    async def test_warns_when_most_pages_are_unreadable(self, audit, caplog):
+        for key in ("LIVE", "DRIFT"):
+            audit["signals"][key] = _signal(listing_id=key, unreadable=True)
+
+        with caplog.at_level(logging.WARNING, logger="workers.freshness_audit"):
+            stats = await run_freshness_audit(batch_size=5, concurrency=2)
+
+        assert stats["unreadable"] == 3
+        assert any("page format may have changed" in r.getMessage() for r in caplog.records)
+
+    async def test_no_warning_when_pages_are_read(self, audit, caplog):
+        with caplog.at_level(logging.WARNING, logger="workers.freshness_audit"):
+            await run_freshness_audit(batch_size=5, concurrency=2)
+
+        assert not any("page format may have changed" in r.getMessage() for r in caplog.records)
+
+    async def test_empty_batch_reports_zero_unreadable(self, monkeypatch):
+        conn = MagicMock()
+        conn.fetch = AsyncMock(return_value=[])
+        conn.close = AsyncMock()
+        monkeypatch.setattr(freshness_audit.asyncpg, "connect", AsyncMock(return_value=conn))
+
+        stats = await run_freshness_audit(batch_size=5)
+
+        assert stats["checked"] == 0
+        assert stats["unreadable"] == 0
