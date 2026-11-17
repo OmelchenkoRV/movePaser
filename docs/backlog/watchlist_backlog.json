@@ -182,7 +182,7 @@
       "done_when": "AC-23 and AC-27 pass, `manage_watchlist.py list` shows the watched houses and every listing has a dwelling.",
       "tasks": [
         {
-          "title": "Alembic revision 020: new tables and the dwelling view",
+          "title": "Alembic revision 021: new tables and the dwelling view",
           "summary": "`dwellings`, `agents`, `listings`, `listing_matches`, `watchlist`, `push_log`, `listing_image_hashes` and `v_dwelling_latest`, as in the data model.",
           "covers": [
             "FR-8.1",
@@ -192,7 +192,7 @@
         },
         {
           "title": "Backfill: one dwelling per existing listing",
-          "summary": "Revision 020 gives every existing listing its own dwelling and marks those rows `pre_agent_capture`, so the agent constraint holds for new rows only. Street and postcode come from the listing's address.",
+          "summary": "Revision 021 gives every existing listing its own dwelling and marks those rows `pre_agent_capture`, so the agent constraint holds for new rows only. Street and postcode come from the listing's address.",
           "covers": [
             "FR-4.1",
             "FR-8.2",
@@ -743,7 +743,7 @@
           "accept": []
         },
         {
-          "title": "Alembic revision 021: verdicts on dwellings",
+          "title": "Alembic revision 022: verdicts on dwellings",
           "summary": "`dwelling_verdicts` with one verdict per house, the `v_listing_verdicts` view, the verdict column in the dwelling and analytics views, the verdict command in `manage_dwellings.py`, and the merge and split rules.",
           "covers": [
             "FR-8.12",

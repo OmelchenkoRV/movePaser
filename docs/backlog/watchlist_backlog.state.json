@@ -113,7 +113,7 @@
       "linked": true,
       "in_project": true
     },
-    "phase-1/alembic-revision-020-new-tables-and-the-dwelling-view": {
+    "phase-1/alembic-revision-021-new-tables-and-the-dwelling-view": {
       "number": 106,
       "id": 6405511073,
       "url": "https://github.com/OmelchenkoRV/movePaser/issues/106",
@@ -449,7 +449,7 @@
       "linked": true,
       "in_project": true
     },
-    "phase-6/alembic-revision-021-verdicts-on-dwellings": {
+    "phase-6/alembic-revision-022-verdicts-on-dwellings": {
       "number": 154,
       "id": 6405533313,
       "url": "https://github.com/OmelchenkoRV/movePaser/issues/154",
