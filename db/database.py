@@ -180,6 +180,7 @@ class DatabaseConnector:
         place_id: Optional[int] = None,
         display_address: Optional[str] = None,
         coordinates: Optional[Dict] = None,
+        listing_id: Optional[str] = None,
     ) -> Optional[int]:
         """Get or create an address (delegates to AddressRepository)."""
         return await self._addresses.get_or_create_address(
@@ -187,6 +188,7 @@ class DatabaseConnector:
             place_id=place_id,
             display_address=display_address,
             coordinates=coordinates,
+            listing_id=listing_id,
         )
 
     async def get_latest_snapshot(self, listing_id: str) -> Optional[Dict]:
@@ -343,6 +345,7 @@ class DatabaseConnector:
                     place_id=locality_place_id,
                     display_address=full_address,
                     coordinates=coordinates,
+                    listing_id=listing_id,
                 )
 
             # Backfill coordinates on older snapshots that are missing them

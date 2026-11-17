@@ -5,6 +5,12 @@ The ladder order matters - see the step comments in get_or_create_address.
 The geocoding worker later merges/canonicalises rows; the ladder here
 tries to land on the canonical row at insert time so that post-hoc merge
 has less to do.
+
+Step 0 keeps one listing on one address row: a new snapshot reuses the
+address of the listing's latest snapshot while the street text is the
+same. Without it every snapshot ran the ladder from scratch, and on a
+street split across several postcode rows a listing's snapshots ended up
+on different rows.
 """
 import logging
 import re
@@ -13,6 +19,14 @@ from typing import Dict, Optional
 import asyncpg
 
 logger = logging.getLogger(__name__)
+
+
+def same_street_text(a: Optional[str], b: Optional[str]) -> bool:
+    """True when both street texts are present and equal, ignoring case
+    and runs of whitespace ("Kings  Road" == "kings road")."""
+    if not a or not b:
+        return False
+    return " ".join(a.split()).casefold() == " ".join(b.split()).casefold()
 
 
 class AddressRepository:
@@ -27,6 +41,7 @@ class AddressRepository:
         place_id: Optional[int] = None,
         display_address: Optional[str] = None,
         coordinates: Optional[Dict] = None,
+        listing_id: Optional[str] = None,
     ) -> Optional[int]:
         """
         Get or create an address
@@ -40,6 +55,9 @@ class AddressRepository:
                 existing geocoded canonical row at the same coordinates -
                 avoiding the INSERT-stub-then-geocoder-merges churn that the
                 async geocoder otherwise resolves post-hoc.
+            listing_id: The listing the address is for. When given, step 0
+                reuses the address of its latest snapshot if the street
+                text has not changed.
 
         Returns:
             Address ID or None if all fields are None
@@ -49,6 +67,30 @@ class AddressRepository:
             return None
 
         async with self.pool.acquire() as conn:
+            # 0. Same listing, same street text: keep the address row its
+            #    latest snapshot already uses. The row may since have been
+            #    geocoded or merged, so its display_address and place no
+            #    longer match what the page says; only the street text is
+            #    compared. A changed street text (the agent edited the
+            #    address) goes through the ladder below. Trade-off: a
+            #    listing whose first snapshot landed on the wrong row stays
+            #    there until its street text changes; such rows are fixed
+            #    by hand.
+            if listing_id and building:
+                previous = await conn.fetchrow(
+                    """SELECT a.id, a.building
+                       FROM v_listing_latest p
+                       JOIN addresses a ON a.id = p.address_id
+                       WHERE p.listing_id = $1""",
+                    listing_id
+                )
+                if previous and same_street_text(previous['building'], building):
+                    logger.debug(
+                        "Reused the listing's previous address",
+                        extra={"listing_id": listing_id, "address_id": previous['id']},
+                    )
+                    return previous['id']
+
             # 1. Exact match by display_address
             if display_address:
                 address_id = await conn.fetchval(
