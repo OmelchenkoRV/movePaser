@@ -484,7 +484,7 @@ async def freshness_audit_handler(
 
     Args:
         payload: Optional knobs:
-            - batch_size: int (default 100) — properties checked per run
+            - batch_size: int (default 250) — listings checked per run
             - concurrency: int (default 10) — in-flight HTTP requests cap
         task_id: Optional task ID (used for task chains)
 
@@ -492,7 +492,7 @@ async def freshness_audit_handler(
         Dict with keys: status, checked, re_queued_removed,
         re_queued_drift, unchanged, errors, unreadable.
     """
-    batch_size = payload.get('batch_size', 100)
+    batch_size = payload.get('batch_size', 250)
     concurrency = payload.get('concurrency', 10)
     logger.info(
         "Starting freshness audit",
