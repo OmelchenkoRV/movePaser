@@ -12,13 +12,20 @@ This worker closes that gap. Once a day it picks the N oldest
 'completed' properties, fetches each one over plain HTTP with a browser
 User-Agent (no Playwright), and looks for two cheap signals:
 
-  1. Removal banner - either the stable BEM class `propertyUnpublished*`,
+  1. Removal banner - either the older BEM class `propertyUnpublished*`,
      or the strong phrase "property has been removed by the agent"
-     anywhere in the rendered HTML. The phrase is specific enough to
-     trust even when the page still ships PAGE_MODEL data (the "blurred
+     anywhere in the raw HTML once React's `<!-- -->` comment markers are
+     dropped (current pages split the phrase with them). The phrase is specific enough to
+     trust even when the page still ships its page data (the "blurred
      details" mode).
-  2. Price / status drift vs the stored latest snapshot, extracted from
-     Rightmove's server-side-rendered `window.PAGE_MODEL.propertyData`.
+  2. Price / status drift vs the stored latest snapshot, read from the
+     packed `window.__PAGE_MODEL` data that Rightmove renders into the
+     page (see read_listing_page()).
+
+A page that loads but yields neither a price nor a status is counted as
+unreadable in the run summary, so a change in Rightmove's page format
+shows up there instead of silently turning the audit into a
+removal-only check.
 
 If either signal fires, the property is reset to 'idle' so the next
 Phase 2 run re-scrapes it with the full Playwright pipeline (which then
@@ -36,7 +43,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from typing import Optional, List, Dict, Any, Tuple
+from typing import AbstractSet, Any, Dict, FrozenSet, List, Optional, Tuple
 
 import aiohttp
 import asyncpg
@@ -67,85 +74,202 @@ REMOVAL_BANNER_PATTERN = re.compile(
     re.IGNORECASE,
 )
 STRONG_REMOVAL_PHRASE = "property has been removed by the agent"
+# React's server render separates text nodes with empty comments, so the
+# raw page reads "removed by the <!-- -->agent<!-- -->." Comments are
+# stripped and whitespace collapsed before looking for the phrase.
+HTML_COMMENT_PATTERN = re.compile(r"<!--.*?-->", re.DOTALL)
+WHITESPACE_PATTERN = re.compile(r"\s+")
 
-# Rightmove SSR ships propertyData in a script tag. The packed __PAGE_MODEL.data
-# array format is harder to walk from regex; we go after the legacy
-# `window.PAGE_MODEL.propertyData = {...}` shape which is still emitted
-# alongside it on detail pages.
-PROPERTY_DATA_PATTERN = re.compile(
-    r"window\.PAGE_MODEL\.propertyData\s*=\s*(\{.*?\});",
-    re.DOTALL,
-)
+# Rightmove renders the listing into the page as a packed page model:
+#
+#   window.__PAGE_MODEL = {"data": "<JSON string>", "encoding": "on"}; <more statements>
+#
+# The `data` string decodes to one flat array. Entry 0 is the root object,
+# and inside every object and list a number is the index of another entry
+# in the same array. The legacy `window.PAGE_MODEL.propertyData = {...}`
+# assignment this worker used to read is no longer served.
+PAGE_MODEL_PATTERN = re.compile(r"window\.__PAGE_MODEL\s*=\s*")
+
+# Sale statuses Rightmove shows as page tags. Used only when a caller does
+# not pass the names from the `statuses` table (run_freshness_audit does).
+DEFAULT_STATUS_TAGS: FrozenSet[str] = frozenset({"SOLDSTC", "UNDEROFFER", "RESERVED"})
 
 
 @dataclass
 class FreshnessSignal:
-    """What the lightweight check observed for one property."""
+    """What the lightweight check observed for one property.
+
+    current_status_text is the matched page tag (e.g. "SOLD_STC"), "" for a
+    page that was read and carries no status tag (available), or None when
+    the status could not be read.
+    """
     listing_id: str
     http_status: Optional[int]
     removed: bool
     current_price: Optional[int]
     current_status_text: Optional[str]
     error: Optional[str] = None
+    # The page loaded but gave neither a price nor a status.
+    unreadable: bool = False
+    branch_id: Optional[int] = None
+    branch_name: Optional[str] = None
+
+
+@dataclass
+class ListingPage:
+    """What read_listing_page() found in one listing page.
+
+    tags is None when the page has no tags entry at all, and [] when it
+    has one with no tags in it.
+    """
+    price: Optional[int]
+    tags: Optional[List[str]]
+    branch_id: Optional[int]
+    branch_name: Optional[str]
 
 
 def detect_removal(html: str) -> bool:
     """True iff the HTML carries the unpublished banner or strong phrase.
 
     Both signals are checked against the raw HTML rather than rendered
-    text - the SSR'd page contains both in plain string form, so we
-    avoid the cost of any DOM parsing.
+    text, so we avoid the cost of any DOM parsing. Current pages carry a
+    hashed class name instead of `propertyUnpublished*` and split the
+    phrase with React comment markers, so in practice the phrase check
+    (after dropping comments) is the one that fires.
     """
     if REMOVAL_BANNER_PATTERN.search(html):
         return True
-    return STRONG_REMOVAL_PHRASE in html.lower()
+    lowered = html.lower()
+    if "removed by" not in lowered:
+        return False  # cheap exit for live pages
+    text = WHITESPACE_PATTERN.sub(" ", HTML_COMMENT_PATTERN.sub("", lowered))
+    return STRONG_REMOVAL_PHRASE in text
 
 
-def parse_property_data(html: str) -> Optional[Dict[str, Any]]:
-    """Pull the legacy propertyData object out of SSR HTML.
+def decode_page_model(html: str) -> Optional[List[Any]]:
+    """Return the flat array behind `window.__PAGE_MODEL`, or None.
 
-    Returns None when the pattern doesn't match or the JSON doesn't parse.
-    The packed __PAGE_MODEL.data array is intentionally NOT walked here -
-    if propertyData is absent we let Phase 2 do the authoritative read.
+    Decodes exactly one JSON value after the assignment, because the same
+    script tag carries more statements after it, then decodes its `data`
+    string a second time. None means the page has no page model, or its
+    `data` is not plain JSON (for example if Rightmove starts compressing
+    it): the page is then unreadable.
     """
-    m = PROPERTY_DATA_PATTERN.search(html)
+    m = PAGE_MODEL_PATTERN.search(html)
     if not m:
         return None
     try:
-        return json.loads(m.group(1))
+        outer, _ = json.JSONDecoder().raw_decode(html, m.end())
     except json.JSONDecodeError:
         return None
+    if not isinstance(outer, dict) or not isinstance(outer.get("data"), str):
+        return None
+    try:
+        packed = json.loads(outer["data"])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(packed, list) or not packed or not isinstance(packed[0], dict):
+        return None
+    return packed
 
 
-def extract_price_and_status(
-    property_data: Dict[str, Any],
-) -> Tuple[Optional[int], Optional[str]]:
-    """Best-effort read of current price and status from propertyData.
+def _deref(packed: List[Any], value: Any) -> Any:
+    """Follow one reference inside the packed array.
 
-    We return None where unsure so the comparison in decide_and_apply()
-    treats "I couldn't tell" as "no drift" rather than triggering a spurious
-    re-queue. Phase 2's full Playwright pass is the authority.
+    A number is the index of the entry that holds the value; a number
+    outside the array (Rightmove uses negative numbers as markers) means
+    no value. Anything else is already the value.
     """
-    price: Optional[int] = None
-    status: Optional[str] = None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return value
+    if 0 <= value < len(packed):
+        return packed[value]
+    return None
 
-    prices = property_data.get("prices") or {}
-    primary = prices.get("primaryPrice")
-    if isinstance(primary, str):
-        digits = re.sub(r"[^\d]", "", primary)
-        if digits:
-            try:
-                price = int(digits)
-            except ValueError:
-                pass
 
-    status_field = property_data.get("status")
-    if isinstance(status_field, dict):
-        status = status_field.get("publishedStatus") or status_field.get("displayText")
-    elif isinstance(status_field, str):
-        status = status_field
+def _field(packed: List[Any], obj: Any, key: str) -> Any:
+    """The value of obj[key], dereferenced; None if obj has no such key."""
+    if not isinstance(obj, dict) or key not in obj:
+        return None
+    return _deref(packed, obj[key])
 
-    return price, status
+
+def parse_price(text: Any) -> Optional[int]:
+    """'£350,000' -> 350000. None for anything without a number (e.g. 'POA')."""
+    if not isinstance(text, str):
+        return None
+    m = re.search(r"\d[\d,]*", text)
+    if not m:
+        return None
+    return int(m.group(0).replace(",", ""))
+
+
+def read_listing_page(html: str) -> Optional[ListingPage]:
+    """Read price, tags and agent from a listing page's packed page model.
+
+    Follows entry 0 -> propertyData -> prices.primaryPrice, tags and
+    customer.branchId / branchDisplayName. propertyData.status is not
+    read: it only says whether the listing is published or archived.
+    Returns None when the page has no readable page model or no
+    propertyData. Fields the page lacks come back as None, so the caller
+    treats "couldn't tell" as "no drift".
+    """
+    packed = decode_page_model(html)
+    if packed is None:
+        return None
+    property_data = _field(packed, packed[0], "propertyData")
+    if not isinstance(property_data, dict):
+        return None
+
+    prices = _field(packed, property_data, "prices")
+    price = parse_price(_field(packed, prices, "primaryPrice"))
+
+    tags: Optional[List[str]] = None
+    raw_tags = _field(packed, property_data, "tags")
+    if isinstance(raw_tags, list):
+        tags = [t for t in (_deref(packed, item) for item in raw_tags) if isinstance(t, str)]
+
+    customer = _field(packed, property_data, "customer")
+    branch_id = _field(packed, customer, "branchId")
+    if isinstance(branch_id, bool) or not isinstance(branch_id, int):
+        branch_id = None
+    branch_name = _field(packed, customer, "branchDisplayName")
+    if not isinstance(branch_name, str):
+        branch_name = None
+
+    return ListingPage(price=price, tags=tags, branch_id=branch_id, branch_name=branch_name)
+
+
+def resolve_status(
+    tags: Optional[List[str]],
+    known_statuses: AbstractSet[str],
+) -> Tuple[Optional[str], List[str]]:
+    """Pick the sale status from the page tags.
+
+    A tag counts only when, after _normalise(), it matches a known status
+    name (also normalised). Returns (status, ignored_tags):
+      - the first matching tag as the page spells it (e.g. "SOLD_STC");
+      - "" when the page has tags but none matches: the listing is available;
+      - None when the page has no tags entry, so the status is unknown.
+    """
+    if tags is None:
+        return None, []
+    matched = [t for t in tags if _normalise(t) in known_statuses]
+    ignored = [t for t in tags if _normalise(t) not in known_statuses]
+    return (matched[0] if matched else ""), ignored
+
+
+async def fetch_known_statuses(conn: asyncpg.Connection) -> FrozenSet[str]:
+    """Normalised names from `statuses` that a page tag can match.
+
+    OFF THE MARKET is left out: it is never a page tag. The scraper assigns
+    it when the page says the listing was removed by the agent.
+    """
+    rows = await conn.fetch("SELECT name FROM statuses")
+    names = {_normalise(r["name"]) for r in rows}
+    names.discard("")
+    names.discard(_normalise("OFF THE MARKET"))
+    return frozenset(names)
 
 
 async def check_property(
@@ -153,6 +277,7 @@ async def check_property(
     listing_id: str,
     semaphore: asyncio.Semaphore,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    known_statuses: AbstractSet[str] = DEFAULT_STATUS_TAGS,
 ) -> FreshnessSignal:
     """Single property HTTP check. Polite, low-budget, no JS rendering."""
     url = f"https://www.rightmove.co.uk/properties/{listing_id}"
@@ -192,14 +317,32 @@ async def check_property(
             )
 
     removed = detect_removal(html)
-    property_data = parse_property_data(html) or {}
-    price, status_text = extract_price_and_status(property_data)
+    page = read_listing_page(html)
+    if page is None:
+        return FreshnessSignal(
+            listing_id=listing_id,
+            http_status=200,
+            removed=removed,
+            current_price=None,
+            current_status_text=None,
+            unreadable=True,
+        )
+
+    status_text, ignored_tags = resolve_status(page.tags, known_statuses)
+    if ignored_tags:
+        logger.info(
+            "Ignored page tags that match no status",
+            extra={"listing_id": listing_id, "tags": ",".join(ignored_tags)},
+        )
     return FreshnessSignal(
         listing_id=listing_id,
         http_status=200,
         removed=removed,
-        current_price=price,
+        current_price=page.price,
         current_status_text=status_text,
+        unreadable=page.price is None and status_text is None,
+        branch_id=page.branch_id,
+        branch_name=page.branch_name,
     )
 
 
@@ -245,7 +388,7 @@ async def fetch_candidates(
 
 
 # Status strings that Rightmove uses to mean "no special badge / available".
-# Both PAGE_MODEL.propertyData.status and our stored statuses can express the
+# Both page tags and our stored statuses can express the
 # same idea with different spellings; mapping them all to the empty string
 # lets equality work in both directions ("FOR_SALE" vs stored NULL no longer
 # false-fires drift).
@@ -378,7 +521,12 @@ async def run_freshness_audit(
 ) -> Dict[str, Any]:
     """Top-level entry. Picks candidates, runs HTTP checks concurrently,
     applies decisions, returns a stats dict suitable for the handler's
-    return value."""
+    return value.
+
+    `unreadable` is not an outcome bucket: it counts pages that loaded,
+    showed no removal and gave neither price nor status. Those pages land
+    in `unchanged`, so the buckets still add up to `checked`.
+    """
     conn = await asyncpg.connect(**DB_CONFIG)
     try:
         candidates = await fetch_candidates(conn, batch_size)
@@ -390,7 +538,10 @@ async def run_freshness_audit(
                 "re_queued_drift": 0,
                 "unchanged": 0,
                 "errors": 0,
+                "unreadable": 0,
             }
+
+        known_statuses = await fetch_known_statuses(conn)
 
         logger.info(
             "Auditing %d properties",
@@ -405,7 +556,10 @@ async def run_freshness_audit(
         }
         async with aiohttp.ClientSession(headers=headers) as session:
             signals = await asyncio.gather(*[
-                check_property(session, c["listing_id"], semaphore)
+                check_property(
+                    session, c["listing_id"], semaphore,
+                    known_statuses=known_statuses,
+                )
                 for c in candidates
             ])
 
@@ -415,8 +569,14 @@ async def run_freshness_audit(
             "re_queued_drift": 0,
             "unchanged": 0,
             "errors": 0,
+            "unreadable": 0,
         }
+        pages_read = 0
         for candidate, signal in zip(candidates, signals):
+            if signal.error is None and not signal.removed:
+                pages_read += 1
+                if signal.unreadable:
+                    stats["unreadable"] += 1
             outcome = await decide_and_apply(conn, candidate, signal)
             if outcome not in stats:
                 # Regression guard: a new/renamed outcome from
@@ -449,9 +609,18 @@ async def run_freshness_audit(
                     "checked": stats["checked"],
                     "bucket_total": bucket_total,
                     "buckets": {
-                        k: v for k, v in stats.items() if k != "checked"
+                        k: v for k, v in stats.items()
+                        if k not in ("checked", "unreadable")
                     },
                 },
+            )
+
+        # Most live pages unreadable means Rightmove changed the page
+        # format and the audit has quietly become a removal-only check.
+        if pages_read and stats["unreadable"] * 2 > pages_read:
+            logger.warning(
+                "Most listing pages were unreadable; the page format may have changed",
+                extra={"unreadable": stats["unreadable"], "pages_read": pages_read},
             )
 
         logger.info(
@@ -462,6 +631,7 @@ async def run_freshness_audit(
                 "re_queued_drift": stats["re_queued_drift"],
                 "unchanged": stats["unchanged"],
                 "errors": stats["errors"],
+                "unreadable": stats["unreadable"],
             },
         )
         return stats

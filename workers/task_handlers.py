@@ -490,7 +490,7 @@ async def freshness_audit_handler(
 
     Returns:
         Dict with keys: status, checked, re_queued_removed,
-        re_queued_drift, unchanged, errors.
+        re_queued_drift, unchanged, errors, unreadable.
     """
     batch_size = payload.get('batch_size', 100)
     concurrency = payload.get('concurrency', 10)
@@ -518,6 +518,7 @@ async def freshness_audit_handler(
                 "re_queued_drift": stats['re_queued_drift'],
                 "unchanged": stats['unchanged'],
                 "errors": stats['errors'],
+                "unreadable": stats.get('unreadable', 0),
             },
         )
 
