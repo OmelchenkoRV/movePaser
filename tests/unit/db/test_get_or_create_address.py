@@ -2,6 +2,7 @@
 Unit tests for db.database.DatabaseConnector.get_or_create_address.
 
 Focuses on the multi-step lookup ladder:
+  0. the listing's previous address, while the street text is unchanged
   1. exact display_address match
   2. exact (building, place_id) match
   3. single-canonical-row fallback when place_id IS NULL (cross-town guard)
@@ -17,9 +18,10 @@ loudly with KeyError if the ladder calls a query we didn't anticipate.
 """
 from contextlib import asynccontextmanager
 import pytest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from db.database import DatabaseConnector
+from db.repositories.addresses import same_street_text
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 
@@ -77,6 +79,7 @@ F_BUILDING_PLACE = "IS NOT DISTINCT FROM"                 # step 2
 F_SINGLE_CANONICAL = "p.name AS place_name"               # step 3
 F_COORDS = "p.latitude  = $1"                             # step 3b
 F_INSERT = "INSERT INTO addresses"                        # step 4
+F_PREVIOUS = "FROM v_listing_latest p"                    # step 0
 
 
 # ---------------------------------------------------------------------------
@@ -266,3 +269,129 @@ class TestGetOrCreateAddressStep3bCoordinateDedup:
         )
         coord_call = next(args for sql, args in fetchval_calls if F_COORDS in sql)
         assert coord_call == (51.5074, -0.1278)
+
+
+class TestSameStreetText:
+    @pytest.mark.parametrize("a, b, expected", [
+        ("Kings Road", "Kings Road", True),
+        ("Kings  Road ", "kings road", True),
+        ("Kings Road", "Queens Road", False),
+        ("Kings Road", "Kings Road, Reading", False),
+        (None, "Kings Road", False),
+        ("Kings Road", "", False),
+    ])
+    def test_same_street_text(self, a, b, expected):
+        assert same_street_text(a, b) is expected
+
+
+class TestGetOrCreateAddressStep0PreviousSnapshot:
+    """Step 0: a listing keeps the address row of its latest snapshot while
+    the street text is unchanged, so its snapshots do not spread over the
+    several postcode rows a street can have."""
+
+    async def test_reuses_previous_address_when_street_text_unchanged(self):
+        connector, fetchval_calls, fetchrow_calls = _make_connector({
+            F_PREVIOUS: {"id": 700, "building": "Gloucester Avenue"},
+        })
+        result = await connector.get_or_create_address(
+            building="gloucester  avenue",
+            place_id=None,
+            display_address="Gloucester Avenue, Chelmsford, CM2",
+            coordinates={"latitude": 51.72, "longitude": 0.48},
+            listing_id="160520009",
+        )
+        assert result == 700
+        # Nothing else in the ladder ran.
+        assert len(fetchrow_calls) == 1
+        assert fetchrow_calls[0][1] == ("160520009",)
+        assert fetchval_calls == []
+
+    async def test_reused_even_when_the_row_was_geocoded_since(self):
+        """The row's display address and place were rewritten by the
+        geocoder; only the street text is compared."""
+        connector, *_ = _make_connector({
+            F_PREVIOUS: {"id": 1249, "building": "Kings Road"},
+        })
+        result = await connector.get_or_create_address(
+            building="Kings Road",
+            place_id=55,
+            display_address="Kings Road, Reading",
+            listing_id="172948862",
+        )
+        assert result == 1249
+
+    async def test_changed_street_text_goes_through_the_ladder(self):
+        connector, fetchval_calls, _ = _make_connector({
+            F_PREVIOUS: {"id": 700, "building": "Gloucester Avenue"},
+            F_DISPLAY: 42,
+        })
+        result = await connector.get_or_create_address(
+            building="Baddow Road",
+            place_id=None,
+            display_address="Baddow Road, Chelmsford, CM2",
+            listing_id="160520009",
+        )
+        assert result == 42
+        assert F_DISPLAY in fetchval_calls[0][0]
+
+    async def test_first_snapshot_goes_through_the_ladder(self):
+        connector, _, _ = _make_connector({
+            F_PREVIOUS: None,
+            F_DISPLAY: 42,
+        })
+        result = await connector.get_or_create_address(
+            building="Baddow Road",
+            display_address="Baddow Road, Chelmsford, CM2",
+            listing_id="999",
+        )
+        assert result == 42
+
+    async def test_not_run_without_listing_id(self):
+        """Callers that pass no listing ID keep the old ladder; a step-0
+        query here would raise KeyError in the fingerprint dispatch."""
+        connector, _, fetchrow_calls = _make_connector({F_DISPLAY: 42})
+        result = await connector.get_or_create_address(
+            building="Baddow Road",
+            display_address="Baddow Road, Chelmsford, CM2",
+        )
+        assert result == 42
+        assert fetchrow_calls == []
+
+    async def test_not_run_without_street_text(self):
+        connector, _, fetchrow_calls = _make_connector({F_BUILDING_PLACE: 77, F_DISPLAY: None})
+        result = await connector.get_or_create_address(
+            building=None,
+            place_id=10,
+            display_address="Chelmsford, CM2",
+            listing_id="160520009",
+        )
+        assert result == 77
+        assert fetchrow_calls == []
+
+
+class TestInsertPropertyPassesListingId:
+    async def test_new_snapshot_resolves_address_with_its_listing_id(self):
+        connector = DatabaseConnector()
+        snapshots = MagicMock()
+        snapshots.insert_snapshot = AsyncMock()
+        with patch.object(DatabaseConnector, "_snapshots", new_callable=PropertyMock,
+                          return_value=snapshots):
+            for name in ("get_or_create_offer_type", "get_or_create_property_type",
+                         "get_or_create_status", "get_or_create_tenure_type",
+                         "get_or_create_hierarchical_place", "_backfill_coordinates"):
+                setattr(connector, name, AsyncMock(return_value=None))
+            connector.has_changes = AsyncMock(return_value=True)
+            connector.get_or_create_address = AsyncMock(return_value=700)
+
+            result = await connector.insert_property({
+                "listing_id": "160520009",
+                "address_parts": {"line1": "Gloucester Avenue"},
+                "full_address": "Gloucester Avenue, Chelmsford, CM2",
+                "coordinates": {},
+            })
+
+        assert result == (True, "inserted")
+        kwargs = connector.get_or_create_address.await_args.kwargs
+        assert kwargs["listing_id"] == "160520009"
+        assert kwargs["building"] == "Gloucester Avenue"
+        assert snapshots.insert_snapshot.await_args.kwargs["address_id"] == 700

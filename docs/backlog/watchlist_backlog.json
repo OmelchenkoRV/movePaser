@@ -183,7 +183,7 @@
       "tasks": [
         {
           "title": "Alembic revision 021: new tables and the dwelling view",
-          "summary": "`dwellings`, `agents`, `listings`, `listing_matches`, `watchlist`, `push_log`, `listing_image_hashes` and `v_dwelling_latest`, as in the data model.",
+          "summary": "First drop the four `listing_snapshots` columns that the migrations still create but production no longer has (`address_line1`, `locality`, `full_address`, `url`; nothing reads or writes them, and `url` is `NOT NULL` in a migration-built database). Then create `dwellings`, `agents`, `listings`, `listing_matches`, `watchlist`, `push_log`, `listing_image_hashes` and `v_dwelling_latest`, as in the data model. Test it on a copy of production, as revision 019 was.",
           "covers": [
             "FR-8.1",
             "FR-9.3"
