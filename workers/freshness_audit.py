@@ -516,7 +516,7 @@ async def decide_and_apply(
 
 
 async def run_freshness_audit(
-    batch_size: int = 100,
+    batch_size: int = 250,
     concurrency: int = DEFAULT_CONCURRENCY,
 ) -> Dict[str, Any]:
     """Top-level entry. Picks candidates, runs HTTP checks concurrently,
