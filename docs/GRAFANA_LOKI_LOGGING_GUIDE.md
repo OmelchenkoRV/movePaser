@@ -403,68 +403,80 @@ Expected JSON output:
 
 ## Step 7 — Create Grafana Dashboards
 
-### Suggested dashboards
+**Done (2026-11-18):** dashboard **movePaser worker** (uid `movepaser-worker`) in the
+folder **movePaser**, on the `grafanacloud-omelchenkorv-logs` data source. Pick that
+data source, not `…-alert-state-history`, which only holds Grafana's own alert history.
 
-#### Worker Health Dashboard
+Two things shape every query below:
 
-In Grafana → **Dashboards** → **New** → **New Dashboard** → **Add visualization** → select **Loki**
+- `level` is already a stream label (Promtail promotes it), so filter on it in the
+  selector: `{container="rightmove_worker", level="ERROR"}`. No `| json` needed.
+- Some worker lines are not JSON (prints, tracebacks). A metric query that runs
+  `| json` over them fails with `JSONParserErr`, so add `| __error__=""` after it.
+  `task_type` is not a label in practice (no log line carries it), so filter task
+  logs by logger instead.
 
-**Panel 1 — Error count (last 24h)**
-```logql
-sum(count_over_time({container="rightmove_worker"} | json | level="ERROR" [24h]))
-```
-Visualization: Stat panel
+### Row "Worker health"
 
-**Panel 2 — Log volume by level over time**
-```logql
-sum by (level) (count_over_time({container="rightmove_worker"} | json [5m]))
-```
-Visualization: Time series
+| Panel | Type | Query |
+|---|---|---|
+| Errors (24h) | Stat, red from 1 | `sum(count_over_time({container="rightmove_worker", level=~"ERROR\|CRITICAL"} [24h]))` |
+| Warnings (24h) | Stat | `sum(count_over_time({container="rightmove_worker", level="WARNING"} [24h]))` |
+| Watchlist runs (24h) | Stat | `sum(count_over_time({container="rightmove_worker"} \|= "Watchlist check complete" [24h]))` |
+| Pushes sent (24h) | Stat | `sum(count_over_time({container="rightmove_worker"} \|= "Push sent" [24h]))` |
+| Log volume by level | Time series, bars | `sum by (level) (count_over_time({container="rightmove_worker", level=~".+"} [$__auto]))`, plus `level=""` as "no level (not JSON)" |
+| Recent errors | Logs | `{container="rightmove_worker", level=~"ERROR\|CRITICAL"}` |
+| Warnings | Logs | `{container="rightmove_worker", level="WARNING"}` |
+| Geocoding task logs | Logs | `{container="rightmove_worker"} \| json \| __error__="" \| logger=~"workers\\.geocoding.*"` |
+| Warnings and errors by logger | Time series, bars | `sum by (logger, level) (count_over_time({container="rightmove_worker", level=~"WARNING\|ERROR\|CRITICAL"} \| json \| __error__="" [$__auto]))` |
 
-**Panel 3 — Recent errors (log panel)**
-```logql
-{container="rightmove_worker"} | json | level="ERROR"
-```
-Visualization: Logs panel
+### Row "Watchlist"
 
-**Panel 4 — Geocoding task logs**
-```logql
-{container="rightmove_worker"} | json | task_type="geocoding"
-```
-Visualization: Logs panel
+| Panel | Type | Query |
+|---|---|---|
+| Watchlist requests and outcomes | Time series, bars | `sum(sum_over_time({container="rightmove_worker"} \|= "Watchlist check complete" \| json \| __error__="" \| unwrap checked [$__auto]))`, the same with `unwrap errors` and `unwrap targeted` |
+| Skipped runs by reason | Time series, bars | `sum by (reason) (count_over_time({container="rightmove_worker"} \|= "Watchlist check skipped" \| json \| __error__="" [$__auto]))` |
+| Watchlist and push logs | Logs | `{container="rightmove_worker"} \| json \| __error__="" \| logger=~"workers\\.(watchlist\|push).*"` |
 
-- [ ] Create Worker Health dashboard with at least the error count and recent errors panels
-- [ ] Save dashboard
+- [x] Create Worker Health dashboard with at least the error count and recent errors panels
+- [x] Save dashboard
 
 ---
 
 ## Step 8 — Set Up Alerts
 
+**Done (2026-11-18):** three Grafana-managed rules in the folder **movePaser**, all
+routed by the default notification policy to the contact point **movePaser email**.
+Each one ends in a Reduce (Last) and a Threshold expression; the query type is Instant.
+
 ### Alert: errors in last 15 minutes
 
-In Grafana → **Alerting** → **Alert rules** → **New alert rule**
-
 ```
-Name: Worker errors spike
-Query (Loki):
-  sum(count_over_time({container="rightmove_worker"} | json | level="ERROR" [15m])) > 5
+Name: Worker errors spike           (group "worker", evaluated every 1m)
+Query (Loki, Instant):
+  sum(count_over_time({container="rightmove_worker", level=~"ERROR|CRITICAL"} [15m]))
 
 Condition: IS ABOVE 5
-Evaluate every: 1m
-For: 5m
+Pending period: 5m
+No data: OK          # no errors means no series, which is normal
+Error: Error
 ```
 
 ### Alert: worker has gone silent
 
 ```
-Name: Worker producing no logs
-Query (Loki):
-  sum(count_over_time({container="rightmove_worker"} [10m])) == 0
+Name: Worker producing no logs      (group "worker", evaluated every 1m)
+Query (Loki, Instant):
+  sum(count_over_time({container="rightmove_worker"} [30m]))
 
-Condition: IS EQUAL TO 0
-Evaluate every: 5m
-For: 10m
+Condition: IS BELOW 1
+Pending period: 5m
+No data: Alerting    # silence means no series
+Error: Error
 ```
+
+The window is 30 minutes, not 10: the worker can be quiet for 10 minutes on a normal
+night, but the watchlist check logs at least one line every 15 minutes, day and night.
 
 ### Alert: watchlist check has stopped (NFR-10)
 
@@ -474,36 +486,35 @@ rule looks back 22 hours: any 22-hour window holds at least 12 active
 hours, and nights alone never fire it. No application code is involved.
 
 ```
-Name: Watchlist check silent
-Query (Loki):
-  sum(count_over_time({container="rightmove_worker"} |= "Watchlist check complete" | json | message="Watchlist check complete" [22h]))
+Name: Watchlist check silent        (group "watchlist", evaluated every 15m)
+Query (Loki, Instant):
+  sum(count_over_time({container="rightmove_worker"} |= "Watchlist check complete" [22h]))
 
 Condition: IS BELOW 1
-Evaluate every: 15m
-For: 0m
-No data and error handling: Alerting
+Pending period: 0s
+No data: Alerting
+Error: Error
 ```
 
 A count over no matching lines returns no series rather than 0, so **No
-data** must be set to **Alerting**, or the rule never fires. Expect it after
-a long back-off (Rightmove refusing requests), with the worker down, or with
-the `watchlist_check_15m` schedule disabled. Days with no watched houses
-still log a summary per run, with `due` 0.
+data** must be set to **Alerting**, or the rule never fires. The query has
+no `| json` stage, so a line that is not JSON can never make it fail. Expect
+it after a long back-off (Rightmove refusing requests), with the worker
+down, or with the `watchlist_check_15m` schedule disabled. Days with no
+watched houses still log a summary per run, with `due` 0.
 
 ### Notification channel
 
-Grafana → **Alerting** → **Contact points** → **New contact point**
+Grafana → **Alerting** → **Contact points**: **movePaser email** (type Email). The
+default policy under **Alerting** → **Notification policies** sends every alert to
+it, grouped by folder and alert name. Press **Test** on the contact point to check
+delivery.
 
-Options: Email, Slack, PagerDuty, webhook. For email:
-- Type: Email
-- Address: your email
-- Test it with **Test** button
-
-- [ ] Create error spike alert
-- [ ] Create worker silence alert
-- [ ] Create watchlist check silent alert
-- [ ] Create contact point and link it to both alerts
-- [ ] Trigger a test alert to confirm delivery
+- [x] Create error spike alert
+- [x] Create worker silence alert
+- [x] Create watchlist check silent alert
+- [x] Create contact point and link it to the alerts (default policy)
+- [ ] Trigger a test alert to confirm delivery (the contact point's **Test** button)
 
 ---
 
@@ -535,39 +546,43 @@ Loki is optimised for **low-cardinality labels**. The config above uses `level` 
 
 ## Useful LogQL Queries
 
-Save these in Grafana Explore for quick access.
+Save these in Grafana Explore for quick access. `level` is a stream label; after
+`| json`, add `| __error__=""` to skip the lines that are not JSON.
 
 ```logql
 # All worker logs
 {container="rightmove_worker"}
 
 # Errors only
-{container="rightmove_worker"} | json | level="ERROR"
+{container="rightmove_worker", level="ERROR"}
 
 # Errors with traceback
-{container="rightmove_worker"} | json | level="ERROR" | line_format "{{.message}} {{.exc_info}}"
+{container="rightmove_worker", level="ERROR"} | json | __error__="" | line_format "{{.message}} {{.exc_info}}"
 
-# Specific task type
-{container="rightmove_worker"} | json | task_type="geocoding"
+# Geocoding (task_type is not a label; use the logger)
+{container="rightmove_worker"} | json | __error__="" | logger=~"workers\\.geocoding.*"
 
 # Logs for a specific task ID
-{container="rightmove_worker"} | json | task_id="42"
+{container="rightmove_worker"} | json | __error__="" | task_id="42"
 
 # Warning and above
-{container="rightmove_worker"} | json | level=~"WARNING|ERROR|CRITICAL"
+{container="rightmove_worker", level=~"WARNING|ERROR|CRITICAL"}
 
-# Count errors per logger in last hour
+# Count warnings and errors per logger in the last hour
 sum by (logger) (
   count_over_time(
-    {container="rightmove_worker"} | json | level="ERROR" [1h]
+    {container="rightmove_worker", level=~"WARNING|ERROR|CRITICAL"} | json | __error__="" [1h]
   )
 )
 
 # All containers — useful during debugging
-{compose_project="movepaser"}
+{container=~"rightmove_.+"}
 
 # Scraper logs only (by logger name)
-{container="rightmove_worker"} | json | logger=~"scraper.*"
+{container="rightmove_worker"} | json | __error__="" | logger=~"scraper.*"
+
+# One watchlist run summary per line: checked, errors, targeted, skipped reason
+{container="rightmove_worker"} |~ "Watchlist check (complete|skipped)"
 ```
 
 ---
