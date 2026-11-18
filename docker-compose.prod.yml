@@ -39,6 +39,13 @@ services:
       LOG_FORMAT: json
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
 
+      # Watchlist pushes (FR-5.10). The worker reaches ntfy over the
+      # Docker network, so it never leaves the VPS. Without NTFY_TOPIC
+      # the push step logs a warning and sends nothing.
+      NTFY_URL: ${NTFY_URL:-http://ntfy}
+      NTFY_TOPIC: ${NTFY_TOPIC:-}
+      NTFY_TOKEN: ${NTFY_TOKEN:-}
+
     # Production uses host network to access PostgreSQL on localhost
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -76,6 +83,68 @@ services:
     depends_on:
       - postgres_worker
 
+  # Self-hosted push server for watchlist alerts (NFR-13). Private:
+  # anonymous access is denied, and the worker and each phone have their
+  # own user and token, created once with the ntfy CLI (README, "Watchlist
+  # pushes"). Users, tokens and the 72-hour message cache live in the
+  # ntfy_data volume, so they survive deploys.
+  ntfy:
+    image: binwiederhier/ntfy:v2.37.2
+    container_name: rightmove_ntfy
+    restart: always
+    command: serve
+    environment:
+      NTFY_BASE_URL: https://${NTFY_DOMAIN}
+      NTFY_BEHIND_PROXY: "true"
+      NTFY_AUTH_FILE: /var/lib/ntfy/user.db
+      NTFY_AUTH_DEFAULT_ACCESS: deny-all
+      NTFY_ENABLE_LOGIN: "true"
+      NTFY_CACHE_FILE: /var/lib/ntfy/cache.db
+      NTFY_CACHE_DURATION: 72h
+      TZ: ${TZ:-Europe/London}
+    volumes:
+      - ntfy_data:/var/lib/ntfy
+    networks:
+      - rightmove_network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --tries=1 http://localhost:80/v1/health -O - | grep -Eo '\"healthy\"\\s*:\\s*true' || exit 1"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+
+  # HTTPS in front of ntfy for the phone. Caddy gets and renews a Let's
+  # Encrypt certificate for NTFY_DOMAIN by itself; that needs a DNS A
+  # record pointing at the VPS and ports 80 and 443 open.
+  #
+  # The ports are bound to the VPS's public address (PUBLIC_IP) only.
+  # tailscaled already listens on 443 on the tailnet address, and Linux
+  # refuses a bind to 443 on all addresses while it does; binding to one
+  # address leaves Tailscale's 443 alone.
+  caddy:
+    image: caddy:2.10.2-alpine
+    container_name: rightmove_caddy
+    restart: always
+    ports:
+      - "${PUBLIC_IP:-0.0.0.0}:80:80"
+      - "${PUBLIC_IP:-0.0.0.0}:443:443"
+      - "${PUBLIC_IP:-0.0.0.0}:443:443/udp"
+    environment:
+      NTFY_DOMAIN: ${NTFY_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - rightmove_network
+    depends_on:
+      - ntfy
+
 volumes:
   minio_data:
+    driver: local
+  ntfy_data:
+    driver: local
+  caddy_data:
+    driver: local
+  caddy_config:
     driver: local

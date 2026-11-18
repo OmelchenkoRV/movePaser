@@ -5,7 +5,8 @@ These functions replace Celery @app.task decorated functions.
 Each handler is an async function that processes a specific task type.
 
 Automatic Task Chaining:
-- Scraper completes → Auto-triggers geocoding task
+- Scraper completes → Pushes changes to watched houses (workers/push),
+  then auto-triggers geocoding task
 - Geocoding completes → Auto-triggers email notification task (24-hour window)
 
 This ensures that after scraping, properties are automatically geocoded and
@@ -38,6 +39,21 @@ def _parse_listing_ids(value: Any) -> Optional[List[str]]:
             raise ValueError(f"listing_ids holds a value that is not a listing ID: {item!r}")
         ids.append(text)
     return list(dict.fromkeys(ids))
+
+
+async def _push_after_scrape(task_id: Optional[int]) -> Dict[str, Any]:
+    """Run the push step (workers/push) and swallow any error: the scrape
+    has already succeeded, and unsent events wait for the next step."""
+    try:
+        from workers.push import run_push_step
+        return await run_push_step()
+    except Exception as e:
+        logger.warning(
+            "Push step failed; the scrape is not affected and the next push step retries",
+            extra={"task_id": task_id, "error": f"{type(e).__name__}: {e}"},
+            exc_info=True,
+        )
+        return {'error': f"{type(e).__name__}: {e}"}
 
 
 async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None) -> Dict[str, Any]:
@@ -87,12 +103,17 @@ async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None
             extra={"task_id": task_id, "max_properties": max_properties, "targeted": targeted},
         )
 
+        # FR-5.1: push every new change to a watched house, after every
+        # scrape. A push failure never fails the scrape (FR-5.9).
+        push_stats = await _push_after_scrape(task_id)
+
         if targeted:
             # FR-2.10: no geocoding and no chain after a targeted scrape.
             return {
                 'status': 'success',
                 'message': 'Targeted scrape completed',
                 'targeted': True,
+                'push': push_stats,
                 **(scrape_stats or {})
             }
 
@@ -111,6 +132,7 @@ async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None
                 'status': 'success',
                 'message': 'Scraping completed, geocoding queued',
                 'geocoding_task_id': geocoding_task_id,
+                'push': push_stats,
                 **(scrape_stats or {})
             }
         else:
@@ -122,6 +144,7 @@ async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None
             return {
                 'status': 'success',
                 'message': 'Scraping completed',
+                'push': push_stats,
                 **(scrape_stats or {})
             }
 

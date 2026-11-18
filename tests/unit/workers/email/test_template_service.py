@@ -255,3 +255,46 @@ class TestTemplateServiceInit:
         svc = TemplateService()
         assert "format_price" in svc.env.filters
         assert "truncate_description" in svc.env.filters
+
+
+# ---------------------------------------------------------------------------
+# Watched cards (FR-5.12, FR-5.13; the email side of AC-7 and AC-25)
+# ---------------------------------------------------------------------------
+
+
+class TestWatchedCard:
+    @pytest.fixture
+    def watched(self):
+        snapshot = _snapshot(change_type=ChangeType.PRICE_CHANGE, price=345000, previous_price=360000,
+                             snapshot_id=94253073)
+        snapshot.watched = True
+        snapshot.dwelling_id = 3030
+        snapshot.agent = "Romans, Reading"
+        snapshot.watch_reason = "Waiting for a price cut"
+        snapshot.other_listings = [
+            {"listing_id": "94191036", "agent": "Davis Tate", "price": 360000, "status": None, "live": True},
+            {"listing_id": "93000001", "agent": None, "price": None, "status": "OFF THE MARKET", "live": False},
+        ]
+        return snapshot
+
+    def test_badge_beside_the_change_badge(self, svc, watched):
+        html = svc.render_property_updates_email("R", [watched])
+        assert ">WATCHLIST<" in html
+        assert "PRICE REDUCED" in html
+
+    def test_reason_agent_and_other_listings(self, svc, watched):
+        html = " ".join(svc.render_property_updates_email("R", [watched]).split())
+        assert "<strong>Agent:</strong> Romans, Reading" in html
+        assert "<strong>Watching because:</strong> Waiting for a price cut" in html
+        assert "Other listings of this house:" in html
+        assert 'href="https://www.rightmove.co.uk/properties/94191036" style="color: #0066cc;">Davis Tate</a>: £360,000, available' in html
+        assert "Agent not recorded</a>: off the market" in html
+
+    def test_summary_counts_watchlist_first(self, svc, watched):
+        html = svc.render_property_updates_email("R", [watched, _snapshot(snapshot_id=2)])
+        assert "<strong>Summary:</strong> 1 watchlist, 1 new" in html
+
+    def test_unwatched_card_has_none_of_it(self, svc):
+        html = svc.render_property_updates_email("R", [_snapshot()])
+        assert "WATCHLIST" not in html and "Other listings of this house" not in html
+        assert "Watching because" not in html

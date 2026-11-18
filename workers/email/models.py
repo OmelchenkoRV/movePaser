@@ -4,10 +4,10 @@ Data models for email/notification system
 All models use dataclasses for clean, type-safe data structures.
 """
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 # A first snapshot only gets PRICE REDUCED if Rightmove's 'Reduced on'
 # date is this recent; older reductions are stale news and stay NEW.
@@ -40,6 +40,9 @@ class Badge(str, Enum):
     OFF_THE_MARKET = 'off_the_market'
     STATUS_CHANGE = 'status_change'
     UPDATED = 'updated'
+    # Not a change badge: shown beside one on every card of a watched
+    # house (FR-5.12), and counted first in the summary (FR-5.14).
+    WATCHLIST = 'watchlist'
 
 
 @dataclass
@@ -63,6 +66,15 @@ class PropertySnapshot:
     change_type: ChangeType
     previous_price: Optional[int] = None
     previous_status: Optional[str] = None
+
+    # Watchlist (FR-5.11 to FR-5.13): set when the listing belongs to a
+    # watched house. other_listings are the house's other listings, each
+    # with listing_id, agent, price, status and live.
+    watched: bool = False
+    watch_reason: Optional[str] = None
+    agent: Optional[str] = None
+    dwelling_id: Optional[int] = None
+    other_listings: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
     def is_new(self) -> bool:
@@ -247,15 +259,37 @@ def summarize_badges(snapshots: List['PropertySnapshot']) -> str:
     """
     Build the change-summary string from snapshot badges.
 
-    Each property is counted once under its primary badge, e.g.
-    '3 new, 2 Sold STC, 1 price reduced'. Used for both the email subject
-    line and the in-body Summary block so the two always agree.
+    Each property is counted once: cards of watched houses as 'watchlist',
+    first (FR-5.14), and every other card under its primary badge, e.g.
+    '2 watchlist, 3 new, 2 Sold STC, 1 price reduced'. So the counts still
+    add up to the number of cards. Used for both the email subject line
+    and the in-body Summary block so the two always agree.
     """
-    counts = Counter(s.primary_badge for s in snapshots)
-    parts = [f"{counts[badge]} {label}"
-             for badge, label in BADGE_SUMMARY_LABELS
-             if counts.get(badge)]
+    watched = sum(1 for s in snapshots if s.watched)
+    counts = Counter(s.primary_badge for s in snapshots if not s.watched)
+    parts = [f"{watched} watchlist"] if watched else []
+    parts += [f"{counts[badge]} {label}"
+              for badge, label in BADGE_SUMMARY_LABELS
+              if counts.get(badge)]
     return ', '.join(parts)
+
+
+def order_for_email(snapshots: List['PropertySnapshot']) -> List['PropertySnapshot']:
+    """
+    Watched cards first, grouped by house (FR-5.13), then the rest.
+
+    Houses come in the order of their first card, and every group, like
+    the unwatched cards, keeps the order it came in (newest first from
+    the repository).
+    """
+    groups: Dict[Any, List['PropertySnapshot']] = {}
+    rest = []
+    for snapshot in snapshots:
+        if snapshot.watched:
+            groups.setdefault(snapshot.dwelling_id, []).append(snapshot)
+        else:
+            rest.append(snapshot)
+    return [s for group in groups.values() for s in group] + rest
 
 
 @dataclass

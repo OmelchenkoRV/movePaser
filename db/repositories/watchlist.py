@@ -51,6 +51,79 @@ DUE_LISTINGS_SQL = """
     ORDER BY ls.last_checked_at NULLS FIRST, vll.listing_id
 """
 
+# FR-5.1, FR-5.3 to FR-5.7: snapshots of watched houses with what a push
+# needs to describe them: the previous snapshot of the same listing, the
+# watch's reason and hot window, the listing's agent, and the house's
+# listings from v_dwelling_latest. {where} picks the snapshots.
+_SNAPSHOT_EVENTS_SQL = """
+    SELECT s.id::text              AS snapshot_id,
+           s.listing_id,
+           s.created_at,
+           s.price,
+           st.name                 AS status,
+           ot.name                 AS offer_type,
+           a.display_address,
+           prev.id IS NOT NULL     AS has_previous,
+           prev.price              AS previous_price,
+           prev_st.name            AS previous_status,
+           w.dwelling_id,
+           w.reason,
+           COALESCE(w.hot_until > now(), false) AS hot,
+           d.street,
+           ag.name                 AS agent,
+           dv.listings             AS house_listings
+    FROM watchlist w
+    JOIN dwellings d          ON d.id = w.dwelling_id
+    JOIN listings l           ON l.dwelling_id = w.dwelling_id
+    JOIN listing_snapshots s  ON s.listing_id = l.listing_id
+    LEFT JOIN statuses st     ON st.id = s.status_id
+    LEFT JOIN offer_types ot  ON ot.id = s.offer_type_id
+    LEFT JOIN addresses a     ON a.id = s.address_id
+    LEFT JOIN agents ag       ON ag.id = l.agent_id
+    LEFT JOIN v_dwelling_latest dv ON dv.dwelling_id = w.dwelling_id
+    LEFT JOIN LATERAL (
+        SELECT p.id, p.price, p.status_id
+        FROM listing_snapshots p
+        WHERE p.listing_id = s.listing_id
+          AND p.created_at < s.created_at
+        ORDER BY p.created_at DESC
+        LIMIT 1
+    ) prev ON true
+    LEFT JOIN statuses prev_st ON prev_st.id = prev.status_id
+    WHERE w.active
+      AND {where}
+    ORDER BY s.created_at, s.listing_id
+"""
+
+# FR-5.7: snapshots written after the house was added to the watchlist and
+# within the last $1 days, that have no push_log row yet. Adding a house
+# therefore pushes none of its history, and a purged log row cannot bring
+# back an old change.
+NEW_SNAPSHOT_EVENTS_SQL = _SNAPSHOT_EVENTS_SQL.format(where="""s.created_at > w.added_at
+      AND s.created_at > now() - make_interval(days => $1)
+      AND NOT EXISTS (
+          SELECT 1 FROM push_log pl WHERE pl.event_key = 'snapshot:' || s.id::text
+      )""")
+
+# The same rows for given snapshot IDs ($1, text[]), to rebuild a push that
+# is still unsent from an earlier step.
+SNAPSHOT_EVENTS_BY_ID_SQL = _SNAPSHOT_EVENTS_SQL.format(where="s.id::text = ANY($1::text[])")
+
+# FR-5.11, FR-5.13: the watch data the daily email shows on a card, for the
+# listings in $1 (text[]) that belong to a watched house.
+WATCHED_LISTINGS_SQL = """
+    SELECT l.listing_id,
+           w.dwelling_id,
+           w.reason,
+           ag.name      AS agent,
+           dv.listings  AS house_listings
+    FROM listings l
+    JOIN watchlist w          ON w.dwelling_id = l.dwelling_id AND w.active
+    LEFT JOIN agents ag       ON ag.id = l.agent_id
+    LEFT JOIN v_dwelling_latest dv ON dv.dwelling_id = l.dwelling_id
+    WHERE l.listing_id = ANY($1::text[])
+"""
+
 # FR-1.9: deactivate an active watch once every listing of the house has
 # been off the market for WATCH_INACTIVE_AFTER_DAYS. A listing counts as
 # off the market from its latest snapshot when that snapshot is OFF THE
@@ -229,6 +302,21 @@ class WatchlistRepository:
             )
         return [dict(r) for r in rows]
 
+    async def new_snapshot_events(self, within_days: int) -> List[Dict]:
+        """Snapshots of watched houses still to be pushed (FR-5.7)."""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(NEW_SNAPSHOT_EVENTS_SQL, within_days)
+        return [_event(row) for row in rows]
+
+    async def snapshot_events(self, snapshot_ids: List[str]) -> List[Dict]:
+        """The push data for these snapshots, if their house is still
+        watched."""
+        if not snapshot_ids:
+            return []
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(SNAPSHOT_EVENTS_BY_ID_SQL, list(snapshot_ids))
+        return [_event(row) for row in rows]
+
     async def waiting_listings(self) -> List[str]:
         """Listings of watched houses that are idle: marked for a scrape
         that has not run yet, by an earlier check that could not start
@@ -267,7 +355,17 @@ class WatchlistRepository:
         watches = []
         for row in rows:
             watch = dict(row)
-            listings = watch.pop("listings")
-            watch["listings"] = json.loads(listings) if isinstance(listings, str) else (listings or [])
+            watch["listings"] = _jsonb(watch.pop("listings")) or []
             watches.append(watch)
         return watches
+
+
+def _jsonb(value):
+    """A jsonb value as Python: asyncpg returns jsonb as text."""
+    return json.loads(value) if isinstance(value, str) else value
+
+
+def _event(row) -> Dict:
+    event = dict(row)
+    event["house_listings"] = _jsonb(event.get("house_listings")) or []
+    return event

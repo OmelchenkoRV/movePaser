@@ -4,10 +4,14 @@ Database operations for email/notification system
 Repository pattern: isolates database logic from business logic.
 Each repository handles a specific domain (properties, users, notifications).
 """
+import json
+
 import asyncpg
 from typing import List
 from datetime import datetime, timedelta
-from .models import PropertySnapshot, EmailRecipient, ChangeType
+
+from db.repositories.watchlist import WATCHED_LISTINGS_SQL
+from .models import PropertySnapshot, EmailRecipient, ChangeType, order_for_email
 
 
 class PropertyRepository:
@@ -119,7 +123,35 @@ class PropertyRepository:
             row_dict['change_type'] = ChangeType(row_dict['change_type'])
             snapshots.append(PropertySnapshot(**row_dict))
 
-        return snapshots
+        await self._mark_watched(snapshots)
+        return order_for_email(snapshots)
+
+    async def _mark_watched(self, snapshots: List[PropertySnapshot]) -> None:
+        """
+        Give the cards of watched houses their watch data (FR-5.11 to
+        FR-5.13): the reason, the agent and the house's other listings.
+
+        The email keeps its rule and its filter: every unsent snapshot,
+        watched or not, already pushed or not. This only adds to the
+        cards. The SQL lives in the watchlist repository (NFR-15).
+        """
+        if not snapshots:
+            return
+        rows = await self.conn.fetch(
+            WATCHED_LISTINGS_SQL, sorted({s.listing_id for s in snapshots})
+        )
+        watched = {row['listing_id']: row for row in rows}
+        for snapshot in snapshots:
+            row = watched.get(snapshot.listing_id)
+            if row is None:
+                continue
+            house = row['house_listings']
+            house = json.loads(house) if isinstance(house, str) else (house or [])
+            snapshot.watched = True
+            snapshot.watch_reason = row['reason']
+            snapshot.agent = row['agent']
+            snapshot.dwelling_id = row['dwelling_id']
+            snapshot.other_listings = [x for x in house if x.get('listing_id') != snapshot.listing_id]
 
 
 class UserRepository:
