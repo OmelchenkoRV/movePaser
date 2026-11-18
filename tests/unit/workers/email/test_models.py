@@ -14,9 +14,14 @@ from datetime import datetime
 import pytest
 
 from workers.email.models import (
+    SECTION_OTHER,
+    SECTION_RELISTS,
+    SECTION_WATCHLIST,
     Badge,
     ChangeType,
     PropertySnapshot,
+    email_sections,
+    order_for_email,
     summarize_badges,
 )
 
@@ -42,6 +47,9 @@ def _snapshot(**overrides) -> PropertySnapshot:
         change_type=ChangeType.NEW,
         previous_price=None,
         previous_status=None,
+        # The previous snapshot's qualifier, as the repository loads it: the
+        # same unless a test changes it (FR-3.4).
+        previous_offer_type="For sale",
     )
     defaults.update(overrides)
     return PropertySnapshot(**defaults)
@@ -419,3 +427,80 @@ class TestWatchlistSummaryAndOrder:
         from workers.email.constants import BADGE_STYLES
         assert Badge.WATCHLIST.value in BADGE_STYLES
         assert BADGE_STYLES["watchlist"]["text"] == "WATCHLIST"
+
+
+# ---------------------------------------------------------------------------
+# Offer type and description flags (FR-3.4, FR-3.6)
+# ---------------------------------------------------------------------------
+
+
+class TestOtherChanges:
+    def test_offer_type_change_is_its_own_badge(self):
+        snap = _snapshot(change_type=ChangeType.OTHER_CHANGE, offer_type="Offers Over",
+                         previous_offer_type="Guide Price")
+        assert snap.offer_type_changed and snap.primary_badge is Badge.OFFER_TYPE_CHANGE
+
+    def test_offer_type_from_none_counts_as_in_has_changes(self):
+        snap = _snapshot(change_type=ChangeType.OTHER_CHANGE, offer_type="Guide Price", previous_offer_type=None)
+        assert snap.offer_type_changed
+
+    def test_offer_type_to_none_does_not_count(self):
+        snap = _snapshot(change_type=ChangeType.OTHER_CHANGE, offer_type=None, previous_offer_type="Guide Price")
+        assert not snap.offer_type_changed and snap.primary_badge is Badge.UPDATED
+
+    def test_new_listing_has_no_offer_type_change(self):
+        assert not _snapshot(offer_type="Guide Price", previous_offer_type=None).offer_type_changed
+
+    def test_flag_phrase_is_its_own_badge(self):
+        snap = _snapshot(change_type=ChangeType.OTHER_CHANGE, description="Withdrawn from auction.",
+                         previous_description="For auction.")
+        assert snap.flags_appeared == ["withdrawn"] and snap.primary_badge is Badge.DESCRIPTION_FLAG
+
+    def test_price_change_badge_outranks_both(self):
+        snap = _snapshot(change_type=ChangeType.PRICE_CHANGE, price=280000, previous_price=300000,
+                         offer_type="Offers Over", previous_offer_type="Guide Price",
+                         description="Auction.", previous_description="A house.")
+        assert snap.primary_badge is Badge.PRICE_REDUCED
+
+    def test_summary_labels(self):
+        snaps = [
+            _snapshot(snapshot_id=1, change_type=ChangeType.OTHER_CHANGE, offer_type="Offers Over",
+                      previous_offer_type="Guide Price"),
+            _snapshot(snapshot_id=2, change_type=ChangeType.OTHER_CHANGE, description="Auction.",
+                      previous_description="A house."),
+            _snapshot(snapshot_id=3, change_type=ChangeType.OTHER_CHANGE),
+        ]
+        assert summarize_badges(snaps) == "1 offer type changed, 1 description flag, 1 other"
+
+
+# ---------------------------------------------------------------------------
+# Sections (FR-6.1)
+# ---------------------------------------------------------------------------
+
+
+class TestSections:
+    def _cards(self):
+        watched = _snapshot(snapshot_id=1, watched=True, dwelling_id=7)
+        relist = _snapshot(snapshot_id=2, relations=["relisted"])
+        plain = _snapshot(snapshot_id=3, relations=["possible_match"])
+        duplicate = _snapshot(snapshot_id=4, relations=["duplicate_listing"])
+        watched_relist = _snapshot(snapshot_id=5, watched=True, dwelling_id=8, relations=["relisted"])
+        return watched, relist, plain, duplicate, watched_relist
+
+    def test_order_puts_relists_after_watched_cards(self):
+        watched, relist, plain, duplicate, watched_relist = self._cards()
+        ordered = order_for_email([plain, relist, watched, duplicate, watched_relist])
+        assert [s.snapshot_id for s in ordered] == [1, 5, 2, 4, 3]
+
+    def test_sections_with_headings(self):
+        watched, relist, plain, duplicate, watched_relist = self._cards()
+        sections = email_sections(order_for_email([plain, relist, watched, duplicate, watched_relist]))
+        assert [(title, [s.snapshot_id for s in cards]) for title, cards in sections] == [
+            (SECTION_WATCHLIST, [1, 5]), (SECTION_RELISTS, [2, 4]), (SECTION_OTHER, [3])]
+
+    def test_plain_day_has_one_untitled_section(self):
+        cards = [_snapshot(snapshot_id=1), _snapshot(snapshot_id=2, relations=["possible_match"])]
+        assert [(t, len(c)) for t, c in email_sections(cards)] == [(None, 2)]
+
+    def test_no_cards_no_sections(self):
+        assert email_sections([]) == []

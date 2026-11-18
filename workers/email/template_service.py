@@ -7,7 +7,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from pathlib import Path
 from typing import Dict, Any, List
 from datetime import datetime
-from .models import PropertySnapshot, summarize_badges
+from .models import PropertySnapshot, email_sections, summarize_badges
 from .constants import MAX_DESCRIPTION_LENGTH, BADGE_STYLES
 
 
@@ -81,7 +81,8 @@ class TemplateService:
         self,
         recipient_name: str,
         snapshots: List[PropertySnapshot],
-        generated_at: str = None
+        generated_at: str = None,
+        failing_checks: List[Dict[str, Any]] = None
     ) -> str:
         """
         Render property updates email
@@ -90,6 +91,8 @@ class TemplateService:
             recipient_name: Recipient's name or email
             snapshots: List of property snapshots
             generated_at: Timestamp string (defaults to now)
+            failing_checks: Watched listings whose checks keep failing
+                (FR-6.2): listing_id, check_errors, display_address, street
 
         Returns:
             Rendered HTML
@@ -103,6 +106,8 @@ class TemplateService:
         context = {
             'recipient_name': recipient_name,
             'snapshots': snapshots,
+            'sections': email_sections(snapshots),
+            'failing_checks': failing_checks or [],
             'total_count': len(snapshots),
             'change_summary': summarize_badges(snapshots),
             'generated_at': generated_at,

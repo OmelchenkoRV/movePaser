@@ -1,8 +1,8 @@
 """
 Matching, merging and splitting dwellings against the test database
-(FR-4, FR-8.3 to FR-8.11, FR-1.6, FR-1.7, FR-5.8): AC-5, AC-17, AC-18,
-AC-22 and AC-31, the dwellings CLI, the relation badges and the
-per-house analytics views.
+(FR-4, FR-8.3 to FR-8.15, FR-1.6, FR-1.7, FR-5.8, FR-6.3): AC-5, AC-17,
+AC-18, AC-22, AC-31 and AC-32, the dwellings CLI, the relation badges,
+the per-house analytics views and the verdicts.
 """
 from datetime import timedelta
 from pathlib import Path
@@ -17,7 +17,9 @@ from db.repositories.dwellings import DwellingRepository, HouseNumbersDiffer
 from db.repositories.listings import CREATED, ListingRepository
 from db.repositories.matches import MatchRepository
 from db.repositories.relations import DUPLICATE_LISTING, POSSIBLE_MATCH, RELISTED, relations_for
+from db.repositories.verdicts import CHANGED, CLEARED, REJECT, SET, VerdictRepository
 from db.repositories.watchlist import WatchlistRepository
+from workers.email.repositories import PropertyRepository
 from workers.push.ntfy import PublishResult
 from workers.push.step import PushSettings, run_push_step
 
@@ -48,6 +50,7 @@ async def pool():
             await conn.execute("DELETE FROM listing_matches WHERE listing_id_a = ANY($1::text[]) "
                                "OR listing_id_b = ANY($1::text[])", IDS)
             await conn.execute("DELETE FROM watchlist WHERE dwelling_id > $1", start)
+            await conn.execute("DELETE FROM dwelling_verdicts WHERE dwelling_id > $1", start)
             await conn.execute("DELETE FROM listings WHERE listing_id = ANY($1::text[])", IDS)
             await conn.execute("UPDATE dwellings SET merged_into = NULL WHERE id > $1", start)
             await conn.execute("DELETE FROM dwellings WHERE id > $1", start)
@@ -345,11 +348,17 @@ async def test_ac31_one_row_per_house_in_properties_summary_market(pool):
         tx = conn.transaction()
         await tx.start()
         try:
+            await conn.execute(
+                "INSERT INTO dwelling_verdicts (dwelling_id, verdict, given_on_listing_id) VALUES ($1, 'REJECT', $2)",
+                house, IDS[1])
             await _create_views(conn)
             row = await conn.fetchrow(
-                "SELECT count(*) OVER () AS n, status, live_listings, listing_id FROM properties_summary_market "
-                "WHERE dwelling_id = $1", house)
+                "SELECT count(*) OVER () AS n, status, live_listings, listing_id, verdict "
+                "FROM properties_summary_market WHERE dwelling_id = $1", house)
             assert (row["n"], row["status"], row["live_listings"], row["listing_id"]) == (1, "SOLD STC", 2, IDS[0])
+            assert row["verdict"] == "REJECT"          # FR-8.13
+            assert await conn.fetchval(
+                "SELECT verdict FROM latest_properties_with_full_location WHERE dwelling_id = $1", house) == "REJECT"
 
             off = await conn.fetchval("SELECT id FROM statuses WHERE name = 'OFF THE MARKET'")
             for listing_id in IDS[:2]:
@@ -380,3 +389,110 @@ async def _create_views(conn):
                LANGUAGE sql STABLE""")
     await conn.execute((REPO_ROOT / "db/create_properties_view.sql").read_text())
     await conn.execute((REPO_ROOT / "db/create_context_views.sql").read_text())
+
+
+# ---------------------------------------------------------------------------
+# Verdicts (FR-8.12 to FR-8.15, FR-6.3, AC-32)
+# ---------------------------------------------------------------------------
+
+
+async def _verdicts(pool, *listing_ids):
+    found = await VerdictRepository(pool).for_listings(listing_ids)
+    return [found[x]["verdict"] if x in found else None for x in listing_ids]
+
+
+async def _emailed(pool, *listing_ids):
+    """Which of these listings the daily email would show, and their cards."""
+    async with pool.acquire() as conn:
+        cards = await PropertyRepository(conn).get_unsent_snapshots_for_user(-1, lookback_hours=72)
+    return {c.listing_id: c for c in cards if c.listing_id in listing_ids}
+
+
+async def test_ac32_a_verdict_belongs_to_the_house_and_stays_with_it_on_a_split(pool):
+    a, b = IDS[0], IDS[1]
+    await _scraped(pool, a, "ITEST-M-ROMANS", ago=timedelta(days=2))
+    await _scraped(pool, b, "ITEST-M-DAVIS", ago=timedelta(days=1))
+    verdicts = VerdictRepository(pool)
+    house = await _dwelling(pool, a)
+
+    assert await verdicts.set(a, REJECT, "next to the railway") == SET
+    assert await _verdicts(pool, a, b) == [REJECT, None]
+    assert set(await _emailed(pool, a, b)) == {b}
+
+    # B joins A's house: every listing of it shows the verdict, and the
+    # email leaves B out too.
+    assert await DwellingRepository(pool).confirm(a, b) == house
+    assert await _verdicts(pool, a, b) == [REJECT, REJECT]
+    assert await _emailed(pool, a, b) == {}
+    async with pool.acquire() as conn:
+        assert await conn.fetchval("SELECT verdict FROM v_dwelling_latest WHERE dwelling_id = $1", house) == REJECT
+        row = await conn.fetchrow("SELECT reason, given_on_listing_id FROM v_listing_verdicts WHERE listing_id = $1", b)
+    assert (row["reason"], row["given_on_listing_id"]) == ("next to the railway", a)
+
+    # The match is rejected by hand: the verdict stays with A's house.
+    await DwellingRepository(pool).reject(a, b)
+    assert await _dwelling(pool, a) == house and await _dwelling(pool, b) != house
+    assert await _verdicts(pool, a, b) == [REJECT, None]
+    assert set(await _emailed(pool, a, b)) == {b}
+
+
+async def test_fr814_merge_takes_the_other_verdict_and_split_returns_it(pool):
+    a, b = IDS[0], IDS[1]
+    await _scraped(pool, a, "ITEST-M-ROMANS", ago=timedelta(days=2))
+    await _scraped(pool, b, "ITEST-M-DAVIS", ago=timedelta(days=1))
+    older, newer = await _dwelling(pool, a), await _dwelling(pool, b)
+    await VerdictRepository(pool).set(b, REJECT, "given on the newer house")
+
+    await DwellingRepository(pool).confirm(a, b)          # the older house survives and takes the verdict
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT dwelling_id, given_on_listing_id FROM dwelling_verdicts "
+                                "WHERE dwelling_id = ANY($1::bigint[])", [older, newer])
+    assert [(r["dwelling_id"], r["given_on_listing_id"]) for r in rows] == [(older, b)]
+
+    await DwellingRepository(pool).reject(a, b)           # it goes back with the listing it was given on
+    assert await _dwelling(pool, b) == newer
+    assert await _verdicts(pool, a, b) == [None, REJECT]
+
+
+async def test_fr814_merge_keeps_the_survivors_verdict(pool, caplog):
+    a, b = IDS[0], IDS[1]
+    await _scraped(pool, a, "ITEST-M-ROMANS", ago=timedelta(days=2))
+    await _scraped(pool, b, "ITEST-M-DAVIS", ago=timedelta(days=1))
+    await VerdictRepository(pool).set(a, REJECT, "older")
+    await VerdictRepository(pool).set(b, REJECT, "newer")
+
+    with caplog.at_level("INFO", logger="db.repositories.verdicts"):
+        house = await DwellingRepository(pool).confirm(a, b)
+
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT reason FROM dwelling_verdicts WHERE dwelling_id = $1", house)
+    assert [r["reason"] for r in rows] == ["older"]
+    record = next(r for r in caplog.records if r.getMessage().startswith("Two verdicts on merged houses"))
+    assert (record.verdict, record.dropped_reason) == (REJECT, "newer")
+
+
+async def test_fr63_possible_match_to_a_rejected_house_is_shown_with_a_note(pool):
+    a, c = IDS[0], IDS[2]
+    await _scraped(pool, a, "ITEST-M-ROMANS", ago=timedelta(days=2))
+    await _scraped(pool, c, "ITEST-M-DAVIS", ago=timedelta(days=1))
+    await VerdictRepository(pool).set(a, REJECT)
+    await MatchRepository(pool).record(c, a, "POSSIBLE", "LOCATION")
+
+    cards = await _emailed(pool, a, c)
+
+    assert set(cards) == {c}
+    assert POSSIBLE_MATCH in cards[c].relations and cards[c].rejected_matches == [a]
+
+
+async def test_verdict_cli(pool, capsys):
+    await _scraped(pool, IDS[0], "ITEST-M-ROMANS")
+
+    assert await cli.verdict(pool, IDS[0], None, None, False) == 0
+    assert "The house has no verdict." in capsys.readouterr().out
+    assert await cli.verdict(pool, IDS[0], REJECT, "railway", False) == 0
+    assert "left out of the daily email" in capsys.readouterr().out
+    assert await VerdictRepository(pool).set(IDS[0], REJECT, "railway line") == CHANGED
+    await cli.show(pool, IDS[0])
+    assert f"Verdict: REJECT, given on {IDS[0]}" in capsys.readouterr().out
+    assert await VerdictRepository(pool).clear(IDS[0]) == CLEARED
+    assert await cli.verdict(pool, IDS[19], REJECT, None, False) == 1      # no dwelling yet

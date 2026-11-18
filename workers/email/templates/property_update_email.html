@@ -21,9 +21,29 @@
 </div>
 {% endif %}
 
-{# Render each property card #}
-{% for snapshot in snapshots %}
-    {% include 'property_card.html' %}
+{# FR-6.2: watched listings whose light checks keep failing. #}
+{% if failing_checks %}
+<div style="background-color: #fff4e6; border-left: 4px solid #f08c00; padding: 12px; margin: 15px 0; border-radius: 4px;">
+    <p style="margin: 0; font-size: 14px;">
+        <strong>Watchlist checks failing:</strong>
+        {% for failing in failing_checks %}
+        {{ failing.display_address or failing.street or 'listing' }}
+        (<a href="https://www.rightmove.co.uk/properties/{{ failing.listing_id }}" style="color: #0066cc;">{{ failing.listing_id }}</a>,
+        {{ failing.check_errors }} in a row){{ ';' if not loop.last }}
+        {% endfor %}
+    </p>
+</div>
+{% endif %}
+
+{# The cards, under headings when there are watched cards or relists
+   (FR-5.13, FR-6.1). #}
+{% for title, cards in (sections if sections is defined else [(None, snapshots)]) %}
+    {% if title %}
+    <h2 style="font-size: 18px; color: #333; margin: 24px 0 12px 0; border-bottom: 1px solid #ddd; padding-bottom: 4px;">{{ title }} ({{ cards|length }})</h2>
+    {% endif %}
+    {% for snapshot in cards %}
+        {% include 'property_card.html' %}
+    {% endfor %}
 {% endfor %}
 
 {% if total_count == 0 %}

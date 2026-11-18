@@ -36,6 +36,7 @@ def _snapshot(change_type=ChangeType.NEW, price=300000, previous_price=None,
         change_type=change_type,
         previous_price=previous_price,
         previous_status=previous_status,
+        previous_offer_type="For sale",
     )
 
 
@@ -320,3 +321,87 @@ class TestRelationBadges:
     def test_none_by_default(self, svc):
         html = svc.render_property_updates_email("R", [_snapshot()])
         assert "RELISTED" not in html and "DUPLICATE LISTING" not in html and "POSSIBLE MATCH" not in html
+
+
+# ---------------------------------------------------------------------------
+# Offer type and description flags (FR-3.4, FR-3.6; the email side of AC-13)
+# ---------------------------------------------------------------------------
+
+
+class TestOtherChangeBadges:
+    def test_offer_type_badge_names_old_and_new(self, svc):
+        snapshot = _snapshot(change_type=ChangeType.OTHER_CHANGE)
+        snapshot.offer_type, snapshot.previous_offer_type = "Offers Over", "Guide Price"
+        html = " ".join(svc.render_property_updates_email("R", [snapshot]).split())
+        assert "OFFER TYPE: Offers Over (was Guide Price)" in html
+        assert ">UPDATED<" not in html
+        assert "<strong>Summary:</strong> 1 offer type changed" in html
+
+    def test_offer_type_badge_beside_a_price_change(self, svc):
+        snapshot = _snapshot(change_type=ChangeType.PRICE_CHANGE, price=280000, previous_price=300000)
+        snapshot.offer_type, snapshot.previous_offer_type = "Offers Over", "Guide Price"
+        html = " ".join(svc.render_property_updates_email("R", [snapshot]).split())
+        assert "PRICE REDUCED" in html and "OFFER TYPE: Offers Over (was Guide Price)" in html
+
+    def test_ac13_flag_badge_names_the_phrase_that_appeared(self, svc):
+        snapshot = _snapshot(change_type=ChangeType.OTHER_CHANGE)
+        snapshot.previous_description = "Nice house."
+        snapshot.description = "Nice house. To be sold at auction."
+        html = svc.render_property_updates_email("R", [snapshot])
+        assert "DESCRIPTION: SOLD AT AUCTION" in html
+        assert "DESCRIPTION: AUCTION<" not in html and ">UPDATED<" not in html
+        assert "<strong>Summary:</strong> 1 description flag" in html
+
+    def test_a_phrase_that_went_is_updated(self, svc):
+        snapshot = _snapshot(change_type=ChangeType.OTHER_CHANGE)
+        snapshot.previous_description = "Nice house. No onward chain."
+        html = svc.render_property_updates_email("R", [snapshot])
+        assert ">UPDATED<" in html and "DESCRIPTION:" not in html
+
+    def test_new_listing_has_no_flag_badge(self, svc):
+        snapshot = _snapshot()
+        snapshot.description = "Sold at auction."
+        html = svc.render_property_updates_email("R", [snapshot])
+        assert "DESCRIPTION:" not in html and "OFFER TYPE" not in html
+
+
+# ---------------------------------------------------------------------------
+# Daily email additions (FR-6.1 to FR-6.3, FR-8.13)
+# ---------------------------------------------------------------------------
+
+
+class TestEmailAdditions:
+    def test_fr61_relists_and_duplicates_get_their_own_section(self, svc):
+        relist, duplicate, plain = _snapshot(snapshot_id=1), _snapshot(snapshot_id=2), _snapshot(snapshot_id=3)
+        relist.relations, duplicate.relations = ["relisted"], ["duplicate_listing", "possible_match"]
+        html = svc.render_property_updates_email("R", [relist, plain, duplicate])
+        assert "Relists and duplicate listings (2)</h2>" in html and "Other updates (1)</h2>" in html
+        assert html.index("properties/1") < html.index("properties/2") < html.index("Other updates")
+        assert html.index("Other updates") < html.index("properties/3")
+
+    def test_a_plain_day_has_no_headings(self, svc):
+        html = svc.render_property_updates_email("R", [_snapshot(snapshot_id=1), _snapshot(snapshot_id=2)])
+        assert "</h2>" not in html
+
+    def test_fr62_failing_checks_line(self, svc):
+        failing = [{"listing_id": "94253073", "check_errors": 7, "display_address": "Heron Way, Reading",
+                    "street": "Heron Way"}]
+        html = " ".join(svc.render_property_updates_email("R", [_snapshot()], failing_checks=failing).split())
+        assert "<strong>Watchlist checks failing:</strong>" in html
+        assert "Heron Way, Reading (<a" in html and ">94253073</a>, 7 in a row)" in html
+
+    def test_no_failing_checks_no_line(self, svc):
+        assert "checks failing" not in svc.render_property_updates_email("R", [_snapshot()])
+
+    def test_fr63_possible_match_to_a_rejected_house_names_it(self, svc):
+        snapshot = _snapshot()
+        snapshot.relations = ["possible_match"]
+        snapshot.rejected_matches = ["94000001"]
+        html = " ".join(svc.render_property_updates_email("R", [snapshot]).split())
+        assert "<strong>Possible match to a rejected house:</strong>" in html
+        assert 'properties/94000001" style="color: #0066cc;">94000001</a>' in html
+
+    def test_fr813_other_verdicts_show_on_the_card(self, svc):
+        snapshot = _snapshot()
+        snapshot.verdict = "SHORTLIST"
+        assert "<strong>Verdict:</strong> SHORTLIST" in svc.render_property_updates_email("R", [snapshot])

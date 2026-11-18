@@ -7,7 +7,9 @@ scraper task, targeted or daily.
    push_log. Nothing is filtered by change type. Find the new matches
    that involve a watched house the same way (FR-5.8).
 2. Record each as a pending push_log row, so it is sent once even if
-   another scraper task finishes meanwhile.
+   another scraper task finishes meanwhile. The watchlist check records
+   its own alerts the same way, "check failing" (FR-2.13) and the
+   back-off (NFR-2), and runs this step to send them.
 3. Send every pending row, oldest first, rebuilding the message from the
    database for rows left from an earlier step. A sent row is marked
    sent. A failed one stays pending for the next step; when ntfy is
@@ -26,9 +28,14 @@ from typing import Any, Dict, Optional
 import asyncpg
 
 from db.config import DB_CONFIG
-from db.repositories.push_log import MATCH_PREFIX, SNAPSHOT_PREFIX, PushLogRepository, snapshot_key
+from db.repositories.push_log import (
+    BACKOFF_PREFIX, CHECK_FAILING_PREFIX, MATCH_PREFIX, SNAPSHOT_PREFIX, PushLogRepository,
+    check_failing_listing, parse_backoff_key, snapshot_key,
+)
 from db.repositories.watchlist import WatchlistRepository
-from workers.push.content import PushMessage, build_match_push, build_push
+from workers.push.content import (
+    PushMessage, build_backoff_push, build_check_failing_push, build_match_push, build_push,
+)
 from workers.push.ntfy import NtfyClient
 
 logger = logging.getLogger(__name__)
@@ -117,6 +124,7 @@ async def _push(pool: asyncpg.Pool, topic: str, client: NtfyClient) -> Dict[str,
             for event in await watchlist.match_events([k for k in missing if k.startswith(MATCH_PREFIX)]):
                 events[event["event_key"]] = event
                 messages[event["event_key"]] = build_match_push(event)
+            await _alert_messages(watchlist, missing, events, messages)
 
             # Send in the order the changes happened: changes to listings
             # first, then matches. Rows recorded in one step share their
@@ -126,10 +134,11 @@ async def _push(pool: asyncpg.Pool, topic: str, client: NtfyClient) -> Dict[str,
             for index, key in enumerate(pending):
                 message = messages.get(key)
                 if message is None:
-                    # The snapshot is gone or its house is no longer watched.
+                    # The snapshot is gone, its house is no longer watched,
+                    # or the failing checks have recovered.
                     await log.mark_failed(key)
                     stats["failed"] += 1
-                    logger.info("Push dropped: the house is no longer watched", extra={"event_key": key})
+                    logger.info("Push dropped: the event no longer applies", extra={"event_key": key})
                     continue
 
                 result = await client.publish(
@@ -165,14 +174,40 @@ async def _push(pool: asyncpg.Pool, topic: str, client: NtfyClient) -> Dict[str,
     return stats
 
 
+async def _alert_messages(
+    watchlist: WatchlistRepository,
+    keys,
+    events: Dict[str, Dict[str, Any]],
+    messages: Dict[str, PushMessage],
+) -> None:
+    """Build the pending alerts among `keys`: "check failing" from the
+    listing's current state, so one whose checks recovered is dropped, and
+    the back-off from its key."""
+    failing = {}
+    for key in keys:
+        if key.startswith(CHECK_FAILING_PREFIX):
+            failing.setdefault(check_failing_listing(key), []).append(key)
+        elif key.startswith(BACKOFF_PREFIX):
+            event = parse_backoff_key(key)
+            if event is not None:
+                events[key] = event
+                messages[key] = build_backoff_push(event)
+    for event in await watchlist.failing_check_events(sorted(failing)):
+        for key in failing.get(event["listing_id"], []):
+            events[key] = {**event, "event_key": key}
+            messages[key] = build_check_failing_push(event)
+
+
 def _send_order(events: Dict[str, Dict[str, Any]]):
     """Sort key for pending event keys: unknown first (they are dropped),
-    then snapshots by time, then matches by time."""
+    then snapshots by time, then matches by time, then alerts."""
     def key(event_key: str):
         event = events.get(event_key)
         if event is None:
             return (0, "", event_key)
         if event_key.startswith(SNAPSHOT_PREFIX):
             return (1, str(event["created_at"]), event_key)
-        return (2, str(event["updated_at"]), event_key)
+        if event_key.startswith(MATCH_PREFIX):
+            return (2, str(event["updated_at"]), event_key)
+        return (3, "", event_key)
     return key

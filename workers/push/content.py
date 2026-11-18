@@ -19,6 +19,9 @@ under ntfy's 4,096-byte limit.
 import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from zoneinfo import ZoneInfo
+
+from utils.description_flags import flags_appeared, flags_gone
 
 PRIORITY_HOT = 4        # FR-5.6, inside a hot window
 PRIORITY_DEFAULT = 3
@@ -146,6 +149,25 @@ def describe_change(event: Dict[str, Any]) -> Tuple[str, List[str]]:
         tags.append("chart_with_downwards_trend" if price < previous_price else "chart_with_upwards_trend")
     elif "back on the market" in parts and isinstance(price, int):
         parts[parts.index("back on the market")] = f"back on the market at {format_price(price)}"
+
+    # FR-3.4: the price qualifier, as has_changes() sees it: only a change
+    # to a known one counts.
+    offer_type, previous_offer_type = event.get("offer_type"), event.get("previous_offer_type")
+    if offer_type and offer_type != previous_offer_type and status != OFF_THE_MARKET:
+        was = f" (was {previous_offer_type})" if previous_offer_type else ""
+        parts.append(f"now {offer_type}{was}")
+        tags.append("label")
+
+    # FR-3.5, FR-3.6: a flag phrase in the description.
+    if event.get("previous_description") is not None and event.get("description") is not None:
+        appeared = flags_appeared(event["previous_description"], event["description"])
+        gone = flags_gone(event["previous_description"], event["description"])
+        if appeared:
+            parts.append("description now says " + ", ".join(f"“{p}”" for p in appeared))
+            tags.append("loudspeaker")
+        elif gone:
+            parts.append("description no longer says " + ", ".join(f"“{p}”" for p in gone))
+            tags.append("memo")
 
     if not parts:
         return "listing updated", ["memo"]
@@ -295,4 +317,50 @@ def build_match_push(event: Dict[str, Any]) -> PushMessage:
         priority=PRIORITY_HOT if event.get("hot") else PRIORITY_DEFAULT,
         tags=["house", "mag" if possible else "link"],
         click=f"https://www.rightmove.co.uk/properties/{other['listing_id']}",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Alerts about the watchlist check itself (FR-2.13, NFR-2)
+# ---------------------------------------------------------------------------
+
+_LONDON = ZoneInfo("Europe/London")
+
+
+def build_check_failing_push(event: Dict[str, Any]) -> PushMessage:
+    """FR-2.13: the light checks of one listing keep failing. event is a
+    row of the failing checks query: listing_id, check_errors, street,
+    display_address, agent, reason, hot."""
+    errors = event.get("check_errors") or 0
+    lines = [
+        f"The last {errors} checks of this listing failed in a row.",
+        "Its state is unchanged, and it is checked again on every run until a check works.",
+        f"Agent: {event.get('agent') or 'not known'}",
+    ]
+    if event.get("reason"):
+        lines.append(f"Reason: {event['reason']}")
+    lines.append('The worker logs name each error: "Watchlist check failed" or "read no price or status".')
+    return PushMessage(
+        title=f"Watchlist: {place_name(event)}, checks failing",
+        message=_fit("\n".join(lines)),
+        priority=PRIORITY_HOT if event.get("hot") else PRIORITY_DEFAULT,
+        tags=["warning"],
+        click=f"https://www.rightmove.co.uk/properties/{event['listing_id']}",
+    )
+
+
+def build_backoff_push(event: Dict[str, Any]) -> PushMessage:
+    """NFR-2: Rightmove refused a check, and the watchlist pauses. event
+    holds until (UTC) and http_status, as parse_backoff_key() gives."""
+    status = event.get("http_status")
+    until = event["until"].astimezone(_LONDON)
+    refused = f"HTTP {status}" if status else "a refusal"
+    return PushMessage(
+        title=f"Watchlist paused: Rightmove returned {refused}",
+        message=(
+            f"Watchlist checks stop until {until:%H:%M} on {until:%a %d %b} (London time). "
+            "Nothing is retried before then. The daily scrape is not affected."
+        ),
+        priority=PRIORITY_HOT,
+        tags=["warning", "no_entry_sign"],
     )

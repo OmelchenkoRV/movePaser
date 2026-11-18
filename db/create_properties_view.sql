@@ -2,8 +2,8 @@
 -- Uses hierarchical places system to extract town, county, and postcode
 --
 -- One row per house (dwelling), not per listing: requires v_dwelling_latest
--- (Alembic 021). Re-run this file, then db/create_context_views.sql, after
--- changing either.
+-- (Alembic 021) and its verdict column (Alembic 023). Re-run this file, then
+-- db/create_context_views.sql, after changing either.
 
 -- First, create a view for all latest properties with their location hierarchy
 CREATE OR REPLACE VIEW latest_properties_with_full_location AS
@@ -16,10 +16,12 @@ WITH latest_props AS (
     -- FR-8.11: the house's live listings, and the earliest added_on across
     -- its listings, so that time on the market does not restart with a
     -- relist. added_on is stored as DD/MM/YYYY text (ISO in test data).
+    -- FR-8.13: the house's verdict (Alembic 023).
     SELECT p.*,
            dl.dwelling_id,
            dl.live_listings,
-           fa.first_added_on
+           fa.first_added_on,
+           dl.verdict
     FROM v_dwelling_latest dl
     JOIN listing_snapshots p ON p.id = dl.listing_snapshot_id
     LEFT JOIN LATERAL (
@@ -92,7 +94,9 @@ property_locations AS (
         -- FR-8.11, at the end so CREATE OR REPLACE VIEW keeps the old columns
         lp.dwelling_id,
         lp.live_listings,
-        lp.first_added_on
+        lp.first_added_on,
+        -- FR-8.13, after them for the same reason
+        lp.verdict
     FROM latest_props lp
     LEFT JOIN listing_state ps ON lp.listing_id = ps.listing_id
     LEFT JOIN addresses a ON lp.address_id = a.id

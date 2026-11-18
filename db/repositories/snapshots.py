@@ -14,6 +14,8 @@ from typing import Dict, Optional
 
 import asyncpg
 
+from utils.description_flags import description_flags, flags_changed
+
 logger = logging.getLogger(__name__)
 
 
@@ -71,7 +73,10 @@ class SnapshotRepository:
         Returns True if changed vs latest (should insert new snapshot).
         Returns False if identical to latest (skip insertion).
 
-        Tracks changes in critical fields: price, offer_type_id, status_id, reduced_on
+        Tracks changes in critical fields: price, offer_type_id, status_id,
+        reduced_on, and the set of flag phrases in the description
+        (FR-3.5, utils/description_flags.py). Any other description edit
+        is not a change.
 
         Note: Compares against the latest snapshot only, not all historical snapshots.
         This means a property that returns to a previous price/status will still
@@ -85,7 +90,7 @@ class SnapshotRepository:
             # and freshness_audit. The view encodes the DISTINCT ON / ORDER BY
             # shape once - we just SELECT.
             latest = await conn.fetchrow("""
-                SELECT price, status_id, offer_type_id, reduced_on
+                SELECT price, status_id, offer_type_id, reduced_on, description
                 FROM v_listing_latest
                 WHERE listing_id = $1
             """, listing_id)
@@ -109,9 +114,14 @@ class SnapshotRepository:
         else:
             status_changed = new_status_id != latest['status_id']
 
+        # FR-3.5: only the flag phrases count, and only when both
+        # descriptions are known.
+        description_flags_changed = flags_changed(latest['description'], new_data.get('description'))
+
         if (latest['price'] == new_data.get('price') and
                 not offer_type_changed and
                 not status_changed and
+                not description_flags_changed and
                 latest['reduced_on'] == new_data.get('reduced_on')):
             # Debug: hot-path no-op, off at INFO so Loki isn't flooded
             # with one record per skipped property in every Phase 2 run.
@@ -131,6 +141,11 @@ class SnapshotRepository:
             changes["offer_type_id"] = {"from": latest['offer_type_id'], "to": new_offer_type_id}
         if status_changed:
             changes["status_id"] = {"from": latest['status_id'], "to": new_status_id}
+        if description_flags_changed:
+            changes["description_flags"] = {
+                "from": sorted(description_flags(latest['description'])),
+                "to": sorted(description_flags(new_data.get('description'))),
+            }
         if latest['reduced_on'] != new_data.get('reduced_on'):
             changes["reduced_on"] = {
                 "from": str(latest['reduced_on']) if latest['reduced_on'] else None,

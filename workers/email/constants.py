@@ -71,6 +71,18 @@ BADGE_STYLES = {
         'color': 'white',
         'text': 'OFF THE MARKET'
     },
+    'offer_type_change': {
+        # FR-3.4: names the old and new price qualifier.
+        'background': '#1971c2',
+        'color': 'white',
+        'text': 'OFFER TYPE'
+    },
+    'description_flag': {
+        # FR-3.6: names the phrase that appeared in the description.
+        'background': '#f08c00',
+        'color': 'black',
+        'text': 'DESCRIPTION'
+    },
     'updated': {
         'background': '#6c757d',
         'color': 'white',

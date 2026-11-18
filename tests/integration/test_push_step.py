@@ -275,3 +275,27 @@ async def test_content_and_the_marked_email(pool):
         (IDS[1], "Davis Tate, Reading", 360000)]
     assert snapshots.index(card) == 0          # watched cards come first
     assert removed not in [str(s.snapshot_id) for s in snapshots]
+
+
+# ---------------------------------------------------------------------------
+# NFR-6: the nightly cleanup purges push_log after 90 days
+# ---------------------------------------------------------------------------
+
+
+async def test_nfr6_cleanup_purges_push_log_rows_older_than_90_days(pool):
+    from workers.task_handlers import _CLEANUP_STEPS
+    _, _, sql, args = next(step for step in _CLEANUP_STEPS if step[0] == "push_log")
+    async with pool.acquire() as conn:
+        tx = conn.transaction()
+        await tx.start()
+        try:
+            await conn.execute(
+                """INSERT INTO push_log (event_key, title, status, created_at) VALUES
+                   ('snapshot:itest-old', 't', 'sent', now() - interval '91 days'),
+                   ('snapshot:itest-new', 't', 'sent', now() - interval '89 days')""")
+            await conn.execute(sql, *args)
+            kept = [r["event_key"] for r in await conn.fetch(
+                "SELECT event_key FROM push_log WHERE event_key LIKE 'snapshot:itest-%'")]
+            assert kept == ["snapshot:itest-new"]
+        finally:
+            await tx.rollback()

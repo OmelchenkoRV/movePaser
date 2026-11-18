@@ -376,6 +376,9 @@ RETENTION = {
     'processed_events_days': 90,
     'user_notifications_days': 365,
     'email_batches_days': 90,
+    # NFR-6: the same period as listing_scrapes. A purged row cannot bring
+    # an old change back: the push step only looks at the last 7 days.
+    'push_log_days': 90,
 }
 
 # Each cleanup step: (key in payload to toggle, label for logs, SQL, bind args).
@@ -447,6 +450,12 @@ _CLEANUP_STEPS = [
         'stale_watches', 'watchlist (deactivate stale)',
         DEACTIVATE_STALE_WATCHES_SQL,
         (WATCH_INACTIVE_AFTER_DAYS,),
+    ),
+    (
+        'push_log', 'push_log',
+        """DELETE FROM push_log
+            WHERE created_at < now() - make_interval(days => $1)""",
+        (RETENTION['push_log_days'],),
     ),
     (
         # Heaviest grower: full HTML body per notification batch.
@@ -618,10 +627,10 @@ async def watchlist_check_handler(
 
     The schedule row 'watchlist_check_15m' (Alembic 022) enqueues it every
     15 minutes, and the scheduler does not enqueue another while one is
-    pending or claimed (FR-2.12). Outside the active hours, inside the
-    daily scrape's quiet window, while a scraper task is in flight or
-    once today's request cap is spent, the run returns at once with the
-    reason in `skipped`.
+    pending or claimed (FR-2.12). Outside the active hours, for 6 hours
+    after Rightmove refused a check, inside the daily scrape's quiet
+    window, while a scraper task is in flight or once today's request cap
+    is spent, the run returns at once with the reason in `skipped`.
 
     Args:
         payload: Optional settings, see CheckSettings.from_payload().
@@ -630,7 +639,8 @@ async def watchlist_check_handler(
     Returns:
         Dict with keys: status, due, checked, re_queued_removed,
         re_queued_drift, revived, unchanged, errors, unreadable,
-        agents_recorded, targeted, scraper_task_id, skipped, stopped.
+        agents_recorded, check_failing_alerts, backoff_alert,
+        full_scrapes, targeted, scraper_task_id, skipped, stopped, push.
     """
     try:
         from workers.watchlist import CheckSettings, run_watchlist_check

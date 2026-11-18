@@ -5,14 +5,18 @@ Repository pattern: isolates database logic from business logic.
 Each repository handles a specific domain (properties, users, notifications).
 """
 import json
+import logging
 
 import asyncpg
-from typing import List
+from typing import Dict, List
 from datetime import datetime, timedelta
 
-from db.repositories.relations import relations_for
-from db.repositories.watchlist import WATCHED_LISTINGS_SQL
+from db.repositories.relations import POSSIBLE_MATCH, relations_for
+from db.repositories.verdicts import REJECT, rejected_possible_matches, verdicts_for
+from db.repositories.watchlist import CHECK_FAILING_AFTER, FAILING_CHECKS_SQL, WATCHED_LISTINGS_SQL
 from .models import PropertySnapshot, EmailRecipient, ChangeType, order_for_email
+
+logger = logging.getLogger(__name__)
 
 
 class PropertyRepository:
@@ -63,6 +67,10 @@ class PropertyRepository:
                 -- Get previous snapshot to detect changes
                 prev.price as previous_price,
                 prev_st.name as previous_status,
+                -- FR-3.4, FR-3.6: what an offer-type or description-flag
+                -- change changed from
+                prev_ot.name as previous_offer_type,
+                prev.description as previous_description,
 
                 -- Detect change type
                 CASE
@@ -79,7 +87,7 @@ class PropertyRepository:
 
             -- Get previous snapshot for this property
             LEFT JOIN LATERAL (
-                SELECT id, price, status_id
+                SELECT id, price, status_id, offer_type_id, description
                 FROM listing_snapshots
                 WHERE listing_id = p.listing_id
                   AND created_at < p.created_at
@@ -87,6 +95,7 @@ class PropertyRepository:
                 LIMIT 1
             ) prev ON true
             LEFT JOIN statuses prev_st ON prev.status_id = prev_st.id
+            LEFT JOIN offer_types prev_ot ON prev.offer_type_id = prev_ot.id
 
             -- Check if user was already notified
             LEFT JOIN user_notifications un
@@ -124,9 +133,37 @@ class PropertyRepository:
             row_dict['change_type'] = ChangeType(row_dict['change_type'])
             snapshots.append(PropertySnapshot(**row_dict))
 
+        snapshots = await self._apply_verdicts(snapshots)
         await self._mark_watched(snapshots)
         await self._mark_relations(snapshots)
         return order_for_email(snapshots)
+
+    async def _apply_verdicts(self, snapshots: List[PropertySnapshot]) -> List[PropertySnapshot]:
+        """FR-6.3, FR-8.13: leave out the cards of houses with a REJECT
+        verdict, read through v_listing_verdicts, so a relist matched to a
+        rejected house is left out too. Any other verdict goes on the card.
+        The left-out snapshots stay unsent, so clearing the verdict brings
+        back those still in the lookback window."""
+        verdicts = await verdicts_for(self.conn, [s.listing_id for s in snapshots])
+        kept = []
+        for snapshot in snapshots:
+            verdict = verdicts.get(snapshot.listing_id)
+            if verdict is not None and verdict['verdict'] == REJECT:
+                continue
+            snapshot.verdict = verdict['verdict'] if verdict else None
+            kept.append(snapshot)
+        if len(kept) < len(snapshots):
+            logger.info(
+                "Cards of rejected houses left out of the email",
+                extra={"left_out": len(snapshots) - len(kept)},
+            )
+        return kept
+
+    async def get_failing_checks(self, at_least: int = CHECK_FAILING_AFTER) -> List[Dict]:
+        """FR-6.2: listings of watched houses whose last `at_least` or
+        more light checks failed in a row. The SQL lives in the watchlist
+        repository (NFR-15)."""
+        return [dict(r) for r in await self.conn.fetch(FAILING_CHECKS_SQL, at_least)]
 
     async def _mark_relations(self, snapshots: List[PropertySnapshot]) -> None:
         """FR-4.12: on the card of a new listing, say whether its house was
@@ -138,6 +175,12 @@ class PropertyRepository:
         relations = await relations_for(self.conn, [s.listing_id for s in new])
         for snapshot in new:
             snapshot.relations = relations.get(snapshot.listing_id, [])
+        # FR-6.3: a possible match to a rejected house is still shown, with
+        # a note naming the rejected listing.
+        possible = [s.listing_id for s in new if POSSIBLE_MATCH in s.relations]
+        rejected = await rejected_possible_matches(self.conn, possible) if possible else {}
+        for snapshot in new:
+            snapshot.rejected_matches = rejected.get(snapshot.listing_id, [])
 
     async def _mark_watched(self, snapshots: List[PropertySnapshot]) -> None:
         """
