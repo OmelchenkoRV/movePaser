@@ -38,6 +38,7 @@ def _snapshot(snapshot_id=1, change_type=ChangeType.NEW, price=300000,
         change_type=change_type,
         previous_price=previous_price,
         previous_status=previous_status,
+        previous_offer_type="For sale",
     )
 
 

@@ -7,12 +7,14 @@ Membership changes here, one at a time under an advisory lock:
 - merge (FR-4.7, FR-8.4, FR-1.6): a MATCH moves the listings of the newer
   dwelling to the older one, which keeps its own details and takes those
   it lacks; the newer is marked merged_into the older. A watch on the
-  newer moves across unless the older is already watched.
+  newer moves across unless the older is already watched, and so does a
+  verdict (FR-8.14).
 - split (FR-4.8, FR-1.7): a rejected match rebuilds the dwelling from the
   MATCH rows still active between its listings. The group holding the
   oldest listing keeps the dwelling and its details; every other group
   gets back the dwelling it was merged from when that is unambiguous, or
-  a new one. The watch follows the listing it was added through.
+  a new one. The watch follows the listing it was added through, and the
+  verdict the listing it was given on (FR-8.14).
 
 Membership can always be rebuilt from listing_matches, so these rows
 hold no history of their own.
@@ -24,6 +26,7 @@ import asyncpg
 
 from db.repositories.listings import LATEST_ADDRESS_SQL
 from db.repositories.matches import MATCH, ordered_pair
+from db.repositories.verdicts import SPLIT_VERDICT_SQL, merge_verdicts
 from db.repositories.watchlist import MERGE_WATCH_SQL, SPLIT_WATCH_SQL
 from utils.address_parts import normalise_house_number, split_house_number
 
@@ -231,6 +234,7 @@ async def _merge_dwellings(conn, older: int, newer: int) -> None:
     )
     for sql in MERGE_WATCH_SQL:
         await conn.execute(sql, older, newer)
+    await merge_verdicts(conn, older, newer)
     await conn.execute("UPDATE listings SET dwelling_id = $1 WHERE dwelling_id = $2", older, newer)
     await conn.execute("UPDATE dwellings SET merged_into = $1, updated_at = now() WHERE id = $2", older, newer)
 
@@ -297,3 +301,4 @@ async def _rebuild(conn, dwelling_id: int) -> None:
         logger.info("Dwelling split", extra={"dwelling_id": dwelling_id, "new_dwelling_id": target,
                                              "listing_ids": ",".join(group)})
     await conn.execute(SPLIT_WATCH_SQL, dwelling_id)
+    await conn.execute(SPLIT_VERDICT_SQL, dwelling_id)

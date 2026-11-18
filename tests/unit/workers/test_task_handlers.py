@@ -549,3 +549,10 @@ class TestImageHandler:
 
         assert result["status"] == "success"
         assert result["images_saved"] == 0
+
+
+def test_nfr6_push_log_is_purged_after_90_days():
+    from workers.task_handlers import RETENTION, _CLEANUP_STEPS
+    step = next(s for s in _CLEANUP_STEPS if s[0] == "push_log")
+    assert RETENTION["push_log_days"] == 90
+    assert "DELETE FROM push_log" in step[2] and step[3] == (90,)

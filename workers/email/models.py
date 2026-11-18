@@ -7,7 +7,9 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+from utils.description_flags import flags_appeared
 
 # A first snapshot only gets PRICE REDUCED if Rightmove's 'Reduced on'
 # date is this recent; older reductions are stale news and stay NEW.
@@ -39,6 +41,9 @@ class Badge(str, Enum):
     BACK_TO_MARKET = 'back_to_market'
     OFF_THE_MARKET = 'off_the_market'
     STATUS_CHANGE = 'status_change'
+    # FR-3.4, FR-3.6: what an 'other' change was, when it was one of these.
+    OFFER_TYPE_CHANGE = 'offer_type_change'
+    DESCRIPTION_FLAG = 'description_flag'
     UPDATED = 'updated'
     # Not a change badge: shown beside one on every card of a watched
     # house (FR-5.12), and counted first in the summary (FR-5.14).
@@ -72,6 +77,8 @@ class PropertySnapshot:
     change_type: ChangeType
     previous_price: Optional[int] = None
     previous_status: Optional[str] = None
+    previous_offer_type: Optional[str] = None       # FR-3.4
+    previous_description: Optional[str] = None      # FR-3.6
 
     # Watchlist (FR-5.11 to FR-5.13): set when the listing belongs to a
     # watched house. other_listings are the house's other listings, each
@@ -85,6 +92,14 @@ class PropertySnapshot:
     # FR-4.12, on the card of a new listing: 'relisted',
     # 'duplicate_listing' and 'possible_match', as BADGE_STYLES keys.
     relations: List[str] = field(default_factory=list)
+
+    # FR-6.3, on the card of a possible match: listings of rejected houses
+    # it may be the same house as.
+    rejected_matches: List[str] = field(default_factory=list)
+
+    # FR-8.13: the verdict on the listing's house, if any. A REJECT card
+    # is left out of the email, so only other verdicts reach a card.
+    verdict: Optional[str] = None
 
     @property
     def is_new(self) -> bool:
@@ -128,6 +143,23 @@ class PropertySnapshot:
         except ValueError:
             return False
         return self.created_at.date() - reduced <= RECENT_REDUCTION_WINDOW
+
+    @property
+    def offer_type_changed(self) -> bool:
+        """FR-3.4: the price qualifier changed. As in has_changes(), only
+        a change to a known qualifier counts."""
+        return (self.change_type != ChangeType.NEW
+                and self.offer_type is not None
+                and self.offer_type != self.previous_offer_type)
+
+    @property
+    def flags_appeared(self) -> List[str]:
+        """FR-3.6: flag phrases the description gained since the previous
+        snapshot, most specific only ('sold at auction', not also
+        'auction'). Empty for a new listing."""
+        if self.change_type == ChangeType.NEW or self.previous_description is None:
+            return []
+        return flags_appeared(self.previous_description, self.description)
 
     @property
     def is_sold_stc(self) -> bool:
@@ -247,6 +279,10 @@ class PropertySnapshot:
             if self.is_reserved:
                 return Badge.RESERVED
             return Badge.STATUS_CHANGE
+        if self.offer_type_changed:
+            return Badge.OFFER_TYPE_CHANGE
+        if self.flags_appeared:
+            return Badge.DESCRIPTION_FLAG
         return Badge.UPDATED
 
 
@@ -261,6 +297,8 @@ BADGE_SUMMARY_LABELS = [
     (Badge.BACK_TO_MARKET, 'back to market'),
     (Badge.OFF_THE_MARKET, 'off the market'),
     (Badge.STATUS_CHANGE, 'status change'),
+    (Badge.OFFER_TYPE_CHANGE, 'offer type changed'),
+    (Badge.DESCRIPTION_FLAG, 'description flag'),
     (Badge.UPDATED, 'other'),
 ]
 
@@ -284,22 +322,55 @@ def summarize_badges(snapshots: List['PropertySnapshot']) -> str:
     return ', '.join(parts)
 
 
+SECTION_WATCHLIST = 'Watchlist'
+SECTION_RELISTS = 'Relists and duplicate listings'
+SECTION_OTHER = 'Other updates'
+
+
+def is_relist_or_duplicate(snapshot: 'PropertySnapshot') -> bool:
+    """FR-6.1: an unwatched card whose house was listed before or is
+    listed by another agent now. Relations are set on new listings only,
+    so these are the ones found that day."""
+    return not snapshot.watched and bool(
+        {Badge.RELISTED.value, Badge.DUPLICATE_LISTING.value} & set(snapshot.relations)
+    )
+
+
 def order_for_email(snapshots: List['PropertySnapshot']) -> List['PropertySnapshot']:
     """
-    Watched cards first, grouped by house (FR-5.13), then the rest.
+    Watched cards first, grouped by house (FR-5.13), then the relists and
+    duplicate listings among the rest (FR-6.1), then everything else.
 
     Houses come in the order of their first card, and every group, like
     the unwatched cards, keeps the order it came in (newest first from
     the repository).
     """
     groups: Dict[Any, List['PropertySnapshot']] = {}
-    rest = []
+    relists, rest = [], []
     for snapshot in snapshots:
         if snapshot.watched:
             groups.setdefault(snapshot.dwelling_id, []).append(snapshot)
+        elif is_relist_or_duplicate(snapshot):
+            relists.append(snapshot)
         else:
             rest.append(snapshot)
-    return [s for group in groups.values() for s in group] + rest
+    return [s for group in groups.values() for s in group] + relists + rest
+
+
+def email_sections(snapshots: List['PropertySnapshot']) -> List[Tuple[Optional[str], List['PropertySnapshot']]]:
+    """
+    The cards under their headings: Watchlist, then Relists and duplicate
+    listings (FR-6.1), then Other updates, each only when it has cards.
+    Without watched cards or relists there is one untitled section, so a
+    plain day's email looks as it did.
+    """
+    watched = [s for s in snapshots if s.watched]
+    relists = [s for s in snapshots if is_relist_or_duplicate(s)]
+    rest = [s for s in snapshots if not s.watched and not is_relist_or_duplicate(s)]
+    if not watched and not relists:
+        return [(None, rest)] if rest else []
+    sections = [(SECTION_WATCHLIST, watched), (SECTION_RELISTS, relists), (SECTION_OTHER, rest)]
+    return [(title, cards) for title, cards in sections if cards]
 
 
 @dataclass

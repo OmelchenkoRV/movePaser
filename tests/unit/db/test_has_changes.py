@@ -1,0 +1,67 @@
+"""
+Unit tests for SnapshotRepository.has_changes(): the description flag
+check of FR-3.5 beside the existing price, status, offer type and
+reduced_on checks (FR-3.1, FR-3.4).
+"""
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from db.repositories.snapshots import SnapshotRepository
+
+pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
+
+LATEST = dict(price=300000, status_id=None, offer_type_id=2, reduced_on=None,
+              description="A three bedroom house. No onward chain.")
+
+
+def _repo(latest):
+    conn = MagicMock()
+    conn.fetchrow = AsyncMock(return_value=latest)
+    acquire = MagicMock()
+    acquire.__aenter__ = AsyncMock(return_value=conn)
+    acquire.__aexit__ = AsyncMock(return_value=False)
+    pool = MagicMock()
+    pool.acquire = MagicMock(return_value=acquire)
+    return SnapshotRepository(pool)
+
+
+def _scraped(**changes):
+    data = dict(price=300000, status_id=None, offer_type_id=2, reduced_on=None,
+                description="A three bedroom house. No onward chain.")
+    data.update(changes)
+    return data
+
+
+async def test_same_data_is_no_change():
+    assert await _repo(LATEST).has_changes("L1", _scraped()) is False
+
+
+async def test_other_description_edits_are_no_change():
+    edited = _scraped(description="A lovely three bedroom family house with a garden. NO ONWARD CHAIN.")
+    assert await _repo(LATEST).has_changes("L1", edited) is False
+
+
+async def test_ac13_a_flag_phrase_appearing_is_a_change(caplog):
+    with caplog.at_level("INFO", logger="db.repositories.snapshots"):
+        changed = await _repo(LATEST).has_changes(
+            "L1", _scraped(description="A three bedroom house. No onward chain. Sold at auction."))
+    assert changed is True
+    record = next(r for r in caplog.records if r.getMessage() == "Property change detected vs. latest snapshot")
+    assert record.changes == {"description_flags": {
+        "from": ["no onward chain"], "to": ["auction", "no onward chain", "sold at auction"]}}
+
+
+async def test_a_flag_phrase_going_is_a_change():
+    assert await _repo(LATEST).has_changes("L1", _scraped(description="A three bedroom house.")) is True
+
+
+@pytest.mark.parametrize("stored, scraped", [(None, "Sold at auction."), (LATEST["description"], None)])
+async def test_an_unknown_description_is_no_change(stored, scraped):
+    assert await _repo({**LATEST, "description": stored}).has_changes("L1", _scraped(description=scraped)) is False
+
+
+async def test_offer_type_change_still_counts_only_when_known():
+    repo = _repo(LATEST)
+    assert await repo.has_changes("L1", _scraped(offer_type_id=3)) is True
+    assert await repo.has_changes("L1", _scraped(offer_type_id=None)) is False

@@ -466,6 +466,30 @@ Evaluate every: 5m
 For: 10m
 ```
 
+### Alert: watchlist check has stopped (NFR-10)
+
+The watchlist check logs one `Watchlist check complete` line for every run
+that was not skipped. It runs only from 07:00 to 21:00 London time, so the
+rule looks back 22 hours: any 22-hour window holds at least 12 active
+hours, and nights alone never fire it. No application code is involved.
+
+```
+Name: Watchlist check silent
+Query (Loki):
+  sum(count_over_time({container="rightmove_worker"} |= "Watchlist check complete" | json | message="Watchlist check complete" [22h]))
+
+Condition: IS BELOW 1
+Evaluate every: 15m
+For: 0m
+No data and error handling: Alerting
+```
+
+A count over no matching lines returns no series rather than 0, so **No
+data** must be set to **Alerting**, or the rule never fires. Expect it after
+a long back-off (Rightmove refusing requests), with the worker down, or with
+the `watchlist_check_15m` schedule disabled. Days with no watched houses
+still log a summary per run, with `due` 0.
+
 ### Notification channel
 
 Grafana → **Alerting** → **Contact points** → **New contact point**
@@ -477,6 +501,7 @@ Options: Email, Slack, PagerDuty, webhook. For email:
 
 - [ ] Create error spike alert
 - [ ] Create worker silence alert
+- [ ] Create watchlist check silent alert
 - [ ] Create contact point and link it to both alerts
 - [ ] Trigger a test alert to confirm delivery
 

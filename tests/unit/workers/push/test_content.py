@@ -3,12 +3,16 @@ Unit tests for workers/push/content.py: what a watchlist push says
 (FR-5.3 to FR-5.6, NFR-13). Covers the message side of AC-1, AC-2, AC-3,
 AC-20, AC-21 and AC-33.
 """
+from datetime import datetime, timezone
+
 import pytest
 
 from workers.push.content import (
     MAX_MESSAGE_BYTES,
     PRIORITY_DEFAULT,
     PRIORITY_HOT,
+    build_backoff_push,
+    build_check_failing_push,
     build_push,
     describe_change,
     lowest_live,
@@ -31,6 +35,8 @@ def event(**kw):
         display_address="Tyle Road, Tilehurst", agent="Romans, Reading", reason=None, hot=False,
     )
     base.update(kw)
+    # The previous snapshot's qualifier: the same unless a test says (FR-3.4).
+    base.setdefault("previous_offer_type", base["offer_type"])
     base.setdefault("house_listings", [listing("100", base["agent"], base["price"], base["status"])])
     return base
 
@@ -196,3 +202,67 @@ class TestMatchPush:
         assert push.message.startswith("Matched: same house number, street and postcode")
         assert "confirm" not in push.message
         assert push.priority == PRIORITY_HOT
+
+
+# ---------------------------------------------------------------------------
+# Offer type and description flags (FR-3.4 to FR-3.6, AC-13)
+# ---------------------------------------------------------------------------
+
+
+class TestOfferTypeAndFlags:
+    def test_offer_type_change_names_old_and_new(self):
+        change, tags = describe_change(event(offer_type="Offers Over", previous_offer_type="Guide Price"))
+        assert change == "now Offers Over (was Guide Price)" and tags == ["label"]
+
+    def test_offer_type_with_a_price_change(self):
+        change, _ = describe_change(event(price=280000, offer_type="Offers Over", previous_offer_type="Guide Price"))
+        assert change == "offers over £300,000 → £280,000 (-6.7%), now Offers Over (was Guide Price)"
+
+    def test_unknown_new_offer_type_is_no_change(self):
+        assert describe_change(event(offer_type=None, previous_offer_type="Guide Price"))[0] == "listing updated"
+
+    def test_ac13_push_names_the_phrase(self):
+        push = build_push(event(description="A house. Sold at auction.", previous_description="A house."))
+        assert push.title == "Watchlist: Tyle Road, description now says “sold at auction”"
+        assert "loudspeaker" in push.tags
+
+    def test_phrase_gone(self):
+        change, _ = describe_change(event(description="A house.", previous_description="A house. No onward chain."))
+        assert change == "description no longer says “no onward chain”"
+
+    def test_other_description_edits_say_updated(self):
+        change, _ = describe_change(event(description="A big house.", previous_description="A house."))
+        assert change == "listing updated"
+
+
+# ---------------------------------------------------------------------------
+# Alerts (FR-2.13, NFR-2; the message side of AC-9, AC-10 and AC-34)
+# ---------------------------------------------------------------------------
+
+
+class TestAlerts:
+    def test_check_failing(self):
+        push = build_check_failing_push(dict(
+            listing_id="100", check_errors=5, street="14 Tyle Road", display_address=None,
+            agent="Romans, Reading", reason="Auction 2 Dec", hot=True))
+        assert push.title == "Watchlist: Tyle Road, checks failing"
+        assert push.message.startswith("The last 5 checks of this listing failed in a row.")
+        assert "Reason: Auction 2 Dec" in push.message and "14" not in push.title + push.message
+        assert (push.priority, push.tags) == (PRIORITY_HOT, ["warning"])
+        assert push.click == "https://www.rightmove.co.uk/properties/100"
+
+    def test_check_failing_default_priority(self):
+        push = build_check_failing_push(dict(listing_id="100", check_errors=6, street=None, display_address=None))
+        assert push.priority == PRIORITY_DEFAULT and push.title == "Watchlist: listing 100, checks failing"
+
+    def test_backoff_in_london_time(self):
+        until = datetime(2026, 11, 18, 15, 15, tzinfo=timezone.utc)
+        push = build_backoff_push({"until": until, "http_status": 429})
+        assert push.title == "Watchlist paused: Rightmove returned HTTP 429"
+        assert "until 15:15 on Wed 18 Nov (London time)" in push.message
+        assert "The daily scrape is not affected." in push.message
+        assert push.priority == PRIORITY_HOT and push.click is None
+
+    def test_backoff_in_summer_time(self):
+        push = build_backoff_push({"until": datetime(2026, 7, 1, 15, 15, tzinfo=timezone.utc), "http_status": 403})
+        assert "until 16:15 on Wed 01 Jul" in push.message

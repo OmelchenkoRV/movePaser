@@ -105,3 +105,27 @@ def test_manage_dwellings_parser():
     assert parser.parse_args(["possible"]).command == "possible"
     with pytest.raises(SystemExit):
         parser.parse_args(["set", "1", "--number", "14", "--source", "RUMOUR"])
+
+
+def test_manage_dwellings_verdict_parser():
+    import manage_dwellings
+    parser = manage_dwellings.build_parser()
+    args = parser.parse_args(["verdict", "94253073", "reject", "--reason", "next to the railway"])
+    assert (args.command, args.verdict, args.reason, args.clear) == ("verdict", "REJECT", "next to the railway", False)
+    args = parser.parse_args(["verdict", "94253073"])
+    assert (args.verdict, args.clear) == (None, False)
+    assert parser.parse_args(["verdict", "1", "--clear"]).clear is True
+    with pytest.raises(SystemExit):
+        parser.parse_args(["verdict", "1", "LOVE"])
+
+
+@pytest.mark.asyncio
+async def test_manage_dwellings_clear_takes_no_verdict(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    import manage_dwellings
+    pool = MagicMock(close=AsyncMock())
+    monkeypatch.setattr(manage_dwellings.asyncpg, "create_pool", AsyncMock(return_value=pool))
+    args = manage_dwellings.build_parser().parse_args(["verdict", "1", "REJECT", "--clear"])
+    with pytest.raises(manage_dwellings.UsageError, match="--clear"):
+        await manage_dwellings.run(args)
+    pool.close.assert_awaited_once()

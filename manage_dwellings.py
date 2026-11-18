@@ -11,6 +11,7 @@ Usage:
     python manage_dwellings.py confirm <listing_id> <other_listing_id> [--force]
     python manage_dwellings.py reject <listing_id> <other_listing_id>
     python manage_dwellings.py possible
+    python manage_dwellings.py verdict <listing_id> [REJECT [--reason TEXT] | --clear]
 
 set       --source says where an address detail came from: VIEWING, PHOTO,
           EPC, LAND_REGISTRY or OTHER. It is required with any address
@@ -21,6 +22,10 @@ confirm   the two listings are one house: stores a MANUAL match and merges
 reject    they are different houses: the pair is never matched again, and
           a dwelling that holds both is split back.
 possible  possible matches waiting for confirm or reject.
+verdict   a judgement on the house, shown on every listing of it, including
+          one matched to it later (FR-8.12 to FR-8.15). REJECT leaves the
+          house out of the daily email. Without a verdict, shows the
+          house's verdict; --clear removes it.
 """
 import argparse
 import asyncio
@@ -35,6 +40,7 @@ from db.config import DB_CONFIG
 from db.repositories.dwellings import ADDRESS_SOURCES, DwellingRepository, HouseNumbersDiffer
 from db.repositories.matches import MatchRepository
 from db.repositories.relations import DUPLICATE_LISTING, POSSIBLE_MATCH, RELISTED, relations_for
+from db.repositories.verdicts import CHANGED, CLEARED, NO_DWELLING, VERDICTS, VerdictRepository
 from db.repositories.watchlist import WatchlistRepository
 from manage_watchlist import UsageError, fmt_interval, fmt_price, fmt_time, parse_listing_id
 
@@ -75,6 +81,7 @@ async def show(pool, listing_id: str) -> int:
         relations = await relations_for(conn, ids)
     matches = await MatchRepository(pool).for_listings(ids)
     watch = await WatchlistRepository(pool).get(d["id"])
+    verdict = await VerdictRepository(pool).for_listing(listing_id)
 
     source = f"  (number from {d['address_source']})" if d.get("paon") and d.get("address_source") else ""
     print(f"\nHouse {d['id']}: {fmt_dwelling(d)}{source}")
@@ -82,6 +89,8 @@ async def show(pool, listing_id: str) -> int:
         print(f"  UPRN: {d['uprn']}")
     if d.get("notes"):
         print(f"  Notes: {d['notes']}")
+    if verdict:
+        print(f"  {fmt_verdict(verdict)}")
     if watch and watch["active"]:
         hot = f", hourly until {fmt_time(watch['hot_until'])}" if watch.get("hot_until") else ""
         reason = f". Reason: {watch['reason']}" if watch.get("reason") else ""
@@ -163,6 +172,47 @@ async def possible(pool) -> int:
     return 0
 
 
+def fmt_verdict(v: dict) -> str:
+    reason = f". Reason: {v['reason']}" if v.get("reason") else ""
+    return f"Verdict: {v['verdict']}, given on {v['given_on_listing_id']} {fmt_time(v['updated_at'])}{reason}"
+
+
+async def verdict(pool, listing_id: str, value: Optional[str], reason: Optional[str], clear: bool) -> int:
+    repo = VerdictRepository(pool)
+    if clear:
+        outcome = await repo.clear(listing_id)
+        if outcome == NO_DWELLING:
+            await _dwelling_or_fail(pool, listing_id)
+            return 1
+        print("Verdict removed." if outcome == CLEARED else "The house has no verdict.")
+        return 0
+    if value is None:
+        if reason is not None:
+            raise UsageError("--reason goes with a verdict: verdict <listing_id> REJECT --reason TEXT")
+        current = await repo.for_listing(listing_id)
+        if current is None:
+            if await _dwelling_or_fail(pool, listing_id) is None:
+                return 1
+            print("The house has no verdict.")
+        else:
+            print(fmt_verdict(current))
+        return 0
+
+    found = await _dwelling_or_fail(pool, listing_id)
+    if found is None:
+        return 1
+    outcome = await repo.set(listing_id, value, reason)
+    if outcome == NO_DWELLING:
+        return 1
+    print(f"House {found['id']}: {value}" + (" (replaces the earlier verdict)" if outcome == CHANGED else "") + ".")
+    if value == "REJECT":
+        print("Its listings are left out of the daily email, including any listing matched to it later.")
+        watch = await WatchlistRepository(pool).get(found["id"])
+        if watch and watch["active"]:
+            print("The house is still watched: pushes go on until you run manage_watchlist.py rm.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -191,6 +241,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("other_listing_id")
 
     sub.add_parser("possible", help="possible matches waiting for a decision")
+
+    v = sub.add_parser("verdict", help="show, set or clear the verdict on the house")
+    v.add_argument("listing_id")
+    v.add_argument("verdict", nargs="?", type=str.upper, choices=VERDICTS)
+    v.add_argument("--reason")
+    v.add_argument("--clear", action="store_true", help="remove the verdict")
     return parser
 
 
@@ -202,6 +258,10 @@ async def run(args) -> int:
         listing_id = parse_listing_id(args.listing_id)
         if args.command == "show":
             return await show(pool, listing_id)
+        if args.command == "verdict":
+            if args.clear and (args.verdict or args.reason):
+                raise UsageError("--clear takes no verdict or reason")
+            return await verdict(pool, listing_id, args.verdict, args.reason, args.clear)
         if args.command == "set":
             values = {k: getattr(args, k) for k in _FIELD_OPTIONS}
             if all(v is None for v in values.values()):

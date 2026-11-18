@@ -76,6 +76,14 @@ class NotificationService:
 
         hours = lookback_minutes / 60
 
+        # FR-6.2: one line in every email; a failure here costs the line,
+        # not the email.
+        try:
+            failing_checks = await self.prop_repo.get_failing_checks()
+        except Exception:
+            logger.warning("Could not read failing watchlist checks; the email goes without them", exc_info=True)
+            failing_checks = []
+
         # Send to each user
         for user in recipients:
             # Get unsent snapshots for this user
@@ -98,7 +106,8 @@ class NotificationService:
             html_content = self.templates.render_property_updates_email(
                 recipient_name=user.display_name,
                 snapshots=snapshots,
-                generated_at=datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                generated_at=datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                failing_checks=failing_checks,
             )
 
             # Send email

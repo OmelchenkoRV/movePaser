@@ -6,8 +6,9 @@ scrape when something changed.
 A run, in order:
 
 1. Gates. Nothing is requested and no state changes while any of these
-   holds (FR-2.4, FR-2.11, FR-2.15, NFR-1):
+   holds (FR-2.4, FR-2.11, FR-2.15, NFR-1, NFR-2):
      - the time is outside the active hours, 07:00 to 21:00 London time;
+     - a run was stopped by HTTP 403 or 429 in the last 6 hours;
      - today's request cap is spent;
      - the daily scrape's quiet window is open: from 30 minutes before
        the next_run_at of an enabled scraper schedule to 30 minutes
@@ -22,9 +23,20 @@ A run, in order:
    a random pause of up to 120 seconds before the next request.
 4. One targeted scrape at high priority (FR-2.7, FR-2.9) for the
    listings that drifted, were removed or came back, together with any
-   listing of a watched house already waiting idle. A run stopped by a
-   gate leaves its listings idle, so the next run (or the daily scrape)
-   still scrapes them.
+   listing of a watched house already waiting idle, and each live listing
+   not fully scraped in the last 24 hours (FR-2.14): the light check sees
+   only price and status, so a new phrase in the description needs the
+   full scrape. A run stopped by a gate leaves its listings idle, so the
+   next run (or the daily scrape) still scrapes them.
+5. The alerts recorded by the run, sent through the push step (FR-5.9).
+
+Errors are counted per listing in listings.check_errors (FR-2.13): an
+error adds one and changes nothing else, any other result sets it back
+to zero. From the fifth error in a row, one "check failing" alert is
+recorded per listing and London day. A 403 or 429 is not the listing's
+fault and is not counted: it stops the run, pauses every run for 6 hours
+and records one back-off alert (NFR-2). No targeted scrape starts after
+it.
 
 decide() adds two rules to decide_and_apply() of the freshness audit: a
 live page that gives neither price nor status is an error, not unchanged
@@ -50,7 +62,8 @@ import asyncpg
 from zoneinfo import ZoneInfo
 
 from db.config import DB_CONFIG
-from db.repositories.watchlist import WatchlistRepository
+from db.repositories.push_log import ALERT_PREFIXES, PushLogRepository, backoff_key, check_failing_key
+from db.repositories.watchlist import CHECK_FAILING_AFTER, FULL_SCRAPE_EVERY, WatchlistRepository
 from workers.freshness_audit import (
     BROWSER_UA,
     FreshnessSignal,
@@ -72,8 +85,8 @@ TASK_TYPE = "watchlist_check"
 # Higher than the daily scrape (5), so a targeted scrape is claimed first.
 TARGETED_SCRAPE_PRIORITY = 10
 
-# Rightmove refusing us. The run stops at once; the six-hour back-off and
-# its alert (NFR-2) come in a later phase.
+# Rightmove refusing us (NFR-2). The run stops at once, every run is
+# skipped for the back-off period, and one alert is sent.
 BLOCKED_HTTP_STATUSES = frozenset({403, 429})
 
 # Why a run was skipped, or stopped part-way.
@@ -83,6 +96,7 @@ QUIET_WINDOW = "quiet_window"
 SCRAPER_RUNNING = "scraper_running"
 MAX_RUN_REACHED = "max_run_reached"
 BLOCKED = "blocked"
+BACKED_OFF = "backed_off"
 
 # Outcomes of decide(): those of decide_and_apply(), plus REVIVED.
 RE_QUEUED_REMOVED = "re_queued_removed"
@@ -97,6 +111,7 @@ SCRAPE_OUTCOMES = frozenset({RE_QUEUED_REMOVED, RE_QUEUED_DRIFT, REVIVED})
 _OFF_THE_MARKET = _normalise("OFF THE MARKET")
 
 Fetch = Callable[[str], Awaitable[FreshnessSignal]]
+Push = Callable[[], Awaitable[Dict[str, Any]]]
 
 
 def _utcnow() -> datetime:
@@ -116,6 +131,9 @@ class CheckSettings:
     # Stop well before the worker resets a task claimed for 120 minutes;
     # listings not reached stay due for the next run.
     max_run: timedelta = timedelta(minutes=60)
+    backoff: timedelta = timedelta(hours=6)                 # NFR-2
+    check_failing_after: int = CHECK_FAILING_AFTER          # FR-2.13
+    full_scrape_every: timedelta = FULL_SCRAPE_EVERY        # FR-2.14
 
     @classmethod
     def from_payload(cls, payload: Optional[Dict[str, Any]]) -> "CheckSettings":
@@ -123,8 +141,10 @@ class CheckSettings:
         {"active_from": "07:00", "active_until": "21:00",
          "quiet_before_minutes": 30, "quiet_after_minutes": 30,
          "max_delay_seconds": 120, "daily_request_cap": 300,
-         "max_run_minutes": 60}. Missing keys keep their defaults; an
-        unknown key or a bad value raises ValueError."""
+         "max_run_minutes": 60, "backoff_hours": 6,
+         "check_failing_after": 5, "full_scrape_hours": 24}. Missing
+        keys keep their defaults; an unknown key or a bad value raises
+        ValueError."""
         payload = dict(payload or {})
         parsers = {
             "active_from": ("active_from", _parse_clock),
@@ -134,6 +154,9 @@ class CheckSettings:
             "max_delay_seconds": ("max_delay_seconds", _parse_non_negative),
             "daily_request_cap": ("daily_request_cap", _parse_count),
             "max_run_minutes": ("max_run", _parse_minutes),
+            "backoff_hours": ("backoff", _parse_hours),
+            "check_failing_after": ("check_failing_after", _parse_positive_count),
+            "full_scrape_hours": ("full_scrape_every", _parse_hours),
         }
         unknown = sorted(set(payload) - set(parsers))
         if unknown:
@@ -166,6 +189,17 @@ def _parse_non_negative(value: Any) -> float:
 
 def _parse_minutes(value: Any) -> timedelta:
     return timedelta(minutes=_parse_non_negative(value))
+
+
+def _parse_hours(value: Any) -> timedelta:
+    return timedelta(hours=_parse_non_negative(value))
+
+
+def _parse_positive_count(value: Any) -> int:
+    count = _parse_count(value)
+    if count < 1:
+        raise ValueError("must be at least 1")
+    return count
 
 
 def _parse_count(value: Any) -> int:
@@ -254,6 +288,25 @@ async def requests_today(conn: asyncpg.Connection, now: datetime) -> int:
     )
 
 
+async def last_block(conn: asyncpg.Connection, now: datetime, within: timedelta) -> Optional[datetime]:
+    """NFR-2: when the latest run that Rightmove refused (403 or 429)
+    ended, if within `within` before `now`. Read from the results the
+    worker stores in processed_events."""
+    return await conn.fetchval(
+        """SELECT max(processed_at)
+           FROM processed_events
+           WHERE event_type = $1
+             AND processing_status = 'success'
+             AND event_payload -> 'result' ->> 'stopped' = $2
+             AND processed_at >  $3::timestamptz - $4::interval
+             AND processed_at <= $3::timestamptz""",
+        TASK_TYPE,
+        BLOCKED,
+        now,
+        within,
+    )
+
+
 async def closed_gate(
     conn: asyncpg.Connection,
     now: datetime,
@@ -264,6 +317,8 @@ async def closed_gate(
     open. requests_used is today's count including the current run."""
     if not in_active_hours(now, settings):
         return OUTSIDE_ACTIVE_HOURS
+    if settings.backoff and await last_block(conn, now, settings.backoff) is not None:
+        return BACKED_OFF
     if requests_used >= settings.daily_request_cap:
         return DAILY_CAP_REACHED
     if in_quiet_window(now, await fetch_scraper_schedules(conn), settings):
@@ -336,10 +391,14 @@ def _new_stats() -> Dict[str, Any]:
     stats.update({
         "unreadable": 0,
         "agents_recorded": 0,
+        "check_failing_alerts": 0,
+        "backoff_alert": False,
+        "full_scrapes": 0,
         "targeted": 0,
         "scraper_task_id": None,
         "skipped": None,
         "stopped": None,
+        "push": None,
     })
     return stats
 
@@ -355,8 +414,11 @@ class _Run:
         clock: Callable[[], datetime],
         sleep: Callable[[float], Awaitable[Any]],
         enqueue: Callable[..., Awaitable[Optional[int]]],
+        push: Push,
     ):
         self.pool = pool
+        self.watchlist = WatchlistRepository(pool)
+        self.push = push
         self.settings = settings
         self.fetch = fetch
         self.clock = clock
@@ -382,9 +444,9 @@ class _Run:
             )
             return self.stats
 
-        watchlist = WatchlistRepository(self.pool)
-        due = await watchlist.due_listings(started)
-        to_scrape = await watchlist.waiting_listings()
+        due = await self.watchlist.due_listings(started)
+        to_scrape = await self.watchlist.waiting_listings()
+        full_scrape = await self.watchlist.full_scrape_due(started, self.settings.full_scrape_every)
         self.stats["due"] = len(due)
 
         if due:
@@ -404,7 +466,11 @@ class _Run:
 
                     await self.check_all(due, fetch, started, to_scrape)
 
-        await self.start_targeted_scrape(list(dict.fromkeys(to_scrape)))
+        # FR-2.14, after the listings that changed.
+        listing_ids = list(dict.fromkeys(to_scrape))
+        self.stats["full_scrapes"] = len([x for x in full_scrape if x not in listing_ids])
+        await self.start_targeted_scrape(list(dict.fromkeys(listing_ids + full_scrape)))
+        await self.send_alerts()
 
         logger.info(
             "Watchlist check complete",
@@ -436,6 +502,11 @@ class _Run:
             signal = await fetch(listing_id)
             async with self.pool.acquire() as conn:
                 outcome = await decide(conn, candidate, signal)
+            blocked = signal.http_status in BLOCKED_HTTP_STATUSES
+            if outcome == ERRORS and not blocked:
+                await self.count_error(listing_id)
+            elif outcome != ERRORS:
+                await self.watchlist.clear_check_errors(listing_id)
             if await record_agent(self.pool, signal):
                 self.stats["agents_recorded"] += 1
 
@@ -456,9 +527,50 @@ class _Run:
                 },
             )
 
-            if signal.http_status in BLOCKED_HTTP_STATUSES:
+            if blocked:
                 self.stop(BLOCKED, len(due) - index - 1, http_status=signal.http_status)
+                await self.record_backoff(signal.http_status)
                 return
+
+    async def record_alert(self, event_key: str, title: str) -> bool:
+        """Record an alert as a pending push_log row; False when the same
+        key was recorded before (one alert per key)."""
+        async with self.pool.acquire() as conn:
+            return bool(await PushLogRepository(conn).record([(event_key, title)]))
+
+    async def count_error(self, listing_id: str) -> None:
+        """FR-2.13: one more error in a row; from the threshold on, one
+        "check failing" alert per London day."""
+        errors = await self.watchlist.record_check_error(listing_id)
+        if errors < self.settings.check_failing_after:
+            return
+        day = self.clock().astimezone(LONDON).date()
+        if await self.record_alert(check_failing_key(listing_id, day), f"Watchlist: checks failing, listing {listing_id}"):
+            self.stats["check_failing_alerts"] += 1
+            logger.warning(
+                "Watchlist checks of a listing keep failing; alert recorded",
+                extra={"listing_id": listing_id, "check_errors": errors},
+            )
+
+    async def record_backoff(self, http_status: int) -> None:
+        """NFR-2: one alert for the pause that starts now."""
+        until = self.clock() + self.settings.backoff
+        if await self.record_alert(backoff_key(until, http_status),
+                                   f"Watchlist paused: Rightmove returned HTTP {http_status}"):
+            self.stats["backoff_alert"] = True
+        logger.warning(
+            "Watchlist checks paused after Rightmove refused a request",
+            extra={"http_status": http_status, "until": until.isoformat()},
+        )
+
+    async def send_alerts(self) -> None:
+        """Run the push step when an alert waits, this run's or one an
+        earlier push step could not send. The push step sends any other
+        pending push with it."""
+        async with self.pool.acquire() as conn:
+            if not await PushLogRepository(conn).has_pending(ALERT_PREFIXES):
+                return
+        self.stats["push"] = await self.push()
 
     def stop(self, reason: str, not_checked: int, **extra: Any) -> None:
         self.stats["stopped"] = reason
@@ -474,6 +586,12 @@ class _Run:
         enqueued while a gate other than the request cap is closed; the
         listings then stay idle and are picked up later."""
         if not listing_ids:
+            return
+        if self.stats["stopped"] == BLOCKED:
+            logger.info(
+                "Targeted scrape not started after Rightmove refused a check; the listings stay idle",
+                extra={"listing_ids": ",".join(listing_ids)},
+            )
             return
         reason = await self.gate(self.clock(), 0)
         if reason is not None:
@@ -500,16 +618,34 @@ async def run_watchlist_check(
     clock: Callable[[], datetime] = _utcnow,
     sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     enqueue: Optional[Callable[..., Awaitable[Optional[int]]]] = None,
+    push: Optional[Push] = None,
 ) -> Dict[str, Any]:
     """Run one watchlist check and return its summary counters.
 
-    fetch, clock, sleep and enqueue default to the real HTTP check, the
-    UTC clock, asyncio.sleep and enqueue_task(); tests replace them.
+    fetch, clock, sleep, enqueue and push default to the real HTTP check,
+    the UTC clock, asyncio.sleep, enqueue_task() and the push step; tests
+    replace them.
     """
     if enqueue is None:
         from workers.task_queue import enqueue_task as enqueue
     pool = await asyncpg.create_pool(**DB_CONFIG, min_size=1, max_size=2)
     try:
-        return await _Run(pool, settings or CheckSettings(), fetch, clock, sleep, enqueue).run()
+        run = _Run(pool, settings or CheckSettings(), fetch, clock, sleep, enqueue, push or _push_alerts)
+        return await run.run()
     finally:
         await pool.close()
+
+
+async def _push_alerts() -> Dict[str, Any]:
+    """The push step, never raising into the check (NFR-4): an alert
+    left unsent waits in push_log for the next push step."""
+    try:
+        from workers.push import run_push_step
+        return await run_push_step()
+    except Exception as e:
+        logger.warning(
+            "Push step after the watchlist check failed; unsent alerts wait for the next push step",
+            extra={"error": f"{type(e).__name__}: {e}"},
+            exc_info=True,
+        )
+        return {"error": f"{type(e).__name__}: {e}"}

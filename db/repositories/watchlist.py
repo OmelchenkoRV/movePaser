@@ -21,6 +21,8 @@ OFF_MARKET_CHECK_EVERY = timedelta(hours=24)    # FR-2.3
 WATCH_INACTIVE_AFTER_DAYS = 90                  # FR-1.9
 MAX_WATCHED_HOUSES = 20                         # NFR-1
 MAX_HOT_HOUSES = 10                             # NFR-1
+FULL_SCRAPE_EVERY = timedelta(hours=24)         # FR-2.14
+CHECK_FAILING_AFTER = 5                         # FR-2.13, FR-6.2
 
 # FR-2.2, FR-2.3: the listings of watched houses that are due a light
 # check, oldest check first. A live listing is due when it is completed
@@ -51,6 +53,65 @@ DUE_LISTINGS_SQL = """
     ORDER BY ls.last_checked_at NULLS FIRST, vll.listing_id
 """
 
+# FR-2.14: live listings of watched houses with no full scrape in the last
+# $2 (interval) before $1 (now). Any listing_scrapes row counts, failed
+# ones too, so a page that keeps failing is tried once a day, not on every
+# run. A listing with no snapshot yet counts as live. The watchlist check
+# adds these to its targeted scrape.
+FULL_SCRAPE_DUE_SQL = """
+    SELECT l.listing_id
+    FROM watchlist w
+    JOIN listings l              ON l.dwelling_id = w.dwelling_id
+    LEFT JOIN v_listing_latest v ON v.listing_id = l.listing_id
+    LEFT JOIN statuses st        ON st.id = v.status_id
+    WHERE w.active
+      AND (st.name IS NULL OR UPPER(st.name) <> 'OFF THE MARKET')
+      AND NOT EXISTS (
+          SELECT 1 FROM listing_scrapes sc
+          WHERE sc.listing_id = l.listing_id
+            AND sc.scraped_at > $1::timestamptz - $2::interval
+      )
+    ORDER BY l.listing_id
+"""
+
+# FR-2.13: light-check errors in a row, per listing. An error adds one; any
+# other result sets the count back to zero.
+RECORD_CHECK_ERROR_SQL = """
+    UPDATE listings SET check_errors = check_errors + 1
+    WHERE listing_id = $1
+    RETURNING check_errors
+"""
+CLEAR_CHECK_ERRORS_SQL = "UPDATE listings SET check_errors = 0 WHERE listing_id = $1 AND check_errors <> 0"
+
+# FR-2.13, FR-6.2: listings of watched houses whose last $1 or more checks
+# failed in a row, with what an alert or the daily email names. {where}
+# picks the rows.
+_FAILING_CHECKS_SQL = """
+    SELECT l.listing_id,
+           l.check_errors,
+           w.dwelling_id,
+           w.reason,
+           COALESCE(w.hot_until > now(), false) AS hot,
+           d.street,
+           a.display_address,
+           ag.name AS agent
+    FROM watchlist w
+    JOIN listings l              ON l.dwelling_id = w.dwelling_id
+    JOIN dwellings d             ON d.id = w.dwelling_id
+    LEFT JOIN agents ag          ON ag.id = l.agent_id
+    LEFT JOIN v_listing_latest v ON v.listing_id = l.listing_id
+    LEFT JOIN addresses a        ON a.id = v.address_id
+    WHERE w.active
+      AND {where}
+    ORDER BY l.check_errors DESC, l.listing_id
+"""
+FAILING_CHECKS_SQL = _FAILING_CHECKS_SQL.format(where="l.check_errors >= $1")
+
+# The same rows for the listings in $1 (text[]) that still fail, to build a
+# "check failing" push; a listing whose checks recovered drops out.
+FAILING_CHECKS_BY_LISTING_SQL = _FAILING_CHECKS_SQL.format(
+    where="l.listing_id = ANY($1::text[]) AND l.check_errors > 0")
+
 # FR-5.1, FR-5.3 to FR-5.7: snapshots of watched houses with what a push
 # needs to describe them: the previous snapshot of the same listing, the
 # watch's reason and hot window, the listing's agent, and the house's
@@ -62,10 +123,13 @@ _SNAPSHOT_EVENTS_SQL = """
            s.price,
            st.name                 AS status,
            ot.name                 AS offer_type,
+           s.description,
            a.display_address,
            prev.id IS NOT NULL     AS has_previous,
            prev.price              AS previous_price,
            prev_st.name            AS previous_status,
+           prev_ot.name            AS previous_offer_type,
+           prev.description        AS previous_description,
            w.dwelling_id,
            w.reason,
            COALESCE(w.hot_until > now(), false) AS hot,
@@ -82,7 +146,7 @@ _SNAPSHOT_EVENTS_SQL = """
     LEFT JOIN agents ag       ON ag.id = l.agent_id
     LEFT JOIN v_dwelling_latest dv ON dv.dwelling_id = w.dwelling_id
     LEFT JOIN LATERAL (
-        SELECT p.id, p.price, p.status_id
+        SELECT p.id, p.price, p.status_id, p.offer_type_id, p.description
         FROM listing_snapshots p
         WHERE p.listing_id = s.listing_id
           AND p.created_at < s.created_at
@@ -90,6 +154,7 @@ _SNAPSHOT_EVENTS_SQL = """
         LIMIT 1
     ) prev ON true
     LEFT JOIN statuses prev_st ON prev_st.id = prev.status_id
+    LEFT JOIN offer_types prev_ot ON prev_ot.id = prev.offer_type_id
     WHERE w.active
       AND {where}
     ORDER BY s.created_at, s.listing_id
@@ -429,6 +494,39 @@ class WatchlistRepository:
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(MATCH_EVENTS_BY_KEY_SQL, list(event_keys))
         return _match_events(rows)
+
+    async def full_scrape_due(self, now: datetime, every: timedelta = FULL_SCRAPE_EVERY) -> List[str]:
+        """FR-2.14: live listings of watched houses not fully scraped
+        within `every` before `now` (FULL_SCRAPE_DUE_SQL)."""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(FULL_SCRAPE_DUE_SQL, now, every)
+        return [r["listing_id"] for r in rows]
+
+    async def record_check_error(self, listing_id: str) -> int:
+        """FR-2.13: count one more light-check error in a row. Returns the
+        count, or 0 for a listing with no listings row."""
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval(RECORD_CHECK_ERROR_SQL, listing_id) or 0
+
+    async def clear_check_errors(self, listing_id: str) -> bool:
+        """FR-2.13: a check that worked ends the run of errors. Returns
+        True when there was one."""
+        async with self.pool.acquire() as conn:
+            return (await conn.execute(CLEAR_CHECK_ERRORS_SQL, listing_id)).endswith(" 1")
+
+    async def failing_checks(self, at_least: int = CHECK_FAILING_AFTER) -> List[Dict]:
+        """FR-6.2: listings of watched houses whose last `at_least` or more
+        checks failed in a row."""
+        async with self.pool.acquire() as conn:
+            return [dict(r) for r in await conn.fetch(FAILING_CHECKS_SQL, at_least)]
+
+    async def failing_check_events(self, listing_ids: List[str]) -> List[Dict]:
+        """The data of a "check failing" push for these listings, while
+        their checks still fail and their house is watched."""
+        if not listing_ids:
+            return []
+        async with self.pool.acquire() as conn:
+            return [dict(r) for r in await conn.fetch(FAILING_CHECKS_BY_LISTING_SQL, list(listing_ids))]
 
     async def waiting_listings(self) -> List[str]:
         """Listings of watched houses that are idle: marked for a scrape

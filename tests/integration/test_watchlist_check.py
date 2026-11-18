@@ -1,9 +1,11 @@
 """
 The watchlist check against the test database and the real task queue
-(FR-2, FR-9.6, NFR-1, NFR-11): the due query, a run that enqueues its
-targeted scrape, the gates that read scheduled_tasks, task_queue and
-processed_events, the house limits, the agent read and the scheduler's
-interval deduplication.
+(FR-2, FR-9.6, NFR-1, NFR-2, NFR-11): the due query, a run that enqueues
+its targeted scrape, the gates that read scheduled_tasks, task_queue and
+processed_events, the house limits, the agent read, the scheduler's
+interval deduplication, and from phase 6 the back-off (AC-9), the error
+counter and its alert (AC-10, AC-34) and the 24-hour full scrape (AC-12,
+AC-13, FR-2.14).
 
 HTTP is stubbed. The run's clock is set in 2030, so the real schedules in
 the test database (whose times are near today) open no quiet window and
@@ -19,13 +21,16 @@ import pytest
 
 from db.config import DB_CONFIG
 from db.repositories.listings import AGENT_SET, NO_ROW, UNCHANGED, ListingRepository
+from db.repositories.snapshots import SnapshotRepository
 from db.repositories.watchlist import (
     HOT_CLEARED, HOT_SET, LIMIT_REACHED, NOT_WATCHED, WatchlistRepository,
 )
 from workers.freshness_audit import FreshnessSignal
+from workers.push.ntfy import PublishResult
+from workers.push.step import PushSettings, run_push_step
 from workers.scheduler import TaskScheduler
 from workers.watchlist import (
-    DAILY_CAP_REACHED, QUIET_WINDOW, SCRAPER_RUNNING, TARGETED_SCRAPE_PRIORITY,
+    BACKED_OFF, BLOCKED, DAILY_CAP_REACHED, QUIET_WINDOW, SCRAPER_RUNNING, TARGETED_SCRAPE_PRIORITY,
     CheckSettings, run_watchlist_check,
 )
 
@@ -58,6 +63,13 @@ async def pool():
             await conn.execute("DELETE FROM dwellings WHERE id = ANY($1::bigint[])", dwellings)
             await conn.execute("DELETE FROM listing_snapshots WHERE listing_id = ANY($1::text[])", IDS)
             await conn.execute("DELETE FROM listing_state WHERE listing_id = ANY($1::text[])", IDS)
+            await conn.execute("DELETE FROM listing_scrapes WHERE listing_id = ANY($1::text[])", IDS)
+            await conn.execute(
+                """DELETE FROM push_log WHERE event_key IN (
+                       SELECT 'snapshot:' || id::text FROM listing_snapshots WHERE listing_id = ANY($1::text[]))""",
+                IDS)
+            await conn.execute(
+                "DELETE FROM push_log WHERE event_key LIKE 'check_failing:99200%' OR event_key LIKE 'backoff:2030%'")
             await conn.execute("DELETE FROM agents WHERE rightmove_branch_id = ANY($1::text[])",
                                [BRANCH, OTHER_BRANCH])
             await conn.execute(
@@ -72,10 +84,16 @@ async def pool():
 
 
 async def _listing(conn, dwelling_id, listing_id, *, status=None, price=300000, snapshot=True,
-                   scrape_status="completed", checked_ago=None):
+                   scrape_status="completed", checked_ago=None, scraped_ago=timedelta(hours=1),
+                   description=None):
+    """scraped_ago: when its last full scrape was (FR-2.14), or None for none."""
     await conn.execute(
         "INSERT INTO listings (listing_id, dwelling_id, pre_agent_capture) VALUES ($1, $2, true)",
         listing_id, dwelling_id)
+    if scraped_ago is not None:
+        await conn.execute(
+            "INSERT INTO listing_scrapes (listing_id, scrape_status, scraped_at) VALUES ($1, 'success', $2)",
+            listing_id, CLOCK - scraped_ago)
     await conn.execute(
         """INSERT INTO listing_state (listing_id, url, scrape_status, last_checked_at)
            VALUES ($1, $2, $3, $4)""",
@@ -88,9 +106,9 @@ async def _listing(conn, dwelling_id, listing_id, *, status=None, price=300000, 
                 """INSERT INTO statuses (name) VALUES ($1)
                    ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id""", status)
         await conn.execute(
-            """INSERT INTO listing_snapshots (id, listing_id, price, status_id, created_at)
-               VALUES (gen_random_uuid(), $1, $2, $3, now() - interval '1 day')""",
-            listing_id, price, status_id)
+            """INSERT INTO listing_snapshots (id, listing_id, price, status_id, description, created_at)
+               VALUES (gen_random_uuid(), $1, $2, $3, $4, now() - interval '1 day')""",
+            listing_id, price, status_id, description)
 
 
 async def _watched_house(pool, *listings, active=True, hot=False, check_every=timedelta(hours=8)):
@@ -124,8 +142,20 @@ def _fetch(signals):
     return fetch
 
 
-async def _run(fetch, settings=FAST, clock=CLOCK):
-    return await run_watchlist_check(settings, fetch=fetch, clock=lambda: clock, sleep=_no_sleep)
+class _Push:
+    """Stands in for the push step; counts its runs."""
+
+    def __init__(self):
+        self.runs = 0
+
+    async def __call__(self):
+        self.runs += 1
+        return {"sent": 0}
+
+
+async def _run(fetch, settings=FAST, clock=CLOCK, push=None):
+    return await run_watchlist_check(settings, fetch=fetch, clock=lambda: clock, sleep=_no_sleep,
+                                     push=push or _Push())
 
 
 async def _no_sleep(seconds):
@@ -364,3 +394,150 @@ async def test_schedule_row_from_revision_022(pool):
     assert SimpleNamespace(**dict(row)) == SimpleNamespace(
         task_type="watchlist_check", task_payload="{}", schedule_type="interval",
         interval_seconds=900, max_retries=1, enabled=True)
+
+
+# ---------------------------------------------------------------------------
+# Phase 6: back-off, error counter, 24-hour full scrape
+# ---------------------------------------------------------------------------
+
+
+class _Ntfy:
+    """Records what the push step publishes."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def publish(self, topic, title, message, priority=3, tags=(), click=None):
+        self.calls.append(dict(title=title, message=message, priority=priority, click=click))
+        return PublishResult(ok=True, attempts=1, http_status=200)
+
+
+PUSH_SETTINGS = PushSettings(url="http://ntfy", topic="itest-watchlist", token="tk_itest")
+
+
+async def _push_log(pool, pattern):
+    async with pool.acquire() as conn:
+        return [dict(r) for r in await conn.fetch(
+            "SELECT event_key, status FROM push_log WHERE event_key LIKE $1 ORDER BY event_key", pattern)]
+
+
+async def _run_recorded(pool, stats, clock):
+    """Store a run's result as the worker does, for the gates that read
+    processed_events."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO processed_events (event_id, event_type, worker_name, processed_at, event_payload)
+               VALUES (gen_random_uuid(), 'watchlist_check', 'itest-watchlist', $1, $2)""",
+            clock, json.dumps({"task_id": 1, "result": {"status": "success", **stats}}, default=str))
+
+
+async def test_ac9_403_stops_the_run_pauses_six_hours_and_alerts_once(pool):
+    await _watched_house(pool, (IDS[0], dict()), (IDS[1], dict()), (IDS[2], dict(snapshot=False, scrape_status="idle")))
+    fetch = _fetch({IDS[0]: _signal(IDS[0], http_status=403, error="HTTP 403", current_price=None)})
+    push = _Push()
+
+    stats = await _run(fetch, push=push)
+
+    assert (fetch.calls, stats["stopped"], stats["backoff_alert"]) == ([IDS[0]], BLOCKED, True)
+    assert await _targeted_tasks(pool) == []          # IDS[2] stays waiting
+    assert [r["event_key"] for r in await _push_log(pool, "backoff:2030%")] == ["backoff:20300604T1500Z:403"]
+    assert push.runs == 1
+    async with pool.acquire() as conn:
+        assert await conn.fetchval("SELECT check_errors FROM listings WHERE listing_id = $1", IDS[0]) == 0
+    await _run_recorded(pool, stats, CLOCK)
+
+    # No run for six hours. Nothing in the daily chain reads this gate.
+    later = _fetch({})
+    stats = await _run(later, clock=CLOCK + timedelta(hours=5, minutes=59))
+    assert stats["skipped"] == BACKED_OFF and later.calls == []
+    stats = await _run(later, clock=CLOCK + timedelta(hours=6, minutes=1))
+    assert stats["skipped"] is None and sorted(later.calls) == sorted(IDS[:2])
+    assert len(await _push_log(pool, "backoff:2030%")) == 1
+
+
+async def test_ac10_ac34_five_errors_in_a_row_then_one_check_failing_push(pool):
+    await _watched_house(pool, (IDS[0], dict()), (IDS[1], dict()))
+    fetch = _fetch({
+        IDS[0]: _signal(IDS[0], http_status=500, error="HTTP 500", current_price=None),                 # AC-10
+        IDS[1]: _signal(IDS[1], current_price=None, current_status_text=None, unreadable=True),      # AC-34
+    })
+    push = _Push()
+
+    for n in range(1, 7):
+        stats = await _run(fetch, clock=CLOCK + timedelta(minutes=15 * (n - 1)), push=push)
+        assert (stats["checked"], stats["errors"]) == (2, 2)
+        assert stats["check_failing_alerts"] == (2 if n == 5 else 0)
+
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT l.listing_id, l.check_errors, ls.scrape_status, ls.last_checked_at
+               FROM listings l JOIN listing_state ls USING (listing_id)
+               WHERE l.listing_id = ANY($1::text[]) ORDER BY l.listing_id""", IDS[:2])
+        snapshots = await conn.fetchval(
+            "SELECT count(*) FROM listing_snapshots WHERE listing_id = ANY($1::text[])", IDS[:2])
+    # Each run records an error and changes no listing state.
+    assert [(r["check_errors"], r["scrape_status"], r["last_checked_at"]) for r in rows] == [
+        (6, "completed", None), (6, "completed", None)]
+    assert snapshots == 2 and await _targeted_tasks(pool) == []
+    failing = {r["listing_id"]: r["check_errors"] for r in await WatchlistRepository(pool).failing_checks()}
+    assert (failing.get(IDS[0]), failing.get(IDS[1])) == (6, 6)          # FR-6.2, the email line
+    keys = [r["event_key"] for r in await _push_log(pool, "check_failing:99200%")]
+    assert keys == [f"check_failing:{IDS[0]}:2030-06-04", f"check_failing:{IDS[1]}:2030-06-04"]
+
+    # The push step sends both, once, built from the listing's state.
+    ntfy = _Ntfy()
+    await run_push_step(PUSH_SETTINGS, ntfy)
+    await run_push_step(PUSH_SETTINGS, ntfy)
+    assert [c["title"] for c in ntfy.calls] == ["Watchlist: Test Road, checks failing"] * 2
+    assert ntfy.calls[0]["message"].startswith("The last 6 checks of this listing failed in a row.")
+    assert {r["status"] for r in await _push_log(pool, "check_failing:99200%")} == {"sent"}
+
+    # A check that works ends the run of errors.
+    await _run(_fetch({}), clock=CLOCK + timedelta(hours=2))
+    async with pool.acquire() as conn:
+        assert await conn.fetchval(
+            "SELECT max(check_errors) FROM listings WHERE listing_id = ANY($1::text[])", IDS[:2]) == 0
+    assert not {r["listing_id"] for r in await WatchlistRepository(pool).failing_checks()} & set(IDS)
+
+
+async def test_ac12_fresh_listings_are_not_scraped_again(pool):
+    await _watched_house(pool, *[(IDS[i], dict(checked_ago=timedelta(hours=9))) for i in range(10)])
+    fetch = _fetch({IDS[3]: _signal(IDS[3], current_price=280000)})
+
+    stats = await _run(fetch)
+
+    assert (stats["checked"], stats["re_queued_drift"], stats["full_scrapes"]) == (10, 1, 0)
+    assert [t["task_payload"]["listing_ids"] for t in await _targeted_tasks(pool)] == [[IDS[3]]]
+
+
+async def test_fr214_ac13_a_day_without_a_full_scrape_brings_one_and_the_phrase_is_pushed(pool):
+    await _watched_house(
+        pool,
+        (IDS[0], dict(checked_ago=timedelta(hours=1), scraped_ago=timedelta(hours=25),
+                      description="A three bedroom house.")),
+        (IDS[1], dict(checked_ago=timedelta(hours=1))),
+        (IDS[2], dict(checked_ago=timedelta(hours=1), status="OFF THE MARKET", price=None,
+                      scraped_ago=timedelta(hours=30))),
+        (IDS[3], dict(checked_ago=timedelta(hours=1), scraped_ago=None)),
+    )
+
+    stats = await _run(_fetch({}))
+
+    assert (stats["checked"], stats["full_scrapes"]) == (0, 2)
+    assert [t["task_payload"]["listing_ids"] for t in await _targeted_tasks(pool)] == [[IDS[0], IDS[3]]]
+
+    # AC-13: the full scrape finds "sold at auction" with price and status
+    # unchanged, writes a snapshot, and one push names the phrase.
+    scraped = {"price": 300000, "status_id": None, "offer_type_id": None, "reduced_on": None,
+               "description": "A three bedroom house. To be sold at auction on 2 December."}
+    assert await SnapshotRepository(pool).has_changes(IDS[0], scraped) is True
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO listing_snapshots (id, listing_id, price, description, created_at)
+               VALUES (gen_random_uuid(), $1, 300000, $2, now()::timestamp)""", IDS[0], scraped["description"])
+    assert await SnapshotRepository(pool).has_changes(IDS[0], scraped) is False
+
+    ntfy = _Ntfy()
+    await run_push_step(PUSH_SETTINGS, ntfy)
+    await run_push_step(PUSH_SETTINGS, ntfy)
+    assert [c["title"] for c in ntfy.calls] == ["Watchlist: Test Road, description now says “sold at auction”"]

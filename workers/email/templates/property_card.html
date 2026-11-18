@@ -82,10 +82,25 @@
                 </span>
             {% endif %}
 
-        {# --- Default: other_change --- #}
-        {% else %}
+        {# --- Default: other_change. UPDATED only when the change was not
+           an offer type or a flag phrase, which have badges below. --- #}
+        {% elif not snapshot.offer_type_changed and not snapshot.flags_appeared %}
             <span style="background: #6c757d; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">UPDATED</span>
         {% endif %}
+
+        {# FR-3.4: the price qualifier changed, on its own or with the price. #}
+        {% if snapshot.offer_type_changed and not snapshot.is_off_the_market %}
+            {% set style = badge_styles.offer_type_change %}
+            <span style="background: {{ style.background }}; color: {{ style.color }}; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">
+                {{ style.text }}: {{ snapshot.offer_type }} (was {{ snapshot.previous_offer_type or 'none' }})
+            </span>
+        {% endif %}
+
+        {# FR-3.6: a flag phrase that appeared in the description. #}
+        {% for phrase in snapshot.flags_appeared %}
+            {% set style = badge_styles.description_flag %}
+            <span style="background: {{ style.background }}; color: {{ style.color }}; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">{{ style.text }}: {{ phrase|upper }}</span>
+        {% endfor %}
 
     </div>
     {% endif %}
@@ -107,6 +122,9 @@
                 {% if snapshot.status %}
                 <strong>Status:</strong> {{ snapshot.status }}<br>
                 {% endif %}
+                {% if snapshot.verdict %}
+                <strong>Verdict:</strong> {{ snapshot.verdict }}<br>
+                {% endif %}
                 {% if snapshot.watched %}
                 <strong>Agent:</strong> {{ snapshot.agent or 'not recorded yet' }}<br>
                 {% if snapshot.watch_reason %}
@@ -127,6 +145,15 @@
                 {% for other in snapshot.other_listings %}
                 <a href="https://www.rightmove.co.uk/properties/{{ other.listing_id }}" style="color: #0066cc;">{{ other.agent or 'Agent not recorded' }}</a>:
                 {% if (other.status or '')|upper == 'OFF THE MARKET' %}off the market{% else %}{{ other.price|format_price }}, {{ other.status or 'available' }}{% endif %}<br>
+                {% endfor %}
+            </p>
+            {% endif %}
+            {# FR-6.3: a possible match to a house rejected by hand. #}
+            {% if snapshot.rejected_matches %}
+            <p style="margin: 8px 0; font-size: 13px; line-height: 1.6;">
+                <strong>Possible match to a rejected house:</strong>
+                {% for other in snapshot.rejected_matches %}
+                <a href="https://www.rightmove.co.uk/properties/{{ other }}" style="color: #0066cc;">{{ other }}</a>{{ ', ' if not loop.last }}
                 {% endfor %}
             </p>
             {% endif %}
