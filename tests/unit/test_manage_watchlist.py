@@ -1,0 +1,95 @@
+"""
+Unit tests for the input parsing and formatting in manage_watchlist.py.
+The commands run against a database in
+tests/integration/test_watchlist_repository.py.
+"""
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from manage_watchlist import (
+    UsageError, build_parser, fmt_interval, parse_check_every, parse_duration,
+    parse_listing_id, parse_until,
+)
+
+pytestmark = [pytest.mark.unit]
+
+LONDON = ZoneInfo("Europe/London")
+NOW = datetime(2026, 11, 18, 14, 30, tzinfo=LONDON)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("123456789", "123456789"),
+    (" 123456789 ", "123456789"),
+    ("https://www.rightmove.co.uk/properties/123456789", "123456789"),
+    ("https://www.rightmove.co.uk/properties/123456789#/?channel=RES_BUY", "123456789"),
+])
+def test_parse_listing_id(text, expected):
+    assert parse_listing_id(text) == expected
+
+
+@pytest.mark.parametrize("text", ["abc", "9543-9672", "https://example.com/x/1", ""])
+def test_parse_listing_id_rejects(text):
+    with pytest.raises(UsageError):
+        parse_listing_id(text)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("30m", timedelta(minutes=30)),
+    ("8h", timedelta(hours=8)),
+    ("8 hours", timedelta(hours=8)),
+    ("2d", timedelta(days=2)),
+    ("1 day", timedelta(days=1)),
+])
+def test_parse_duration(text, expected):
+    assert parse_duration(text) == expected
+
+
+def test_check_every_must_be_at_least_an_hour():
+    assert parse_check_every(None) is None
+    assert parse_check_every("1h") == timedelta(hours=1)
+    with pytest.raises(UsageError):
+        parse_check_every("45m")
+    with pytest.raises(UsageError):
+        parse_check_every("often")
+
+
+def test_parse_until_date_means_start_of_day_in_london():
+    assert parse_until("2026-12-03", NOW) == datetime(2026, 12, 3, 0, 0, tzinfo=LONDON)
+
+
+def test_parse_until_date_and_time():
+    assert parse_until("2026-12-02T18:00", NOW) == datetime(2026, 12, 2, 18, 0, tzinfo=LONDON)
+
+
+def test_parse_until_relative():
+    assert parse_until("48h", NOW) == NOW + timedelta(hours=48)
+
+
+@pytest.mark.parametrize("text", ["off", "OFF", "none"])
+def test_parse_until_off(text):
+    assert parse_until(text, NOW) is None
+
+
+@pytest.mark.parametrize("text", ["2026-11-01", "yesterday"])
+def test_parse_until_rejects_past_and_nonsense(text):
+    with pytest.raises(UsageError):
+        parse_until(text, NOW)
+
+
+@pytest.mark.parametrize("every, text", [
+    (timedelta(hours=8), "8h"), (timedelta(days=1), "1d"), (timedelta(minutes=90), "90m"), (None, "-"),
+])
+def test_fmt_interval(every, text):
+    assert fmt_interval(every) == text
+
+
+def test_parser_commands():
+    parser = build_parser()
+    args = parser.parse_args(["add", "123456789", "--reason", "Auction", "--every", "4h"])
+    assert (args.command, args.listing_id, args.reason, args.every) == ("add", "123456789", "Auction", "4h")
+    assert parser.parse_args(["list", "--all"]).all is True
+    assert parser.parse_args(["hot", "123456789", "off"]).until == "off"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["delete", "123456789"])

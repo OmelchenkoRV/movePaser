@@ -201,6 +201,10 @@ python trigger_scraper.py                   # run scraper now
 python trigger_geocoding.py                 # backfill geocodes
 python trigger_email_notification.py --minutes 1440
 python manage_scheduler.py list             # show cron-style schedules
+python manage_watchlist.py add 123456789 --reason "auction soon"  # watch the house a listing belongs to
+python manage_watchlist.py hot 123456789 2026-12-03               # check it hourly until then
+python manage_watchlist.py list            # watched houses with their listings, agents, prices, statuses
+python manage_watchlist.py rm 123456789    # stop watching (the entry is kept)
 ```
 
 ---
