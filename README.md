@@ -103,6 +103,12 @@ scrape_hash = compute_scrape_hash_from_card(price, status)
 
 **Phase 2** picks up `idle` and `failed` rows (capped retries, exponential backoff), loads the full detail page, and lets the database's `has_changes()` decide whether to actually write a snapshot. The Phase-2 hash-equality short-circuit was deliberately *removed* after we found it could mask legitimate "badge appeared/removed" transitions — `has_changes()` against the last snapshot is the single source of truth.
 
+**Targeted scrape.** A scraper task whose payload carries `listing_ids` skips Phase 1 and runs Phase 2 on exactly those listings, making a completed or failed one claimable again. It triggers neither geocoding nor a task chain, so a drifted listing can be confirmed in minutes rather than at the next daily run:
+
+```python
+await enqueue_task('scraper', {'listing_ids': ['123456789']})
+```
+
 ### 3. Immutable snapshot history
 
 The `listing_snapshots` table never UPDATEs listing data — every meaningful change is a new row. `has_changes(listing_id, new_data)` in `db/database.py` compares against the latest row on the tracked fields:

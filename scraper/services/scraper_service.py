@@ -167,20 +167,30 @@ class ScraperService:
 
         return [(pid, url) for pid, url, _ in all_cards]
 
-    async def smart_scrape(self, max_properties: int = None) -> Dict:
+    async def smart_scrape(
+        self,
+        max_properties: int = None,
+        listing_ids: Optional[List[str]] = None,
+    ) -> Dict:
         """
         Phase 2: Smart Scraping
         Only scrape changed properties using hash comparison
 
         Args:
             max_properties: Maximum properties to scrape
+            listing_ids: For a targeted scrape (FR-2.9), exactly the listings
+                to scrape, instead of the idle pool the daily run picks.
 
         Returns:
             Statistics dict with inserted, skipped, errors, no_change counts
         """
         logger.info(
             "Phase 2: smart scraping with change detection starting",
-            extra={"max_properties": max_properties},
+            extra={
+                "max_properties": max_properties,
+                "targeted": listing_ids is not None,
+                "listing_id_count": len(listing_ids) if listing_ids is not None else None,
+            },
         )
 
         # Crash recovery
@@ -192,9 +202,20 @@ class ScraperService:
             )
 
         # Get properties to check
-        properties = await self.state_service.get_properties_to_check(
-            limit=max_properties or 1000
-        )
+        if listing_ids is not None:
+            properties = await self.state_service.get_properties_by_ids(listing_ids)
+            missing = [i for i in listing_ids if i not in {p['listing_id'] for p in properties}]
+            if missing:
+                logger.warning(
+                    "Targeted scrape: listings not in listing_state, skipped",
+                    extra={"listing_ids": ",".join(missing)},
+                )
+            if max_properties:
+                properties = properties[:max_properties]
+        else:
+            properties = await self.state_service.get_properties_to_check(
+                limit=max_properties or 1000
+            )
         logger.info(
             "Phase 2: properties to recheck",
             extra={"property_count": len(properties)},
