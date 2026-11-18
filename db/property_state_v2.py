@@ -213,6 +213,36 @@ class PropertyStateManager:
 
             return [dict(row) for row in rows]
 
+    async def get_properties_by_ids(self, listing_ids: List[str]) -> List[Dict]:
+        """
+        Rows for a targeted scrape (FR-2.9), in the order given.
+
+        A targeted scrape scrapes exactly these listings, whatever the daily
+        run would pick: a completed or failed listing is made claimable
+        again (idle, retries cleared). A listing that is being scraped right
+        now (pending) is returned unchanged and the claim skips it. IDs not
+        in listing_state are left out; the caller logs them.
+        """
+        ids = [str(i) for i in listing_ids]
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("""
+                    UPDATE listing_state
+                       SET scrape_status = 'idle',
+                           retry_count = 0,
+                           last_error = NULL
+                     WHERE listing_id = ANY($1::text[])
+                       AND scrape_status IN ('completed', 'failed')
+                """, ids)
+                rows = await conn.fetch("""
+                    SELECT listing_id, url, scrape_status, retry_count,
+                           last_checked_at, last_error, scrape_hash
+                    FROM listing_state
+                    WHERE listing_id = ANY($1::text[])
+                """, ids)
+        by_id = {row['listing_id']: dict(row) for row in rows}
+        return [by_id[i] for i in dict.fromkeys(ids) if i in by_id]
+
     async def get_property_state(
         self,
         listing_id: str

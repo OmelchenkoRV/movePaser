@@ -23,12 +23,56 @@ import asyncpg
 logger = logging.getLogger(__name__)
 
 
-async def main(max_properties: int = None):
+async def run_phases(scraper, search_configs, max_properties=None, listing_ids=None):
+    """Run Phase 1 (URL discovery) and Phase 2 (smart scrape).
+
+    A targeted run (listing_ids given, FR-2.9) skips Phase 1 entirely and
+    scrapes exactly those listings.
+    """
+    if listing_ids is not None:
+        logger.info(
+            "Targeted scrape: skipping Phase 1 discovery",
+            extra={"listing_id_count": len(listing_ids)},
+        )
+        return await scraper.smart_scrape(max_properties=max_properties, listing_ids=listing_ids)
+
+    # Phase 1: Discover URLs from all search URLs first
+    total_discovered = 0
+    for i, config in enumerate(search_configs, 1):
+        try:
+            discovered = await scraper.discover_urls(config["url"])
+            total_discovered += len(discovered)
+            logger.info(
+                "Phase 1 discovery complete for search",
+                extra={
+                    "search_index": i,
+                    "search_total": len(search_configs),
+                    "discovered_count": len(discovered),
+                },
+            )
+        except Exception:
+            logger.exception(
+                "Phase 1 discovery failed for search",
+                extra={"search_index": i},
+            )
+
+    logger.info(
+        "Phase 1 total discovered",
+        extra={"total_discovered": total_discovered},
+    )
+
+    # Phase 2: Smart scrape once against the full idle pool
+    return await scraper.smart_scrape(max_properties=max_properties)
+
+
+async def main(max_properties: int = None, listing_ids=None):
     """Main entry point - Page Object Model style
 
     Args:
         max_properties: Maximum properties to scrape per run (None = unlimited).
                         Use this to cap memory usage when running in constrained environments.
+        listing_ids: Scrape exactly these listings and skip URL discovery
+                     (a targeted scrape, FR-2.9). None runs the daily scrape.
     """
     # If called directly (not via run_postgres_worker), ensure logging is
     # configured so logger.info/error reach stdout/Loki. When invoked via
@@ -38,9 +82,9 @@ async def main(max_properties: int = None):
         from utils.logging_config import setup_logging
         setup_logging()
 
-    # Get enabled search URLs
-    search_configs = get_enabled_urls()
-    if not search_configs:
+    # Get enabled search URLs (a targeted scrape does not use them)
+    search_configs = get_enabled_urls() if listing_ids is None else []
+    if listing_ids is None and not search_configs:
         logger.error("No enabled search URLs found")
         return
 
@@ -122,34 +166,7 @@ async def main(max_properties: int = None):
             )
 
         scraper = _make_scraper()
-
-        # Phase 1: Discover URLs from all search URLs first
-        total_discovered = 0
-        for i, config in enumerate(search_configs, 1):
-            try:
-                discovered = await scraper.discover_urls(config["url"])
-                total_discovered += len(discovered)
-                logger.info(
-                    "Phase 1 discovery complete for search",
-                    extra={
-                        "search_index": i,
-                        "search_total": len(search_configs),
-                        "discovered_count": len(discovered),
-                    },
-                )
-            except Exception:
-                logger.exception(
-                    "Phase 1 discovery failed for search",
-                    extra={"search_index": i},
-                )
-
-        logger.info(
-            "Phase 1 total discovered",
-            extra={"total_discovered": total_discovered},
-        )
-
-        # Phase 2: Smart scrape once against the full idle pool
-        scrape_stats = await scraper.smart_scrape(max_properties=max_properties)
+        scrape_stats = await run_phases(scraper, search_configs, max_properties, listing_ids)
 
         await browser.close()
 

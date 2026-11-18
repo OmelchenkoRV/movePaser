@@ -13,7 +13,7 @@ users receive email notifications about new listings without manual intervention
 """
 import asyncio
 import logging
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 
 import asyncpg
 from db.config import DB_CONFIG
@@ -21,6 +21,23 @@ from db.repositories.watchlist import DEACTIVATE_STALE_WATCHES_SQL, WATCH_INACTI
 
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_listing_ids(value: Any) -> Optional[List[str]]:
+    """The listing_ids of a targeted scrape (FR-2.9) as strings, or None for
+    the daily scrape. An empty list is a targeted scrape of nothing, never
+    a full run."""
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ValueError(f"listing_ids must be a list, got {type(value).__name__}")
+    ids = []
+    for item in value:
+        text = str(item).strip()
+        if isinstance(item, bool) or not text.isdigit():
+            raise ValueError(f"listing_ids holds a value that is not a listing ID: {item!r}")
+        ids.append(text)
+    return list(dict.fromkeys(ids))
 
 
 async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None) -> Dict[str, Any]:
@@ -32,12 +49,25 @@ async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None
     Args:
         payload: Task payload
             - auto_trigger_geocoding: If true, manually trigger geocoding (default: false when task_id provided)
+            - listing_ids: Scrape exactly these listings and skip URL discovery
+              (a targeted scrape, FR-2.9). A targeted scrape never triggers
+              geocoding or a task chain (FR-2.10); its next step will be the
+              push of phase 4.
         task_id: Optional task ID (used for task chains)
 
     Returns:
         Dict with status and message
     """
-    logger.info("Starting Rightmove scraper", extra={"task_id": task_id})
+    listing_ids = _parse_listing_ids(payload.get('listing_ids'))
+    targeted = listing_ids is not None
+    logger.info(
+        "Starting Rightmove scraper",
+        extra={
+            "task_id": task_id,
+            "targeted": targeted,
+            "listing_ids": ",".join(listing_ids) if targeted else None,
+        },
+    )
 
     try:
         # Import here to avoid circular dependencies
@@ -50,12 +80,21 @@ async def scraper_handler(payload: Dict[str, Any], task_id: Optional[int] = None
         max_properties = payload.get('max_properties')
 
         # Run the POM scraper (crash-safe with hash-based change detection)
-        scrape_stats = await scraper_main(max_properties=max_properties)
+        scrape_stats = await scraper_main(max_properties=max_properties, listing_ids=listing_ids)
 
         logger.info(
             "Scraping completed successfully",
-            extra={"task_id": task_id, "max_properties": max_properties},
+            extra={"task_id": task_id, "max_properties": max_properties, "targeted": targeted},
         )
+
+        if targeted:
+            # FR-2.10: no geocoding and no chain after a targeted scrape.
+            return {
+                'status': 'success',
+                'message': 'Targeted scrape completed',
+                'targeted': True,
+                **(scrape_stats or {})
+            }
 
         # Auto-trigger geocoding ONLY if not part of a task chain
         auto_trigger = payload.get('auto_trigger_geocoding', task_id is None)

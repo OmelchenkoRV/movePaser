@@ -45,6 +45,10 @@ class PropertyStateService:
         """
         return await self.manager.get_properties_to_recheck(limit=limit)
 
+    async def get_properties_by_ids(self, listing_ids: List[str]) -> List[Dict]:
+        """Rows for a targeted scrape, in the order given (FR-2.9)."""
+        return await self.manager.get_properties_by_ids(listing_ids)
+
     async def claim_property(self, listing_id: str) -> bool:
         """
         Atomically claim property for scraping
