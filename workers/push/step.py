@@ -1,0 +1,156 @@
+"""
+The push step (FR-5.1, FR-5.7, FR-5.9, FR-5.10): runs at the end of every
+scraper task, targeted or daily.
+
+1. Find the new snapshots of watched houses: written after the house was
+   added to the watchlist, within the last 7 days, and not yet in
+   push_log. Nothing is filtered by change type.
+2. Record each as a pending push_log row, so it is sent once even if
+   another scraper task finishes meanwhile.
+3. Send every pending row, oldest first, rebuilding the message from the
+   database for rows left from an earlier step. A sent row is marked
+   sent. A failed one stays pending for the next step; when ntfy is
+   unreachable or refuses our token, the rest wait too.
+
+Configuration comes from the environment and is read only here (NFR-15):
+NTFY_URL, NTFY_TOPIC and NTFY_TOKEN. Without a topic the step logs a
+warning and does nothing. The step never raises into the scrape: its
+caller logs any exception and carries on.
+"""
+import logging
+import os
+from dataclasses import dataclass
+from typing import Any, Dict, Optional
+
+import asyncpg
+
+from db.config import DB_CONFIG
+from db.repositories.push_log import SNAPSHOT_PREFIX, PushLogRepository, snapshot_key
+from db.repositories.watchlist import WatchlistRepository
+from workers.push.content import PushMessage, build_push
+from workers.push.ntfy import NtfyClient
+
+logger = logging.getLogger(__name__)
+
+EVENT_WINDOW_DAYS = 7
+
+# HTTP statuses that mean every message would fail the same way: the
+# token is missing, wrong or lacks write access to the topic.
+_AUTH_FAILURES = {401, 403}
+
+
+@dataclass(frozen=True)
+class PushSettings:
+    url: Optional[str]
+    topic: Optional[str]
+    token: Optional[str]
+
+    @classmethod
+    def from_env(cls) -> "PushSettings":
+        def env(name: str) -> Optional[str]:
+            value = os.environ.get(name, "").strip()
+            return value or None
+        return cls(url=env("NTFY_URL"), topic=env("NTFY_TOPIC"), token=env("NTFY_TOKEN"))
+
+
+def _new_stats() -> Dict[str, Any]:
+    return {"new": 0, "sent": 0, "failed": 0, "pending": 0, "expired": 0, "skipped": None}
+
+
+async def run_push_step(
+    settings: Optional[PushSettings] = None,
+    client: Optional[NtfyClient] = None,
+) -> Dict[str, Any]:
+    """Push every new change to a watched house. Returns counters:
+    new (events found), sent, failed (given up), pending (left for the
+    next step), expired, and skipped (a reason when nothing was done)."""
+    settings = settings or PushSettings.from_env()
+    if not settings.topic or not settings.url:
+        missing = "NTFY_TOPIC" if not settings.topic else "NTFY_URL"
+        logger.warning(
+            "Watchlist pushes are off: %s is not set", missing,
+            extra={"missing": missing},
+        )
+        return {**_new_stats(), "skipped": f"{missing.lower()}_not_set"}
+
+    client = client or NtfyClient(settings.url, settings.token)
+    pool = await asyncpg.create_pool(**DB_CONFIG, min_size=1, max_size=2)
+    try:
+        return await _push(pool, settings.topic, client)
+    finally:
+        await pool.close()
+
+
+async def _push(pool: asyncpg.Pool, topic: str, client: NtfyClient) -> Dict[str, Any]:
+    stats = _new_stats()
+    watchlist = WatchlistRepository(pool)
+
+    messages: Dict[str, PushMessage] = {}
+    events: Dict[str, Dict[str, Any]] = {}
+    for event in await watchlist.new_snapshot_events(EVENT_WINDOW_DAYS):
+        key = snapshot_key(event["snapshot_id"])
+        events[key] = event
+        messages[key] = build_push(event)
+
+    async with pool.acquire() as conn:
+        log = PushLogRepository(conn)
+        stats["expired"] = await log.expire(EVENT_WINDOW_DAYS)
+        new_keys = await log.record([(key, msg.title) for key, msg in messages.items()])
+    stats["new"] = len(new_keys)
+
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            log = PushLogRepository(conn)
+            pending = await log.claim_pending()
+
+            # Rows left unsent by an earlier step: rebuild their messages.
+            missing = [key[len(SNAPSHOT_PREFIX):] for key in pending if key not in messages]
+            for event in await watchlist.snapshot_events(missing):
+                key = snapshot_key(event["snapshot_id"])
+                events[key] = event
+                messages[key] = build_push(event)
+
+            # Send in the order the changes happened. Rows recorded in one
+            # step share their created_at, so push_log's order is not enough.
+            pending.sort(key=lambda k: (k not in events, events[k]["created_at"] if k in events else 0, k))
+
+            for index, key in enumerate(pending):
+                message = messages.get(key)
+                if message is None:
+                    # The snapshot is gone or its house is no longer watched.
+                    await log.mark_failed(key)
+                    stats["failed"] += 1
+                    logger.info("Push dropped: the house is no longer watched", extra={"event_key": key})
+                    continue
+
+                result = await client.publish(
+                    topic, message.title, message.message,
+                    priority=message.priority, tags=message.tags, click=message.click,
+                )
+                listing_id = events[key]["listing_id"]
+                if result.ok:
+                    await log.mark_sent(key, message.title, result.attempts)
+                    stats["sent"] += 1
+                    logger.info(
+                        "Push sent",
+                        extra={"event_key": key, "listing_id": listing_id,
+                               "priority": message.priority, "title": message.title},
+                    )
+                    continue
+
+                logger.warning(
+                    "Push failed; the event stays unsent for the next push step",
+                    extra={"event_key": key, "listing_id": listing_id, "http_status": result.http_status,
+                           "error": result.error, "attempts": result.attempts},
+                )
+                if result.retryable or result.http_status in _AUTH_FAILURES:
+                    # Every other message would fail the same way.
+                    await log.mark_attempted(key, result.attempts)
+                    stats["pending"] = len(pending) - index
+                    break
+                # The server refused this message itself; retrying cannot help.
+                await log.mark_failed(key, result.attempts)
+                stats["failed"] += 1
+
+    logger.info("Push step complete", extra={k: v for k, v in stats.items() if v is not None})
+    return stats

@@ -75,5 +75,12 @@ BADGE_STYLES = {
         'background': '#6c757d',
         'color': 'white',
         'text': 'UPDATED'
+    },
+    'watchlist': {
+        # Shown beside the change badge on every card of a watched house
+        # (FR-5.12). A colour no change badge uses, so it stands out.
+        'background': '#d6336c',
+        'color': 'white',
+        'text': 'WATCHLIST'
     }
 }

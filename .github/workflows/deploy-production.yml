@@ -122,6 +122,11 @@ jobs:
           LOKI_API_KEY=${{ secrets.LOKI_API_KEY }}
           LOG_FORMAT=json
           LOG_LEVEL=INFO
+
+          PUBLIC_IP=${{ secrets.PUBLIC_IP }}
+          NTFY_DOMAIN=${{ secrets.NTFY_DOMAIN }}
+          NTFY_TOPIC=${{ secrets.NTFY_TOPIC }}
+          NTFY_TOKEN=${{ secrets.NTFY_TOKEN }}
           ENVEOF
 
             # Secure permissions

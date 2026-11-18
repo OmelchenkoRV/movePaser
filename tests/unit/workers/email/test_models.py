@@ -371,3 +371,51 @@ class TestSummarizeBadges:
         summary = summarize_badges(snaps)
         assert "1 new" in summary
         assert "1 Sold STC" in summary
+
+
+# ---------------------------------------------------------------------------
+# Watchlist (FR-5.12 to FR-5.14)
+# ---------------------------------------------------------------------------
+
+
+def _watched(listing_id, dwelling_id, **overrides) -> PropertySnapshot:
+    snapshot = _snapshot(listing_id=listing_id, **overrides)
+    snapshot.watched = True
+    snapshot.dwelling_id = dwelling_id
+    return snapshot
+
+
+class TestWatchlistSummaryAndOrder:
+    def test_unwatched_by_default(self):
+        snapshot = _snapshot()
+        assert (snapshot.watched, snapshot.other_listings, snapshot.watch_reason) == (False, [], None)
+
+    def test_fr514_watchlist_counted_first_and_once(self):
+        snapshots = [
+            _watched("W1", 1, change_type=ChangeType.STATUS_CHANGE, status="SOLD STC", previous_status=None),
+            _watched("W2", 2),
+            _snapshot(listing_id="N1"),
+            _snapshot(listing_id="N2"),
+            _snapshot(listing_id="S1", change_type=ChangeType.STATUS_CHANGE, status="SOLD STC"),
+        ]
+        assert summarize_badges(snapshots) == "2 watchlist, 2 new, 1 Sold STC"
+
+    def test_summary_without_watched_cards_is_unchanged(self):
+        assert summarize_badges([_snapshot(), _snapshot()]) == "2 new"
+
+    def test_fr513_watched_cards_first_grouped_by_house(self):
+        from workers.email.models import order_for_email
+
+        snapshots = [
+            _snapshot(listing_id="N1"),
+            _watched("A1", 10),
+            _snapshot(listing_id="N2"),
+            _watched("B1", 20),
+            _watched("A2", 10),
+        ]
+        assert [s.listing_id for s in order_for_email(snapshots)] == ["A1", "A2", "B1", "N1", "N2"]
+
+    def test_watchlist_badge_has_a_style(self):
+        from workers.email.constants import BADGE_STYLES
+        assert Badge.WATCHLIST.value in BADGE_STYLES
+        assert BADGE_STYLES["watchlist"]["text"] == "WATCHLIST"

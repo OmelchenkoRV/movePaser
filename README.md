@@ -23,6 +23,7 @@ The system scrapes configurable Rightmove search URLs, normalises property data 
 - **Nightly database housekeeping** — a `cleanup` task type runs at 03:00 against a retention policy in code (`workers/task_handlers.py::RETENTION`). Walks `task_queue`, `listing_scrapes`, `processed_events`, `user_notifications`, and `email_batches`; each step runs in its own transaction so one failure doesn't roll back the rest.
 - **Daily freshness audit** — a lightweight HTTP-only `freshness_audit` task runs at 08:00, walks the 250 oldest `completed` properties (skipping already off-the-market ones), parses Rightmove's SSR `__PAGE_MODEL`, and re-queues for Phase 2 anything showing a removal banner or price/status drift vs the latest snapshot. Closes the gap where Phase 1's card-hash check stops seeing a property once it leaves the searchable pages — without this, removed and sold-STC properties stayed frozen at their last-known-good snapshot forever.
 - **Watchlist check** — a `watchlist_check` task runs every 15 minutes and checks each listing of every watched house with the same plain HTTP request as the freshness audit: a watched house every 8 hours by default, hourly in a hot window, and its off-the-market listings once a day. Requests go one at a time with a random pause of up to 2 minutes between them, only from 07:00 to 21:00 London time, never within 30 minutes of the daily scrape or while any scraper task is running, and at most 300 a day. Anything that changed (price, status, removal, or an off-the-market listing back on sale) gets one targeted scrape at high priority, so the change is confirmed with the full scraper in minutes.
+- **Instant pushes for watched houses** — every new snapshot of a watched house (price, status, removal, a second agent's listing, anything) is pushed to the phone at the end of the scrape that wrote it, through a self-hosted [ntfy](https://ntfy.sh) server behind Caddy with anonymous access denied. The push names the street but not the house number, and lists the house's other listings with the lowest live asking price. The daily email still carries every change, with watched houses first under a WATCHLIST badge.
 - **Alembic-only schema** — a single consolidated baseline (`alembic/versions/012`) creates the entire current schema idempotently. The old `init_schema()` Python method (~395 lines of CREATE statements) and 16 standalone `db/migrate_*.sql` files were deleted; the dual source of truth caused repeated drift bugs (CREATE INDEX on a table the DB had dropped, etc.). Fresh databases run `alembic stamp 011 && alembic upgrade head`; production runs `alembic upgrade head` on every deploy. One place to look, one place to edit.
 
 ---
@@ -118,6 +119,22 @@ await enqueue_task('scraper', {'listing_ids': ['123456789']})
 4. Enqueues one targeted scrape (priority 10) for every listing that changed, plus any listing of a watched house already waiting idle (for example one the freshness audit marked, or one just added with `manage_watchlist.py`).
 
 The interval schedule is not enqueued again while its previous run is pending or claimed. The settings (hours, margins, pause, cap, run length) can be overridden in the schedule row's `task_payload`; see `CheckSettings.from_payload()`. Grafana shows one `Watchlist check complete` or `Watchlist check skipped` line per run, with the counters or the reason.
+
+**Watchlist pushes.** `workers/push/` runs at the end of every scraper task, targeted or daily. It finds the snapshots of watched houses written since the house was added and within the last 7 days that are not yet in `push_log`, records each as pending, and posts it as JSON to ntfy:
+
+```
+Watchlist: Heron Way, £360,000 → £345,000 (-4.2%)
+Agent: Romans, Reading
+Status: available
+Reason: Waiting for a price cut
+Other listings:
+- Davis Tate, Reading: £360,000, available
+Lowest live price: £345,000 (Romans, Reading)
+```
+
+Priority is 4 in a hot window and 3 otherwise. A removal names the status before it ("off the market (was Sold STC)"), and any agreed sale on the house adds "house under offer". Each event is sent once: a second scraper task finds its `push_log` row and sends nothing. A failed send is retried 3 times (after 2, 4 and 8 seconds) and otherwise stays pending for the next push step; a push failure never fails the scrape. Without `NTFY_TOPIC` the step logs a warning and sends nothing.
+
+The daily email is unchanged in timing and filter, and still includes pushed changes. Cards of watched houses come first, grouped by house, with a WATCHLIST badge beside the change badge, the watch reason, the agent and the house's other listings; the subject counts them first ("Property Updates - 2 watchlist, 3 new, 1 Sold STC").
 
 ### 3. Immutable snapshot history
 
@@ -225,6 +242,30 @@ python manage_watchlist.py rm 123456789    # stop watching (the entry is kept)
 
 At most 20 houses can be watched, and at most 10 can be in a hot window at once (`MAX_WATCHED_HOUSES` and `MAX_HOT_HOUSES` in `db/repositories/watchlist.py`).
 
+### Setting up watchlist pushes
+
+ntfy (`binwiederhier/ntfy`) and Caddy run beside the worker in production (`docker-compose.prod.yml`, `Caddyfile`). Caddy serves ntfy over HTTPS for the phone and gets its Let's Encrypt certificate by itself; the worker posts to ntfy over the Docker network. Anonymous access is denied, and the worker and each phone have their own user and token. One-time setup:
+
+1. Point a DNS A record such as `ntfy.example.com` at the VPS, and open ports 80 and 443 in the VPS firewall.
+2. Add the GitHub Actions secrets `NTFY_DOMAIN` (`ntfy.example.com`) and `PUBLIC_IP` (the VPS's public IPv4 address, from `curl -4 ifconfig.me` on the VPS), and deploy. Caddy fetches the certificate on start. It binds ports 80 and 443 on `PUBLIC_IP` only, so it can share the VPS with another listener on 443 at a different address, such as `tailscale serve` on the tailnet address.
+3. On the VPS, create the users, their access and their tokens. Users and tokens live in the `ntfy_data` volume, so deploys keep them:
+
+   ```bash
+   cd /opt/movepaser
+   dc() { docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml "$@"; }
+   dc exec ntfy ntfy user add movepaser                      # asks for a password; the worker uses its token
+   dc exec ntfy ntfy user add phone                          # the phone app signs in with this one
+   dc exec ntfy ntfy access movepaser movepaser-watchlist write-only
+   dc exec ntfy ntfy access phone movepaser-watchlist read-only
+   dc exec ntfy ntfy token add --label=worker movepaser      # prints tk_...: the worker's NTFY_TOKEN
+   dc exec ntfy ntfy token add --label=android phone         # the phone's own token, for other clients
+   ```
+
+4. Add the secrets `NTFY_TOPIC` (`movepaser-watchlist`) and `NTFY_TOKEN` (the worker's `tk_...`), then run the deploy workflow again.
+5. In the ntfy Android app, add the user `phone` with its password for `https://ntfy.example.com`, then subscribe to `movepaser-watchlist` on that server. A self-hosted server delivers through the app's own connection rather than Firebase.
+
+Until step 4, every scrape logs `Watchlist pushes are off: NTFY_TOPIC is not set` and sends nothing. Once the topic is set, the first push step sends the changes of the last 7 days that were never pushed.
+
 ---
 
 ## Project Structure
@@ -286,6 +327,10 @@ movePaser/
 │   ├── task_handlers.py             # scraper/geocoding/email/image/cleanup/freshness_audit/watchlist_check dispatch
 │   ├── freshness_audit.py           # HTTP-only daily check for stale completed properties
 │   ├── watchlist.py                 # 15-minute light check of watched houses
+│   ├── push/                        # ntfy pushes for watched houses
+│   │   ├── content.py               # title and message of a push
+│   │   ├── ntfy.py                  # JSON publish with retries
+│   │   └── step.py                  # push step at the end of each scrape
 │   ├── email/
 │   │   ├── models.py                # Badge enum + summarize_badges()
 │   │   ├── notification_service.py  # subject + recipients
@@ -299,6 +344,8 @@ movePaser/
 ├── tests/                           # unit | integration | e2e
 ├── .github/workflows/               # ci.yml + deploy-production.yml
 ├── docker-compose.yml | Dockerfile
+├── docker-compose.prod.yml          # production overrides + ntfy and Caddy
+├── Caddyfile                        # HTTPS for ntfy
 └── docs/                            # operational guides (deploy, scheduler, ...)
 ```
 

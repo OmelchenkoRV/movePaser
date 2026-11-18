@@ -6,6 +6,12 @@
     {% if snapshot.change_type %}
     <div style="margin-bottom: 10px; display: flex; flex-wrap: wrap; gap: 6px;">
 
+        {# WATCHLIST sits beside the change badge on every card of a
+           watched house (FR-5.12); it never replaces it. #}
+        {% if snapshot.watched %}
+            <span style="background: {{ badge_styles.watchlist.background }}; color: {{ badge_styles.watchlist.color }}; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">{{ badge_styles.watchlist.text }}</span>
+        {% endif %}
+
         {# OFF THE MARKET is terminal and outranks every other badge.
            Checked first so an off-market listing renders as OFF THE
            MARKET regardless of which change_type the SQL classifier
@@ -94,12 +100,29 @@
                 {% if snapshot.status %}
                 <strong>Status:</strong> {{ snapshot.status }}<br>
                 {% endif %}
+                {% if snapshot.watched %}
+                <strong>Agent:</strong> {{ snapshot.agent or 'not recorded yet' }}<br>
+                {% if snapshot.watch_reason %}
+                <strong>Watching because:</strong> {{ snapshot.watch_reason }}<br>
+                {% endif %}
+                {% endif %}
                 {% if snapshot.reduced_on %}
                 <strong>Reduced on:</strong> {{ snapshot.reduced_on }}<br>
                 {% elif snapshot.added_on %}
                 <strong>Added on:</strong> {{ snapshot.added_on }}<br>
                 {% endif %}
             </p>
+            {# FR-5.13: the house's other listings, so a second agent's
+               listing or a cheaper one is in view. #}
+            {% if snapshot.watched and snapshot.other_listings %}
+            <p style="margin: 8px 0; font-size: 13px; line-height: 1.6;">
+                <strong>Other listings of this house:</strong><br>
+                {% for other in snapshot.other_listings %}
+                <a href="https://www.rightmove.co.uk/properties/{{ other.listing_id }}" style="color: #0066cc;">{{ other.agent or 'Agent not recorded' }}</a>:
+                {% if (other.status or '')|upper == 'OFF THE MARKET' %}off the market{% else %}{{ other.price|format_price }}, {{ other.status or 'available' }}{% endif %}<br>
+                {% endfor %}
+            </p>
+            {% endif %}
             <p style="margin: 12px 0 0 0;">
                 <a href="{{ snapshot.url }}"
                    style="background-color: #0066cc; color: white; padding: 8px 16px;

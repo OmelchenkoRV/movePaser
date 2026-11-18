@@ -1,0 +1,158 @@
+"""
+Unit tests for workers/push/content.py: what a watchlist push says
+(FR-5.3 to FR-5.6, NFR-13). Covers the message side of AC-1, AC-2, AC-3,
+AC-20, AC-21 and AC-33.
+"""
+import pytest
+
+from workers.push.content import (
+    MAX_MESSAGE_BYTES,
+    PRIORITY_DEFAULT,
+    PRIORITY_HOT,
+    build_push,
+    describe_change,
+    lowest_live,
+    street_without_number,
+)
+
+pytestmark = pytest.mark.unit
+
+
+def listing(listing_id, agent, price, status=None, live=None):
+    if live is None:
+        live = (status or "").upper() != "OFF THE MARKET"
+    return {"listing_id": listing_id, "agent": agent, "price": price, "status": status, "live": live}
+
+
+def event(**kw):
+    base = dict(
+        listing_id="100", has_previous=True, price=300000, previous_price=300000,
+        status=None, previous_status=None, offer_type=None, street="14 Tyle Road",
+        display_address="Tyle Road, Tilehurst", agent="Romans, Reading", reason=None, hot=False,
+    )
+    base.update(kw)
+    base.setdefault("house_listings", [listing("100", base["agent"], base["price"], base["status"])])
+    return base
+
+
+class TestStreet:
+    @pytest.mark.parametrize("text, street", [
+        ("67 Cumberland Road", "Cumberland Road"),
+        ("14a Tyle Rd, Tilehurst", "Tyle Rd"),
+        ("12-14 High Street", "High Street"),
+        ("Flat 2, 10 High Street, Reading", "High Street"),
+        ("Plot 5 Meadow View", "Meadow View"),
+        ("Flat A, Crown House", "Crown House"),
+        ("Tyle Road", "Tyle Road"),
+        ("", None),
+        (None, None),
+    ])
+    def test_house_and_flat_numbers_are_removed(self, text, street):
+        assert street_without_number(text) == street
+
+
+class TestAcceptanceMessages:
+    def test_ac1_price_rise_in_a_hot_window(self):
+        push = build_push(event(price=330000, previous_price=230000, offer_type="Guide Price", hot=True))
+
+        assert push.title == "Watchlist: Tyle Road, guide £230,000 → £330,000 (+43.5%)"
+        assert push.priority == PRIORITY_HOT
+        assert push.click == "https://www.rightmove.co.uk/properties/100"
+        assert "chart_with_upwards_trend" in push.tags
+
+    def test_ac2_sold_stc_says_the_house_is_under_offer(self):
+        push = build_push(event(status="SOLD STC"))
+
+        assert push.title == "Watchlist: Tyle Road, now Sold STC; house under offer"
+        assert "House under offer: Sold STC with Romans, Reading" in push.message
+        assert push.priority == PRIORITY_DEFAULT
+
+    def test_fr55_under_offer_even_when_another_listing_is_live(self):
+        house = [listing("100", "Romans, Reading", 345000), listing("200", "Davis Tate", 360000, "UNDER OFFER")]
+        push = build_push(event(price=345000, previous_price=360000, house_listings=house))
+
+        assert push.title.endswith("£360,000 → £345,000 (-4.2%); house under offer")
+        assert "House under offer: Under Offer with Davis Tate" in push.message
+
+    def test_ac3_back_on_the_market_after_sold_stc(self):
+        push = build_push(event(previous_status="SOLD STC"))
+
+        assert push.title == "Watchlist: Tyle Road, back on the market at £300,000"
+        assert "Status: available" in push.message
+
+    def test_ac20_cut_by_one_agent_lists_the_other_and_the_lowest_price(self):
+        house = [listing("100", "Romans, Reading", 345000), listing("200", "Davis Tate", 360000)]
+        push = build_push(event(price=345000, previous_price=360000, house_listings=house))
+
+        assert push.title == "Watchlist: Tyle Road, £360,000 → £345,000 (-4.2%)"
+        assert push.message.splitlines() == [
+            "Agent: Romans, Reading",
+            "Status: available",
+            "Other listings:",
+            "- Davis Tate: £360,000, available",
+            "Lowest live price: £345,000 (Romans, Reading)",
+        ]
+
+    def test_ac21_off_market_listing_back_on_the_market(self):
+        push = build_push(event(previous_status="OFF THE MARKET", previous_price=None, price=310000))
+        assert push.title == "Watchlist: Tyle Road, back on the market at £310,000"
+        assert "repeat" in push.tags
+
+    def test_ac33_removal_after_sold_stc_names_the_status_before(self):
+        push = build_push(event(status="OFF THE MARKET", previous_status="SOLD STC", price=None,
+                                house_listings=[listing("100", "Romans, Reading", None, "OFF THE MARKET")]))
+
+        assert push.title == "Watchlist: Tyle Road, off the market (was Sold STC)"
+        assert "Status: off the market (before removal: Sold STC)" in push.message
+        assert "No live listing" in push.message
+
+    def test_withdrawn_while_available(self):
+        push = build_push(event(status="OFF THE MARKET", price=None,
+                                house_listings=[listing("100", "Romans, Reading", None, "OFF THE MARKET")]))
+        assert push.title == "Watchlist: Tyle Road, off the market (was available)"
+
+
+class TestOtherChanges:
+    def test_first_snapshot_is_a_new_listing(self):
+        assert describe_change(event(has_previous=False, previous_price=None))[0] == "new listing at £300,000"
+        assert describe_change(event(has_previous=False, status="SOLD STC"))[0] == "new listing, Sold STC"
+
+    def test_status_and_price_together(self):
+        change, tags = describe_change(event(status="SOLD STC", price=290000))
+        assert change == "now Sold STC, £300,000 → £290,000 (-3.3%)"
+        assert tags == ["handshake", "chart_with_downwards_trend"]
+
+    def test_any_other_change_is_still_pushed(self):
+        assert describe_change(event())[0] == "listing updated"
+
+    @pytest.mark.parametrize("offer_type, prefix", [
+        ("Guide Price", "guide "), ("Offers in Excess of", "OIEO "), ("Offers Over", "offers over "),
+        ("Offers in Region of", "OIRO "), ("Fixed Price", "fixed "), (None, ""), ("For sale", ""),
+    ])
+    def test_price_qualifier(self, offer_type, prefix):
+        change, _ = describe_change(event(price=310000, offer_type=offer_type))
+        assert change == f"{prefix}£300,000 → £310,000 (+3.3%)"
+
+    def test_reason_is_included(self):
+        assert "Reason: Auction 2 Dec" in build_push(event(reason="Auction 2 Dec")).message
+
+
+class TestPrivacyAndSize:
+    def test_nfr13_no_house_number_anywhere(self):
+        push = build_push(event(street="14 Tyle Road", display_address="14 Tyle Road, Tilehurst"))
+        assert "14" not in push.title and "14" not in push.message
+
+    def test_falls_back_to_the_display_address_then_the_listing(self):
+        assert build_push(event(street=None)).title.startswith("Watchlist: Tyle Road,")
+        assert build_push(event(street=None, display_address=None)).title.startswith("Watchlist: listing 100,")
+
+    def test_long_message_is_cut_to_fit(self):
+        house = [listing(str(i), "A very long agent name, Somewhere " * 3, 300000 + i) for i in range(200)]
+        push = build_push(event(listing_id="0", house_listings=house))
+        assert len(push.message.encode("utf-8")) <= MAX_MESSAGE_BYTES
+        assert push.message.endswith("…")
+
+    def test_lowest_live_ignores_off_market_and_missing_prices(self):
+        house = [listing("1", "A", 200000, "OFF THE MARKET"), listing("2", "B", None), listing("3", "C", 350000)]
+        assert lowest_live(house)["agent"] == "C"
+        assert lowest_live([]) is None
