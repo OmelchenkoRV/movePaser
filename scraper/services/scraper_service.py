@@ -531,6 +531,7 @@ class ScraperService:
 
         await self.scrapes_service.record_success(listing_id, price, status)
         await self.state_service.mark_completed(listing_id, new_hash)
+        await self._record_listing(listing_id, data.get("agent"))
 
         if db_status == 'inserted':
             await self._queue_images(listing_id, data)
@@ -547,6 +548,23 @@ class ScraperService:
             extra={"listing_id": listing_id},
         )
         return {"no_change": True}
+
+    async def _record_listing(self, listing_id: str, agent: Optional[Dict]) -> None:
+        """Give a live-scraped listing its listings row, dwelling and agent.
+
+        Runs after every successful save, changed or not, so a listing
+        created by revision 021 without an agent gets one from its next full
+        scrape. A failure here is logged and does not fail the scrape: the
+        snapshot is already saved, and the next scrape tries again.
+        """
+        try:
+            await self.db.record_live_listing(listing_id, agent)
+        except Exception:
+            logger.warning(
+                "Could not record the listing row or agent",
+                extra={"listing_id": listing_id},
+                exc_info=True,
+            )
 
     async def _handle_error(self, listing_id: str, error: str) -> Dict:
         """

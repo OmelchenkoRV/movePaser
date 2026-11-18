@@ -186,7 +186,7 @@ BEGIN
     -- Property 1: NEW snapshot (created 2 hours ago)
     INSERT INTO listing_snapshots (
         id, listing_id, property_type_id, offer_type_id, status_id, address_id,
-        url, price, bedrooms, description, added_on, created_at
+        price, bedrooms, description, added_on, created_at
     ) VALUES (
         property_1_id,
         '123456',
@@ -194,7 +194,6 @@ BEGIN
         offer_type_id,
         status_available,
         addr1_id,
-        'https://www.rightmove.co.uk/properties/123456',
         450000,
         '3',
         'Beautiful 3 bedroom terraced house in excellent condition',
@@ -206,7 +205,7 @@ BEGIN
     -- Property 2: PRICE_CHANGE - create previous snapshot first
     INSERT INTO listing_snapshots (
         id, listing_id, property_type_id, offer_type_id, status_id, address_id,
-        url, price, bedrooms, description, added_on, created_at
+        price, bedrooms, description, added_on, created_at
     ) VALUES (
         property_2_prev_id,
         '234567',
@@ -214,7 +213,6 @@ BEGIN
         offer_type_id,
         status_available,
         addr2_id,
-        'https://www.rightmove.co.uk/properties/234567',
         450000,
         '4',
         'Spacious 4 bedroom detached house with large garden',
@@ -226,7 +224,7 @@ BEGIN
     -- Property 2: Current snapshot with reduced price
     INSERT INTO listing_snapshots (
         id, listing_id, property_type_id, offer_type_id, status_id, address_id,
-        url, price, bedrooms, description, added_on, reduced_on, created_at
+        price, bedrooms, description, added_on, reduced_on, created_at
     ) VALUES (
         property_2_id,
         '234567',
@@ -234,7 +232,6 @@ BEGIN
         offer_type_id,
         status_available,
         addr2_id,
-        'https://www.rightmove.co.uk/properties/234567',
         420000,
         '4',
         'Spacious 4 bedroom detached house with large garden',
@@ -247,7 +244,7 @@ BEGIN
     -- Property 3: STATUS_CHANGE - create previous snapshot first
     INSERT INTO listing_snapshots (
         id, listing_id, property_type_id, offer_type_id, status_id, address_id,
-        url, price, bedrooms, description, added_on, created_at
+        price, bedrooms, description, added_on, created_at
     ) VALUES (
         property_3_prev_id,
         '345678',
@@ -255,7 +252,6 @@ BEGIN
         offer_type_id,
         status_available,
         addr3_id,
-        'https://www.rightmove.co.uk/properties/345678',
         395000,
         '2',
         'Modern 2 bedroom flat in great location',
@@ -267,7 +263,7 @@ BEGIN
     -- Property 3: Current snapshot with status change
     INSERT INTO listing_snapshots (
         id, listing_id, property_type_id, offer_type_id, status_id, address_id,
-        url, price, bedrooms, description, added_on, created_at
+        price, bedrooms, description, added_on, created_at
     ) VALUES (
         property_3_id,
         '345678',
@@ -275,7 +271,6 @@ BEGIN
         offer_type_id,
         status_under_offer,
         addr3_id,
-        'https://www.rightmove.co.uk/properties/345678',
         395000,
         '2',
         'Modern 2 bedroom flat in great location',

@@ -39,7 +39,7 @@ async def email_test_data(db_connection):
             s.name as status,
             a.display_address,
             p.description,
-            p.url,
+            ls.url,
             p.added_on,
             p.reduced_on,
             p.created_at
@@ -48,6 +48,7 @@ async def email_test_data(db_connection):
         JOIN offer_types ot ON p.offer_type_id = ot.id
         JOIN statuses s ON p.status_id = s.id
         JOIN addresses a ON p.address_id = a.id
+        LEFT JOIN listing_state ls ON ls.listing_id = p.listing_id
         ORDER BY p.created_at DESC
         LIMIT 10
         """

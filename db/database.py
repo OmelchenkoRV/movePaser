@@ -21,6 +21,8 @@ from db.config import DB_CONFIG
 from db.places import PlaceRepository
 from db.repositories import (
     AddressRepository,
+    AgentRepository,
+    ListingRepository,
     LookupRepository,
     SnapshotRepository,
 )
@@ -52,6 +54,14 @@ class DatabaseConnector:
     @property
     def _places(self) -> PlaceRepository:
         return PlaceRepository(self.pool)
+
+    @property
+    def _agents(self) -> AgentRepository:
+        return AgentRepository(self.pool)
+
+    @property
+    def _listings(self) -> ListingRepository:
+        return ListingRepository(self.pool)
 
     async def connect(
         self,
@@ -190,6 +200,20 @@ class DatabaseConnector:
             coordinates=coordinates,
             listing_id=listing_id,
         )
+
+    async def record_live_listing(self, listing_id: str, agent: Optional[Dict]) -> str:
+        """After a live scrape: give the listing its row and dwelling on first
+        sight, and point it at its agent (FR-4.1, FR-9.3, FR-9.4).
+
+        `agent` is the extractor's {"branch_id", "branch_name"} dict. Returns
+        the outcome from db.repositories.listings (created, agent_set,
+        unchanged or no_agent).
+        """
+        agent_id = None
+        branch_id = (agent or {}).get("branch_id")
+        if branch_id:
+            agent_id = await self._agents.get_or_create(branch_id, (agent or {}).get("branch_name"))
+        return await self._listings.record_live_scrape(listing_id, agent_id)
 
     async def get_latest_snapshot(self, listing_id: str) -> Optional[Dict]:
         """Get the most recent snapshot for a property, with lookup names resolved."""
