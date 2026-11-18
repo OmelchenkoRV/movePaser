@@ -298,3 +298,25 @@ class TestWatchedCard:
         html = svc.render_property_updates_email("R", [_snapshot()])
         assert "WATCHLIST" not in html and "Other listings of this house" not in html
         assert "Watching because" not in html
+
+
+# ---------------------------------------------------------------------------
+# Relation badges on a new listing's card (FR-4.12)
+# ---------------------------------------------------------------------------
+
+
+class TestRelationBadges:
+    def test_badges_beside_the_change_badge(self, svc):
+        snapshot = _snapshot()
+        snapshot.relations = ["relisted", "possible_match"]
+        html = svc.render_property_updates_email("R", [snapshot])
+        assert ">RELISTED<" in html and ">POSSIBLE MATCH<" in html and ">NEW<" in html
+
+    def test_duplicate_listing(self, svc):
+        snapshot = _snapshot()
+        snapshot.relations = ["duplicate_listing"]
+        assert ">DUPLICATE LISTING<" in svc.render_property_updates_email("R", [snapshot])
+
+    def test_none_by_default(self, svc):
+        html = svc.render_property_updates_email("R", [_snapshot()])
+        assert "RELISTED" not in html and "DUPLICATE LISTING" not in html and "POSSIBLE MATCH" not in html

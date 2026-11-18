@@ -215,6 +215,13 @@ class DatabaseConnector:
             agent_id = await self._agents.get_or_create(branch_id, (agent or {}).get("branch_name"))
         return await self._listings.record_live_scrape(listing_id, agent_id)
 
+    async def match_new_listing(self, listing_id: str) -> list:
+        """Run the matcher for a listing that just got its row (FR-4.2):
+        store matches with its candidates and merge on MATCH. Returns the
+        stored matches (db.matching.MatchResult)."""
+        from db.matching import match_new_listing
+        return await match_new_listing(self.pool, listing_id)
+
     async def get_latest_snapshot(self, listing_id: str) -> Optional[Dict]:
         """Get the most recent snapshot for a property, with lookup names resolved."""
         return await self._snapshots.get_latest_snapshot(listing_id)

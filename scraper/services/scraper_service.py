@@ -12,6 +12,7 @@ from scraper.services.property_state_service import PropertyStateService
 from scraper.services.property_scrapes_service import PropertyScrapesService
 from scraper.utils_pom.hash_utils import compute_scrape_hash, compute_scrape_hash_from_card
 from db.database import DatabaseConnector
+from db.repositories.listings import CREATED
 
 
 logger = logging.getLogger(__name__)
@@ -571,7 +572,8 @@ class ScraperService:
         return {"no_change": True}
 
     async def _record_listing(self, listing_id: str, agent: Optional[Dict]) -> None:
-        """Give a live-scraped listing its listings row, dwelling and agent.
+        """Give a live-scraped listing its listings row, dwelling and agent,
+        and run the matcher when the row is new.
 
         Runs after every successful save, changed or not, so a listing
         created by revision 021 without an agent gets one from its next full
@@ -579,13 +581,27 @@ class ScraperService:
         snapshot is already saved, and the next scrape tries again.
         """
         try:
-            await self.db.record_live_listing(listing_id, agent)
+            outcome = await self.db.record_live_listing(listing_id, agent)
         except Exception:
             logger.warning(
                 "Could not record the listing row or agent",
                 extra={"listing_id": listing_id},
                 exc_info=True,
             )
+            return
+
+        # FR-4.2: a listing that just got its row is compared with the
+        # listings it might share a house with. A matcher failure costs
+        # only the match, never the scrape.
+        if outcome == CREATED:
+            try:
+                await self.db.match_new_listing(listing_id)
+            except Exception:
+                logger.warning(
+                    "Could not run the matcher for a new listing",
+                    extra={"listing_id": listing_id},
+                    exc_info=True,
+                )
 
     async def _handle_error(self, listing_id: str, error: str) -> Dict:
         """

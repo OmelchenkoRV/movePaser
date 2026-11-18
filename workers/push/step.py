@@ -4,7 +4,8 @@ scraper task, targeted or daily.
 
 1. Find the new snapshots of watched houses: written after the house was
    added to the watchlist, within the last 7 days, and not yet in
-   push_log. Nothing is filtered by change type.
+   push_log. Nothing is filtered by change type. Find the new matches
+   that involve a watched house the same way (FR-5.8).
 2. Record each as a pending push_log row, so it is sent once even if
    another scraper task finishes meanwhile.
 3. Send every pending row, oldest first, rebuilding the message from the
@@ -25,9 +26,9 @@ from typing import Any, Dict, Optional
 import asyncpg
 
 from db.config import DB_CONFIG
-from db.repositories.push_log import SNAPSHOT_PREFIX, PushLogRepository, snapshot_key
+from db.repositories.push_log import MATCH_PREFIX, SNAPSHOT_PREFIX, PushLogRepository, snapshot_key
 from db.repositories.watchlist import WatchlistRepository
-from workers.push.content import PushMessage, build_push
+from workers.push.content import PushMessage, build_match_push, build_push
 from workers.push.ntfy import NtfyClient
 
 logger = logging.getLogger(__name__)
@@ -91,6 +92,9 @@ async def _push(pool: asyncpg.Pool, topic: str, client: NtfyClient) -> Dict[str,
         key = snapshot_key(event["snapshot_id"])
         events[key] = event
         messages[key] = build_push(event)
+    for event in await watchlist.new_match_events(EVENT_WINDOW_DAYS):
+        events[event["event_key"]] = event
+        messages[event["event_key"]] = build_match_push(event)
 
     async with pool.acquire() as conn:
         log = PushLogRepository(conn)
@@ -104,15 +108,20 @@ async def _push(pool: asyncpg.Pool, topic: str, client: NtfyClient) -> Dict[str,
             pending = await log.claim_pending()
 
             # Rows left unsent by an earlier step: rebuild their messages.
-            missing = [key[len(SNAPSHOT_PREFIX):] for key in pending if key not in messages]
-            for event in await watchlist.snapshot_events(missing):
+            missing = [key for key in pending if key not in messages]
+            snapshot_ids = [k[len(SNAPSHOT_PREFIX):] for k in missing if k.startswith(SNAPSHOT_PREFIX)]
+            for event in await watchlist.snapshot_events(snapshot_ids):
                 key = snapshot_key(event["snapshot_id"])
                 events[key] = event
                 messages[key] = build_push(event)
+            for event in await watchlist.match_events([k for k in missing if k.startswith(MATCH_PREFIX)]):
+                events[event["event_key"]] = event
+                messages[event["event_key"]] = build_match_push(event)
 
-            # Send in the order the changes happened. Rows recorded in one
-            # step share their created_at, so push_log's order is not enough.
-            pending.sort(key=lambda k: (k not in events, events[k]["created_at"] if k in events else 0, k))
+            # Send in the order the changes happened: changes to listings
+            # first, then matches. Rows recorded in one step share their
+            # created_at, so push_log's order is not enough.
+            pending.sort(key=_send_order(events))
 
             for index, key in enumerate(pending):
                 message = messages.get(key)
@@ -127,7 +136,7 @@ async def _push(pool: asyncpg.Pool, topic: str, client: NtfyClient) -> Dict[str,
                     topic, message.title, message.message,
                     priority=message.priority, tags=message.tags, click=message.click,
                 )
-                listing_id = events[key]["listing_id"]
+                listing_id = events[key].get("listing_id") or events[key].get("listing_id_a")
                 if result.ok:
                     await log.mark_sent(key, message.title, result.attempts)
                     stats["sent"] += 1
@@ -154,3 +163,16 @@ async def _push(pool: asyncpg.Pool, topic: str, client: NtfyClient) -> Dict[str,
 
     logger.info("Push step complete", extra={k: v for k, v in stats.items() if v is not None})
     return stats
+
+
+def _send_order(events: Dict[str, Dict[str, Any]]):
+    """Sort key for pending event keys: unknown first (they are dropped),
+    then snapshots by time, then matches by time."""
+    def key(event_key: str):
+        event = events.get(event_key)
+        if event is None:
+            return (0, "", event_key)
+        if event_key.startswith(SNAPSHOT_PREFIX):
+            return (1, str(event["created_at"]), event_key)
+        return (2, str(event["updated_at"]), event_key)
+    return key

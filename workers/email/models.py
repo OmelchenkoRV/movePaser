@@ -43,6 +43,12 @@ class Badge(str, Enum):
     # Not a change badge: shown beside one on every card of a watched
     # house (FR-5.12), and counted first in the summary (FR-5.14).
     WATCHLIST = 'watchlist'
+    # Not change badges either: shown beside one on the card of a new
+    # listing that shares its house with another (FR-4.9, FR-4.12).
+    # Derived from the dwelling, never counted in the summary.
+    RELISTED = 'relisted'
+    DUPLICATE_LISTING = 'duplicate_listing'
+    POSSIBLE_MATCH = 'possible_match'
 
 
 @dataclass
@@ -75,6 +81,10 @@ class PropertySnapshot:
     agent: Optional[str] = None
     dwelling_id: Optional[int] = None
     other_listings: List[Dict[str, Any]] = field(default_factory=list)
+
+    # FR-4.12, on the card of a new listing: 'relisted',
+    # 'duplicate_listing' and 'possible_match', as BADGE_STYLES keys.
+    relations: List[str] = field(default_factory=list)
 
     @property
     def is_new(self) -> bool:

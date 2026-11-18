@@ -109,6 +109,72 @@ NEW_SNAPSHOT_EVENTS_SQL = _SNAPSHOT_EVENTS_SQL.format(where="""s.created_at > w.
 # is still unsent from an earlier step.
 SNAPSHOT_EVENTS_BY_ID_SQL = _SNAPSHOT_EVENTS_SQL.format(where="s.id::text = ANY($1::text[])")
 
+# FR-5.8: matches that involve a listing of a watched house, with both
+# listings and the house. Manual matches are left out: the person who
+# confirmed one knows. One event per pair and confidence, so a POSSIBLE
+# later confirmed by photos or address is pushed again. {where} picks
+# the rows.
+_MATCH_EVENTS_SQL = """
+    SELECT 'match:' || m.listing_id_a || ':' || m.listing_id_b || ':' || m.confidence AS event_key,
+           m.listing_id_a, m.listing_id_b, m.confidence, m.match_basis, m.updated_at,
+           w.dwelling_id,
+           w.reason,
+           COALESCE(w.hot_until > now(), false) AS hot,
+           d.street,
+           dv.listings AS house_listings,
+           a_side.summary AS listing_a,
+           b_side.summary AS listing_b
+    FROM listing_matches m
+    JOIN listings la ON la.listing_id = m.listing_id_a
+    JOIN listings lb ON lb.listing_id = m.listing_id_b
+    JOIN watchlist w ON w.active AND w.dwelling_id IN (la.dwelling_id, lb.dwelling_id)
+    JOIN dwellings d ON d.id = w.dwelling_id
+    LEFT JOIN v_dwelling_latest dv ON dv.dwelling_id = w.dwelling_id
+    CROSS JOIN LATERAL (
+        SELECT jsonb_build_object(
+                   'listing_id', l.listing_id, 'dwelling_id', l.dwelling_id, 'agent', ag.name,
+                   'price', v.price, 'status', st.name, 'building', a.building,
+                   'first_seen', (SELECT min(created_at) FROM listing_snapshots s WHERE s.listing_id = l.listing_id)
+               ) AS summary
+        FROM listings l
+        LEFT JOIN v_listing_latest v ON v.listing_id = l.listing_id
+        LEFT JOIN agents ag          ON ag.id = l.agent_id
+        LEFT JOIN statuses st        ON st.id = v.status_id
+        LEFT JOIN addresses a        ON a.id = v.address_id
+        WHERE l.listing_id = m.listing_id_a
+    ) a_side
+    CROSS JOIN LATERAL (
+        SELECT jsonb_build_object(
+                   'listing_id', l.listing_id, 'dwelling_id', l.dwelling_id, 'agent', ag.name,
+                   'price', v.price, 'status', st.name, 'building', a.building,
+                   'first_seen', (SELECT min(created_at) FROM listing_snapshots s WHERE s.listing_id = l.listing_id)
+               ) AS summary
+        FROM listings l
+        LEFT JOIN v_listing_latest v ON v.listing_id = l.listing_id
+        LEFT JOIN agents ag          ON ag.id = l.agent_id
+        LEFT JOIN statuses st        ON st.id = v.status_id
+        LEFT JOIN addresses a        ON a.id = v.address_id
+        WHERE l.listing_id = m.listing_id_b
+    ) b_side
+    WHERE m.status = 'active'
+      AND m.match_basis <> 'MANUAL'
+      AND {where}
+    ORDER BY m.updated_at, m.listing_id_a, m.listing_id_b
+"""
+
+# FR-5.7, FR-5.8: matches found or raised after the house was added and
+# within the last $1 days, not yet in push_log.
+NEW_MATCH_EVENTS_SQL = _MATCH_EVENTS_SQL.format(where="""m.updated_at > w.added_at
+      AND m.updated_at > now() - make_interval(days => $1)
+      AND NOT EXISTS (
+          SELECT 1 FROM push_log pl
+          WHERE pl.event_key = 'match:' || m.listing_id_a || ':' || m.listing_id_b || ':' || m.confidence
+      )""")
+
+# The same rows for given event keys ($1, text[]), to rebuild an unsent push.
+MATCH_EVENTS_BY_KEY_SQL = _MATCH_EVENTS_SQL.format(
+    where="('match:' || m.listing_id_a || ':' || m.listing_id_b || ':' || m.confidence) = ANY($1::text[])")
+
 # FR-5.11, FR-5.13: the watch data the daily email shows on a card, for the
 # listings in $1 (text[]) that belong to a watched house.
 WATCHED_LISTINGS_SQL = """
@@ -123,6 +189,35 @@ WATCHED_LISTINGS_SQL = """
     LEFT JOIN v_dwelling_latest dv ON dv.dwelling_id = l.dwelling_id
     WHERE l.listing_id = ANY($1::text[])
 """
+
+# FR-1.6: when dwelling $2 (newer) is merged into $1 (older), its watch
+# moves to the survivor unless the survivor is already watched. An active
+# watch beats an inactive one. Run in order, inside the merge transaction.
+MERGE_WATCH_SQL = (
+    """DELETE FROM watchlist o
+       WHERE o.dwelling_id = $1 AND NOT o.active
+         AND EXISTS (SELECT 1 FROM watchlist n WHERE n.dwelling_id = $2 AND n.active)""",
+    """UPDATE watchlist SET dwelling_id = $1
+       WHERE dwelling_id = $2
+         AND NOT EXISTS (SELECT 1 FROM watchlist WHERE dwelling_id = $1)""",
+    "DELETE FROM watchlist WHERE dwelling_id = $2 AND dwelling_id <> $1",
+)
+
+# FR-1.7: after a rejected match splits dwelling $1, its watch follows the
+# listing it was added through. Run inside the split transaction, after
+# the listings have moved.
+SPLIT_WATCH_SQL = """
+    UPDATE watchlist w
+       SET dwelling_id = l.dwelling_id
+      FROM listings l
+     WHERE w.dwelling_id = $1
+       AND l.listing_id = w.added_via_listing_id
+       AND l.dwelling_id <> $1
+"""
+
+# FR-4.2: watched houses, whose listings are match candidates whatever
+# their age.
+WATCHED_DWELLINGS_SQL = "SELECT dwelling_id FROM watchlist WHERE active"
 
 # FR-1.9: deactivate an active watch once every listing of the house has
 # been off the market for WATCH_INACTIVE_AFTER_DAYS. A listing counts as
@@ -285,6 +380,10 @@ class WatchlistRepository:
                 )
         return HOT_CLEARED if until is None else HOT_SET
 
+    async def watched_dwelling_ids(self) -> List[int]:
+        async with self.pool.acquire() as conn:
+            return [r["dwelling_id"] for r in await conn.fetch(WATCHED_DWELLINGS_SQL)]
+
     async def active_count(self) -> int:
         async with self.pool.acquire() as conn:
             return await conn.fetchval("SELECT count(*) FROM watchlist WHERE active")
@@ -316,6 +415,20 @@ class WatchlistRepository:
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(SNAPSHOT_EVENTS_BY_ID_SQL, list(snapshot_ids))
         return [_event(row) for row in rows]
+
+    async def new_match_events(self, within_days: int) -> List[Dict]:
+        """Matches involving a watched house still to be pushed (FR-5.8),
+        once per event key even when both houses are watched."""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(NEW_MATCH_EVENTS_SQL, within_days)
+        return _match_events(rows)
+
+    async def match_events(self, event_keys: List[str]) -> List[Dict]:
+        if not event_keys:
+            return []
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(MATCH_EVENTS_BY_KEY_SQL, list(event_keys))
+        return _match_events(rows)
 
     async def waiting_listings(self) -> List[str]:
         """Listings of watched houses that are idle: marked for a scrape
@@ -369,3 +482,17 @@ def _event(row) -> Dict:
     event = dict(row)
     event["house_listings"] = _jsonb(event.get("house_listings")) or []
     return event
+
+
+def _match_events(rows) -> List[Dict]:
+    events, seen = [], set()
+    for row in rows:
+        event = dict(row)
+        if event["event_key"] in seen:
+            continue
+        seen.add(event["event_key"])
+        event["house_listings"] = _jsonb(event.get("house_listings")) or []
+        event["listing_a"] = _jsonb(event["listing_a"])
+        event["listing_b"] = _jsonb(event["listing_b"])
+        events.append(event)
+    return events

@@ -239,3 +239,60 @@ def _fit(message: str, limit: int = MAX_MESSAGE_BYTES) -> str:
     while lines and len(("\n".join(lines) + "\n…").encode("utf-8")) > limit:
         lines.pop()
     return "\n".join(lines) + "\n…"
+
+
+_BASIS_TEXT = {
+    "LOCATION": "same street, bedrooms and type, pins within about 35 m",
+    "ADDRESS": "same house number, street and postcode",
+    "PHOTO_HASH": "matching photos",
+    "PHOTO_EMBEDDING": "matching photos",
+}
+
+
+def _other_side(event: Dict[str, Any]) -> Dict[str, Any]:
+    """The listing a match brings to the watched house: the one outside
+    it, or, when both are in it (a merge), the one seen later."""
+    house_ids = {x.get("listing_id") for x in event.get("house_listings") or []}
+    a, b = event["listing_a"], event["listing_b"]
+    outside = [x for x in (a, b) if x["listing_id"] not in house_ids]
+    if len(outside) == 1:
+        return outside[0]
+    return max((a, b), key=lambda x: (str(x.get("first_seen") or ""), x["listing_id"]))
+
+
+def build_match_push(event: Dict[str, Any]) -> PushMessage:
+    """FR-5.8: a new match, possible or confirmed, involving a watched
+    house. event is a row of the match events query."""
+    other = _other_side(event)
+    possible = event["confidence"] == "POSSIBLE"
+    who = f"{other.get('agent') or 'agent not known'}, {format_price(other.get('price'))}"
+    change = f"possible second listing ({who})" if possible else f"another listing of the house ({who})"
+    title = f"Watchlist: {place_name(event)}, {change}"
+
+    lines = [
+        f"{'Possible match' if possible else 'Matched'}: {_BASIS_TEXT.get(event['match_basis'], event['match_basis'].lower())}",
+        f"Other listing: {other.get('agent') or 'agent not known'}, {format_price(other.get('price'))}, "
+        f"{status_label(other.get('status'))}",
+    ]
+    if event.get("reason"):
+        lines.append(f"Reason: {event['reason']}")
+    house = [x for x in event.get("house_listings") or [] if x.get("listing_id") != other["listing_id"]]
+    if house:
+        lines.append("Listings of the house:")
+        lines.extend(_listing_line(x) for x in house)
+    # The lowest live price across the house and the other listing.
+    other_live = {**other, "live": status_key(other.get("status")) != OFF_THE_MARKET}
+    lowest = lowest_live([*house, other_live])
+    if lowest is not None:
+        lines.append(f"Lowest live price: {format_price(lowest['price'])} ({_agent(lowest)})")
+    if possible:
+        a, b = event["listing_id_a"], event["listing_id_b"]
+        lines.append(f"Same house? manage_dwellings.py confirm {a} {b}, or reject {a} {b}")
+
+    return PushMessage(
+        title=title,
+        message=_fit("\n".join(lines)),
+        priority=PRIORITY_HOT if event.get("hot") else PRIORITY_DEFAULT,
+        tags=["house", "mag" if possible else "link"],
+        click=f"https://www.rightmove.co.uk/properties/{other['listing_id']}",
+    )

@@ -93,3 +93,15 @@ def test_parser_commands():
     assert parser.parse_args(["hot", "123456789", "off"]).until == "off"
     with pytest.raises(SystemExit):
         parser.parse_args(["delete", "123456789"])
+
+
+def test_manage_dwellings_parser():
+    import manage_dwellings
+    parser = manage_dwellings.build_parser()
+    args = parser.parse_args(["set", "94253073", "--number", "14", "--source", "viewing"])
+    assert (args.command, args.number, args.source) == ("set", "14", "VIEWING")
+    args = parser.parse_args(["confirm", "1", "2", "--force"])
+    assert (args.listing_id, args.other_listing_id, args.force) == ("1", "2", True)
+    assert parser.parse_args(["possible"]).command == "possible"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["set", "1", "--number", "14", "--source", "RUMOUR"])
