@@ -296,11 +296,48 @@ async def email_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
         raise
 
 
+async def _match_photos_after_images(listing_id: str, task_id: Optional[int]) -> Dict[str, Any]:
+    """FR-7.5: compare the listing's freshly stored photos with its
+    candidates' (db/photo_matching.py), then run the push step when a
+    match was stored, so a match with a watched house is pushed now rather
+    than after the next scrape (AC-4). Never raises: the images are stored
+    already, and the next image task of either listing compares again.
+    Does nothing until PHOTO_MATCHING_ON (db/repositories/photos.py)."""
+    from db.repositories.photos import PHOTO_MATCHING_ON
+    if not PHOTO_MATCHING_ON:
+        return {'skipped': 'photo_matching_off'}
+    try:
+        from db.photo_matching import match_photos
+        pool = await asyncpg.create_pool(**DB_CONFIG, min_size=1, max_size=2)
+        try:
+            found = await match_photos(pool, listing_id)
+        finally:
+            await pool.close()
+        stored = [m for m in found if m.stored]
+        result: Dict[str, Any] = {
+            'photo_matches': len(stored),
+            'merged': sum(1 for m in stored if m.dwelling_id is not None),
+        }
+        if stored:
+            result['push'] = await _push_after_scrape(task_id)
+        return result
+    except Exception as e:
+        logger.warning(
+            "Photo matching failed; the images are stored and the next image task compares again",
+            extra={"task_id": task_id, "listing_id": listing_id, "error": f"{type(e).__name__}: {e}"},
+            exc_info=True,
+        )
+        return {'error': f"{type(e).__name__}: {e}"}
+
+
 async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) -> Dict[str, Any]:
     """
     Handle image download tasks
 
     Replaces: workers.image_tasks.download_property_images
+
+    After the images are stored, the listing's photos are matched against
+    its candidates (FR-7.5); the result is under 'photos'.
 
     Args:
         payload: Task payload with 'listing_id' and 'image_urls' keys
@@ -344,6 +381,8 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
             },
         )
 
+        photos = await _match_photos_after_images(listing_id, task_id)
+
         # Trigger next task in chain if exists
         if task_id:
             from workers.scheduler import handle_task_completion
@@ -353,6 +392,8 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
             'status': 'success',
             'listing_id': listing_id,
             'images_saved': images_saved,
+            'images_hashed': result.get('images_hashed', 0) if isinstance(result, dict) else 0,
+            'photos': photos,
         }
 
     except Exception:

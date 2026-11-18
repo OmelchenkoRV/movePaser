@@ -501,6 +501,21 @@ class TestEmailHandler:
 # ---------------------------------------------------------------------------
 
 class TestImageHandler:
+    @pytest.fixture(autouse=True)
+    def no_photo_matching(self):
+        with patch("workers.task_handlers._match_photos_after_images",
+                   new_callable=AsyncMock, return_value={"photo_matches": 0, "merged": 0}) as matching:
+            self.matching = matching
+            yield
+
+    async def test_fr75_photo_matching_runs_after_the_images_are_stored(self):
+        with patch("workers.image_tasks.download_property_images",
+                   return_value={"images_saved": 3, "images_hashed": 2}):
+            result = await image_handler({"listing_id": "abc", "image_urls": ["u1", "u2", "u3"]}, task_id=5)
+
+        self.matching.assert_awaited_once_with("abc", 5)
+        assert result["images_hashed"] == 2 and result["photos"] == {"photo_matches": 0, "merged": 0}
+
     async def test_returns_success_status(self):
         with patch("workers.image_tasks.download_property_images",
                    return_value={"images_saved": 3}):
@@ -556,3 +571,54 @@ def test_nfr6_push_log_is_purged_after_90_days():
     step = next(s for s in _CLEANUP_STEPS if s[0] == "push_log")
     assert RETENTION["push_log_days"] == 90
     assert "DELETE FROM push_log" in step[2] and step[3] == (90,)
+
+
+# ---------------------------------------------------------------------------
+# Photo matching after the image task (FR-7.5)
+# ---------------------------------------------------------------------------
+
+
+class TestPhotoMatchingAfterImages:
+    @pytest.fixture
+    def pool(self):
+        pool = MagicMock()
+        pool.close = AsyncMock()
+        with patch("workers.task_handlers.asyncpg.create_pool", new_callable=AsyncMock, return_value=pool), \
+             patch("db.repositories.photos.PHOTO_MATCHING_ON", True):
+            yield pool
+
+    async def test_fr713_off_until_the_white_canvas_share_is_set(self):
+        from workers.task_handlers import _match_photos_after_images
+        with patch("db.repositories.photos.PHOTO_MATCHING_ON", False), \
+             patch("db.photo_matching.match_photos", new_callable=AsyncMock) as matching:
+            assert await _match_photos_after_images("100", None) == {"skipped": "photo_matching_off"}
+        matching.assert_not_awaited()
+
+    async def test_a_stored_match_is_pushed(self, pool):
+        from types import SimpleNamespace
+        from workers.task_handlers import _match_photos_after_images
+        found = [SimpleNamespace(stored=True, dwelling_id=7), SimpleNamespace(stored=False, dwelling_id=None)]
+        with patch("db.photo_matching.match_photos", new_callable=AsyncMock, return_value=found) as matching, \
+             patch("workers.task_handlers._push_after_scrape", new_callable=AsyncMock,
+                   return_value={"sent": 1}) as push:
+            result = await _match_photos_after_images("100", 9)
+
+        matching.assert_awaited_once_with(pool, "100")
+        push.assert_awaited_once_with(9)
+        assert result == {"photo_matches": 1, "merged": 1, "push": {"sent": 1}}
+        pool.close.assert_awaited_once()
+
+    async def test_no_match_no_push(self, pool):
+        from workers.task_handlers import _match_photos_after_images
+        with patch("db.photo_matching.match_photos", new_callable=AsyncMock, return_value=[]), \
+             patch("workers.task_handlers._push_after_scrape", new_callable=AsyncMock) as push:
+            result = await _match_photos_after_images("100", None)
+        push.assert_not_awaited()
+        assert result == {"photo_matches": 0, "merged": 0}
+
+    async def test_a_failure_never_fails_the_image_task(self, pool, caplog):
+        from workers.task_handlers import _match_photos_after_images
+        with patch("db.photo_matching.match_photos", new_callable=AsyncMock, side_effect=RuntimeError("db down")):
+            result = await _match_photos_after_images("100", None)
+        assert result == {"error": "RuntimeError: db down"}
+        assert any(r.getMessage().startswith("Photo matching failed") for r in caplog.records)

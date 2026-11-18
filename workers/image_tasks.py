@@ -2,6 +2,12 @@
 Image download and storage tasks for PostgreSQL worker system
 
 Replaced Celery tasks with regular functions for PostgreSQL task queue.
+
+Each stored photo is also fingerprinted from the same bytes (FR-7.1,
+FR-7.13): a 64-bit perceptual hash and its share of near-white pixels,
+kept in listing_image_hashes for photo matching. A photo that cannot be
+fingerprinted is still stored; a failure to save the fingerprints never
+fails the task.
 """
 import asyncio
 import io
@@ -11,6 +17,7 @@ import logging
 import asyncpg
 import httpx
 from db.config import DB_CONFIG
+from db.repositories.photos import store_hashes
 from workers.minio_config import get_minio_client, ensure_bucket_exists, MINIO_BUCKET
 
 
@@ -44,6 +51,7 @@ def download_property_images(listing_id: str, image_urls: list):
 
     # Download and upload each image
     minio_keys = []
+    hash_rows = []      # (object_key, phash, white_ratio)
 
     for idx, url in enumerate(image_urls):
         try:
@@ -77,6 +85,9 @@ def download_property_images(listing_id: str, image_urls: list):
             )
 
             minio_keys.append(object_key)
+            row = _fingerprint_row(listing_id, object_key, image_data)
+            if row is not None:
+                hash_rows.append(row)
             logger.info(
                 "Uploaded image to MinIO",
                 extra={
@@ -116,8 +127,8 @@ def download_property_images(listing_id: str, image_urls: list):
     if not minio_keys and image_urls:
         raise Exception(f"Failed to upload any images for property {listing_id}")
 
-    # Update database with MinIO keys
-    asyncio.run(update_property_images_in_db(listing_id, minio_keys))
+    # Update database with MinIO keys, then the photos' fingerprints
+    asyncio.run(_save_images(listing_id, minio_keys, hash_rows))
 
     logger.info(
         "Image batch complete",
@@ -132,8 +143,49 @@ def download_property_images(listing_id: str, image_urls: list):
         "listing_id": listing_id,
         "images_saved": len(minio_keys),
         "images_attempted": len(image_urls),
+        "images_hashed": len(hash_rows),
         "minio_keys": minio_keys
     }
+
+
+def _fingerprint_row(listing_id: str, object_key: str, image_data: bytes):
+    """(object_key, phash, white_ratio) for photo matching, or None when
+    the bytes cannot be read as an image."""
+    try:
+        from utils.photo_fingerprint import fingerprint
+        result = fingerprint(image_data)
+        return object_key, result.phash, result.white_ratio
+    except Exception:
+        logger.warning(
+            "Could not fingerprint image; it is left out of photo matching",
+            extra={"listing_id": listing_id, "object_key": object_key},
+            exc_info=True,
+        )
+        return None
+
+
+async def _save_images(listing_id: str, minio_keys: list, hash_rows: list):
+    """Store the keys on the latest snapshot, then replace the listing's
+    photo fingerprints (FR-7.1). Rows of keys not hashed now are removed:
+    keys are positional, so an old row may describe another picture."""
+    await update_property_images_in_db(listing_id, minio_keys)
+    conn = None
+    try:
+        conn = await asyncpg.connect(**DB_CONFIG)
+        stored, removed = await store_hashes(conn, listing_id, hash_rows)
+        logger.info(
+            "Stored photo fingerprints",
+            extra={"listing_id": listing_id, "hashes_stored": stored, "hashes_removed": removed},
+        )
+    except Exception:
+        logger.warning(
+            "Could not store photo fingerprints; photo matching skips this listing until its next image task",
+            extra={"listing_id": listing_id},
+            exc_info=True,
+        )
+    finally:
+        if conn:
+            await conn.close()
 
 
 async def update_property_images_in_db(listing_id: str, minio_keys: list):

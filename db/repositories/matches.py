@@ -4,10 +4,11 @@ listing_matches: one row per matched pair of listings, kept as evidence
 
 A row holds the pair in ID order (listing_id_a < listing_id_b), its
 confidence (MATCH or POSSIBLE), what it rests on (LOCATION, ADDRESS,
-MANUAL, and photos in a later phase) and whether it is active or was
-rejected by hand. Later evidence updates the same row: it can raise a
-POSSIBLE to a MATCH but never lowers a MATCH, and a rejected pair stays
-rejected until it is confirmed by hand.
+PHOTO_HASH or MANUAL), the number of matching photo pairs when photos
+were the basis, and whether it is active or was rejected by hand. Later
+evidence updates the same row: it can raise a POSSIBLE to a MATCH but
+never lowers a MATCH, a confirmation by hand keeps its MANUAL basis, and
+a rejected pair stays rejected until it is confirmed by hand.
 
 The features the matcher compares come from each listing's latest
 snapshot: bedrooms, property type, coordinates, size, and the street
@@ -92,20 +93,39 @@ ADDRESS_CANDIDATES_SQL = _FEATURES_SQL + """
       AND (upper(replace(d.paon, ' ', '')) = $4 OR a.building ~* $5)
 """ + _CANDIDATE_FILTER.format(days="$6", watched="$7")
 
+# FR-7.7: the wider candidates of photo matching: same bedrooms and type,
+# and the same address or a position inside a box around the listing.
+# The box is a prefilter; db/photo_matching.py checks the street and the
+# distance. $1 listing, $2 its dwelling, $3 bedrooms, $4 type, $5 address,
+# $6 latitude, $7 longitude, $8 half the box height and $9 half its width
+# in degrees, $10 days, $11 watched dwellings.
+WIDE_CANDIDATES_SQL = _FEATURES_SQL + """
+    WHERE l.listing_id <> $1
+      AND l.dwelling_id <> $2
+      AND v.bedrooms = $3
+      AND v.property_type_id = $4
+      AND (v.address_id = $5
+           OR (abs(v.latitude - $6::numeric) <= $8::numeric AND abs(v.longitude - $7::numeric) <= $9::numeric))
+""" + _CANDIDATE_FILTER.format(days="$10", watched="$11")
+
 # Insert a pair, or update it with new evidence. A MATCH is never lowered
-# to POSSIBLE, and a rejected pair is left alone: then no row comes back.
+# to POSSIBLE, a MANUAL basis is kept, and a rejected pair is left alone:
+# then no row comes back. $5 is the number of matching photo pairs, or
+# NULL when photos were not compared.
 _RECORD_SQL = """
-    INSERT INTO listing_matches (listing_id_a, listing_id_b, confidence, match_basis)
-    VALUES ($1, $2, $3, $4)
+    INSERT INTO listing_matches (listing_id_a, listing_id_b, confidence, match_basis, photo_matches)
+    VALUES ($1, $2, $3, $4, $5)
     ON CONFLICT (listing_id_a, listing_id_b) DO UPDATE
-       SET confidence  = CASE WHEN listing_matches.confidence = 'MATCH' THEN 'MATCH'
-                              ELSE EXCLUDED.confidence END,
-           match_basis = CASE WHEN listing_matches.confidence = 'MATCH' AND EXCLUDED.confidence <> 'MATCH'
-                              THEN listing_matches.match_basis ELSE EXCLUDED.match_basis END,
-           updated_at  = CASE WHEN listing_matches.confidence = 'MATCH' OR listing_matches.confidence = EXCLUDED.confidence
-                              THEN listing_matches.updated_at ELSE now() END
+       SET confidence    = CASE WHEN listing_matches.confidence = 'MATCH' THEN 'MATCH'
+                                ELSE EXCLUDED.confidence END,
+           match_basis   = CASE WHEN listing_matches.match_basis = 'MANUAL'
+                                  OR (listing_matches.confidence = 'MATCH' AND EXCLUDED.confidence <> 'MATCH')
+                                THEN listing_matches.match_basis ELSE EXCLUDED.match_basis END,
+           photo_matches = COALESCE(EXCLUDED.photo_matches, listing_matches.photo_matches),
+           updated_at    = CASE WHEN listing_matches.confidence = 'MATCH' OR listing_matches.confidence = EXCLUDED.confidence
+                                THEN listing_matches.updated_at ELSE now() END
      WHERE listing_matches.status = 'active'
-    RETURNING confidence, match_basis, status, (xmax = 0) AS inserted
+    RETURNING confidence, match_basis, status, photo_matches, (xmax = 0) AS inserted
 """
 
 # Possible matches still waiting for a decision, newest first, with what
@@ -168,6 +188,21 @@ class MatchRepository:
             )
         return [dict(r) for r in rows]
 
+    async def wide_candidates(self, target: Dict, watched: Sequence[int], lat_degrees: float,
+                              lon_degrees: float) -> List[Dict]:
+        """FR-7.7: candidates inside a box of the given half-size."""
+        if target["bedrooms"] is None or target["property_type_id"] is None:
+            return []
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                WIDE_CANDIDATES_SQL,
+                target["listing_id"], target["dwelling_id"], target["bedrooms"],
+                target["property_type_id"], target["address_id"],
+                target["latitude"], target["longitude"], lat_degrees, lon_degrees,
+                OFF_MARKET_CANDIDATE_DAYS, list(watched),
+            )
+        return [dict(r) for r in rows]
+
     async def address_candidates(
         self, target: Dict, postcode: str, house_number: str, number_regex: str, watched: Sequence[int],
     ) -> List[Dict]:
@@ -179,12 +214,13 @@ class MatchRepository:
             )
         return [dict(r) for r in rows]
 
-    async def record(self, listing_a: str, listing_b: str, confidence: str, basis: str) -> Optional[Dict]:
+    async def record(self, listing_a: str, listing_b: str, confidence: str, basis: str,
+                     photo_matches: Optional[int] = None) -> Optional[Dict]:
         """Store or update the evidence for a pair. None when the pair was
         rejected by hand and is left as it is."""
         a, b = ordered_pair(listing_a, listing_b)
         async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(_RECORD_SQL, a, b, confidence, basis)
+            row = await conn.fetchrow(_RECORD_SQL, a, b, confidence, basis, photo_matches)
         return dict(row) if row else None
 
     async def get(self, listing_a: str, listing_b: str) -> Optional[Dict]:

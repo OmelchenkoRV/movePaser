@@ -181,7 +181,7 @@ SNAPSHOT_EVENTS_BY_ID_SQL = _SNAPSHOT_EVENTS_SQL.format(where="s.id::text = ANY(
 # the rows.
 _MATCH_EVENTS_SQL = """
     SELECT 'match:' || m.listing_id_a || ':' || m.listing_id_b || ':' || m.confidence AS event_key,
-           m.listing_id_a, m.listing_id_b, m.confidence, m.match_basis, m.updated_at,
+           m.listing_id_a, m.listing_id_b, m.confidence, m.match_basis, m.photo_matches, m.updated_at,
            w.dwelling_id,
            w.reason,
            COALESCE(w.hot_until > now(), false) AS hot,

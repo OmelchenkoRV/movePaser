@@ -10,3 +10,7 @@ aiosmtplib==3.0.1
 alembic==1.13.1
 jinja2==3.1.3
 python-json-logger==2.0.7
+# Photo matching, tier 1 (phase 7): perceptual hashes. ImageHash brings
+# NumPy, SciPy and PyWavelets, about 100 MB installed (NFR-12).
+Pillow==10.4.0
+ImageHash==4.3.1

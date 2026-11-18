@@ -271,7 +271,7 @@ _BASIS_TEXT = {
 }
 
 
-def _other_side(event: Dict[str, Any]) -> Dict[str, Any]:
+def other_side(event: Dict[str, Any]) -> Dict[str, Any]:
     """The listing a match brings to the watched house: the one outside
     it, or, when both are in it (a merge), the one seen later."""
     house_ids = {x.get("listing_id") for x in event.get("house_listings") or []}
@@ -285,14 +285,17 @@ def _other_side(event: Dict[str, Any]) -> Dict[str, Any]:
 def build_match_push(event: Dict[str, Any]) -> PushMessage:
     """FR-5.8: a new match, possible or confirmed, involving a watched
     house. event is a row of the match events query."""
-    other = _other_side(event)
+    other = other_side(event)
     possible = event["confidence"] == "POSSIBLE"
     who = f"{other.get('agent') or 'agent not known'}, {format_price(other.get('price'))}"
     change = f"possible second listing ({who})" if possible else f"another listing of the house ({who})"
     title = f"Watchlist: {place_name(event)}, {change}"
 
+    basis = _BASIS_TEXT.get(event['match_basis'], event['match_basis'].lower())
+    if event['match_basis'] == "PHOTO_HASH" and event.get("photo_matches"):
+        basis = f"{event['photo_matches']} matching photos"
     lines = [
-        f"{'Possible match' if possible else 'Matched'}: {_BASIS_TEXT.get(event['match_basis'], event['match_basis'].lower())}",
+        f"{'Possible match' if possible else 'Matched'}: {basis}",
         f"Other listing: {other.get('agent') or 'agent not known'}, {format_price(other.get('price'))}, "
         f"{status_label(other.get('status'))}",
     ]

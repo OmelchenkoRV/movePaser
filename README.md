@@ -149,6 +149,8 @@ The daily email is unchanged in timing, and still includes pushed changes. Cards
 
 Every pair is one row in `listing_matches`. Confirming a pair stores a MANUAL match and merges; rejecting it marks the pair rejected, so it is never matched again, and splits a dwelling that holds both back into houses rebuilt from the remaining matches. The house number stays with the older dwelling and the watch with the listing it was added through. A house number at the start of an address is stored as the dwelling's PAON with source `LISTING`; numbers found later (a viewing, the photos, an EPC) are set by hand with their source. Fields follow Land Registry naming (PAON, SAON) for later lookups.
 
+**Matching by photos.** Agents describe one house differently, but they often reuse its photos. When the image task stores a photo it also stores a 64-bit perceptual hash (pHash) and the share of near-white pixels (`listing_image_hashes`). After the image task, `db/photo_matching.py` compares the listing's photos with those of its candidates only: the same bedrooms and type, and the same address or the same street with pins up to 200 m apart. Two photos match within 8 of 64 bits, each photo in one pair at most, and two listings match on 2 pairs. White-canvas images (floorplans, sketches, EPC charts, from a white share of 0.50) and hashes found in more than 5 houses (logos, placeholders) are left out. A photo match is stored as MATCH by PHOTO_HASH with the number of pairs and merges the two houses; with different known house numbers it is stored as POSSIBLE for review instead. A match with a watched house is pushed at once, as one push: the new listing's own "new listing" push is folded into it. The thresholds are in `db/repositories/photos.py`, with the switch `PHOTO_MATCHING_ON`: photos are hashed from the start, and matching after the image task starts once the white-canvas share has been checked against the plans the backfill finds (`manage_photos.py whitest`). Until then `manage_photos.py compare` and `match` work by hand.
+
 Relist, duplicate listing and possible match are derived from the dwelling and shown as badges on the email card of a new listing. A house that comes back after a completed sale (Sold STC, Under Offer or Reserved, then off the market at least 45 days later) is not called a relist. A match that involves a watched house, possible or confirmed, is pushed once, with the confirm and reject commands in the message.
 
 **Verdicts.** A verdict belongs to the house, not to one listing (`dwelling_verdicts`, Alembic `023`), and every listing of the house shows it through `v_listing_verdicts`, including a relist once it is matched to the house. The only verdict is REJECT: the daily email leaves the house's listings out, and a new listing that is only a possible match to a rejected house is still shown, with a note naming the rejected listing. A merge keeps the surviving house's verdict, or takes the other's when it has none; a rejected match leaves the verdict with the listing it was given on.
@@ -264,6 +266,11 @@ python manage_dwellings.py reject 123456789 987654321    # different houses: nev
 python manage_dwellings.py set 123456789 --number 14 --source VIEWING   # also --flat, --postcode, --notes
 python manage_dwellings.py verdict 123456789 REJECT --reason "next to the railway"   # leave the house out of the email
 python manage_dwellings.py verdict 123456789 --clear                     # or no option: show the verdict
+python manage_photos.py backfill                 # hash the photos already in MinIO (resumable)
+python manage_photos.py whitest --top 30 --save /tmp/whitest   # the whitest images, to set the white-canvas share
+python manage_photos.py compare 123456789 987654321   # two listings' photos side by side
+python manage_photos.py report                   # share of matched pairs that photos confirm
+python manage_photos.py match [--apply]          # photo matching over all hashed listings (dry run by default)
 ```
 
 At most 20 houses can be watched, and at most 10 can be in a hot window at once (`MAX_WATCHED_HOUSES` and `MAX_HOT_HOUSES` in `db/repositories/watchlist.py`).
@@ -311,6 +318,7 @@ movePaser/
 │   ├── init_test_db.py              # CI bootstrap: alembic stamp + upgrade + seed
 │   ├── seed_test_data.sql           # fixtures for email integration tests
 │   ├── matching.py                  # matcher: new listing vs candidates, merge on MATCH
+│   ├── photo_matching.py            # photo matching after the image task (pHash, tier 1)
 │   ├── repositories/                # agents, listings, dwellings (merge/split), matches,
 │   │                                # relations (relist/duplicate), verdicts, watchlist, push_log
 │   ├── create_properties_view.sql   # latest_properties_with_full_location, one row per house
