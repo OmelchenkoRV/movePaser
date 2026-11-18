@@ -313,7 +313,8 @@ async def check_property(
                 removed=False,
                 current_price=None,
                 current_status_text=None,
-                error=str(e),
+                # str() of a timeout is empty, so keep the exception type.
+                error=f"{type(e).__name__}: {e}" if str(e) else type(e).__name__,
             )
 
     removed = detect_removal(html)
@@ -462,6 +463,16 @@ async def decide_and_apply(
     pid = candidate["listing_id"]
 
     if signal.error is not None:
+        # Nothing is written, so last_checked_at stays old and the next
+        # audit picks the listing again. Warning so it shows in Grafana.
+        logger.warning(
+            "Light check failed; the listing is retried on the next audit",
+            extra={
+                "listing_id": pid,
+                "http_status": signal.http_status,
+                "error": signal.error,
+            },
+        )
         return "errors"
 
     if signal.removed:
