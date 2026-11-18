@@ -17,6 +17,7 @@ from typing import Dict, Any, Optional
 
 import asyncpg
 from db.config import DB_CONFIG
+from db.repositories.watchlist import DEACTIVATE_STALE_WATCHES_SQL, WATCH_INACTIVE_AFTER_DAYS
 
 
 logger = logging.getLogger(__name__)
@@ -377,6 +378,13 @@ _CLEANUP_STEPS = [
         """DELETE FROM user_notifications
             WHERE sent_at < now() - make_interval(days => $1)""",
         (RETENTION['user_notifications_days'],),
+    ),
+    (
+        # FR-1.9: watches whose every listing has been off the market for
+        # 90 days. The SQL lives in the watchlist repository (NFR-15).
+        'stale_watches', 'watchlist (deactivate stale)',
+        DEACTIVATE_STALE_WATCHES_SQL,
+        (WATCH_INACTIVE_AFTER_DAYS,),
     ),
     (
         # Heaviest grower: full HTML body per notification batch.

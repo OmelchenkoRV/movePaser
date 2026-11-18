@@ -28,6 +28,20 @@ class ListingRepository:
     def __init__(self, pool: asyncpg.Pool):
         self.pool = pool
 
+    async def ensure_listing_state(self, listing_id: str, url: str) -> bool:
+        """Queue a never-scraped listing for its first full scrape (FR-1.5):
+        insert it into listing_state as idle with its URL. Returns False if
+        it was already there."""
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                """INSERT INTO listing_state (listing_id, url, scrape_status)
+                   VALUES ($1, $2, 'idle')
+                   ON CONFLICT (listing_id) DO NOTHING""",
+                listing_id,
+                url,
+            )
+        return result.endswith(" 1")
+
     async def record_live_scrape(self, listing_id: str, agent_id: Optional[int]) -> str:
         """Make sure a live-scraped listing has its row and dwelling, and
         points to its agent.
