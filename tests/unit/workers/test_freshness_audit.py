@@ -376,6 +376,20 @@ class TestDecideAndApply:
         assert outcome == "errors"
         conn.execute.assert_not_called()
 
+    async def test_error_is_logged_as_warning_with_listing_and_reason(self, caplog):
+        conn = _capture_conn()
+        signal = _signal(http_status=503, error="HTTP 503")
+
+        with caplog.at_level(logging.WARNING, logger="workers.freshness_audit"):
+            await decide_and_apply(conn, _candidate(), signal)
+
+        records = [r for r in caplog.records if "Light check failed" in r.getMessage()]
+        assert len(records) == 1
+        assert records[0].levelno == logging.WARNING
+        assert records[0].listing_id == "P1"
+        assert records[0].http_status == 503
+        assert records[0].error == "HTTP 503"
+
     async def test_removal_signal_marks_idle(self):
         conn = _capture_conn()
         signal = _signal(removed=True)
@@ -643,6 +657,27 @@ class TestCheckPropertyHttp:
             350000, "SOLD_STC", 1234,
         )
         assert outcome == "re_queued_drift"
+
+    async def test_timeout_error_names_the_exception(self):
+        """str() of asyncio.TimeoutError is empty; the error must still say
+        what happened."""
+        session = MagicMock()
+        session.get = MagicMock(side_effect=asyncio.TimeoutError())
+
+        signal = await check_property(session, "P1", asyncio.Semaphore(1))
+
+        assert signal.error == "TimeoutError"
+        assert signal.http_status is None
+        assert signal.removed is False
+
+    async def test_client_error_keeps_type_and_message(self):
+        import aiohttp
+        session = MagicMock()
+        session.get = MagicMock(side_effect=aiohttp.ClientConnectionError("reset by peer"))
+
+        signal = await check_property(session, "P1", asyncio.Semaphore(1))
+
+        assert signal.error == "ClientConnectionError: reset by peer"
 
     async def test_500_returns_error_signal_not_treated_as_removed(self):
         """5xx is a transient/server error: don't act on it, don't queue
