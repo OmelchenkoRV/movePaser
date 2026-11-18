@@ -1,16 +1,18 @@
 """
-Listings and their dwellings: FR-4.1, FR-8.2 and FR-9.4.
+Listings and their dwellings: FR-4.1, FR-8.2, FR-9.4 and FR-9.6.
 
 A listing is one agent's advert and a dwelling is the house. A listing
 gets its listings row and its own new dwelling at its first live scrape,
 and from then on each full scrape keeps its agent up to date. Rows that
 revision 021 created for older listings carry pre_agent_capture and get
-their agent from the first full scrape that reads one.
+their agent from the first full scrape or light check that reads one.
 """
 import logging
 from typing import Optional
 
 import asyncpg
+
+from db.repositories.agents import AgentRepository
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +22,7 @@ CREATED = "created"            # new listings row and dwelling
 AGENT_SET = "agent_set"        # existing row, agent filled or changed
 UNCHANGED = "unchanged"        # existing row, agent already right
 NO_AGENT = "no_agent"          # new listing but no agent on the page: nothing written
+NO_ROW = "no_row"              # record_checked_agent(): listing has no listings row
 
 
 class ListingRepository:
@@ -121,3 +124,47 @@ class ListingRepository:
             extra={"listing_id": listing_id, "dwelling_id": dwelling_id, "agent_id": agent_id},
         )
         return CREATED
+
+    async def record_checked_agent(
+        self, listing_id: str, branch_id: str, branch_name: Optional[str],
+    ) -> str:
+        """FR-9.6: give an existing listing the agent that a light check
+        read from the page it already fetched (the freshness audit and the
+        watchlist check), so live listings get their agent without a
+        re-scrape.
+
+        Only existing listings rows are touched: a listing without one gets
+        its row and dwelling at its next full scrape (FR-9.4). Returns
+        AGENT_SET, UNCHANGED (the row already points to this branch) or
+        NO_ROW. The common case is one read and no write.
+        """
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT l.agent_id, a.rightmove_branch_id
+                   FROM listings l
+                   LEFT JOIN agents a ON a.id = l.agent_id
+                   WHERE l.listing_id = $1""",
+                listing_id,
+            )
+        if row is None:
+            return NO_ROW
+        if row["rightmove_branch_id"] == branch_id:
+            return UNCHANGED
+
+        agent_id = await AgentRepository(self.pool).get_or_create(branch_id, branch_name)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE listings SET agent_id = $2 WHERE listing_id = $1",
+                listing_id,
+                agent_id,
+            )
+        logger.info(
+            "Listing agent recorded",
+            extra={
+                "listing_id": listing_id,
+                "agent_id": agent_id,
+                "previous_agent_id": row["agent_id"],
+                "source": "light_check",
+            },
+        )
+        return AGENT_SET

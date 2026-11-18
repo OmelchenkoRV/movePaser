@@ -23,6 +23,9 @@ Usage:
 A listing that has never been scraped gets one light fetch to read its
 agent; it is then queued for its first full scrape. If that fetch fails,
 or the listing has been removed, the add is refused.
+
+At most 20 houses are watched and at most 10 are in a hot window at once
+(MAX_WATCHED_HOUSES and MAX_HOT_HOUSES in db/repositories/watchlist.py).
 """
 import argparse
 import asyncio
@@ -41,7 +44,8 @@ from db.repositories.agents import AgentRepository
 from db.repositories.dwellings import DwellingRepository
 from db.repositories.listings import ListingRepository
 from db.repositories.watchlist import (
-    ADDED, HOT_CHECK_EVERY, REACTIVATED, WatchlistRepository,
+    ADDED, HOT_CHECK_EVERY, LIMIT_REACHED, MAX_HOT_HOUSES, MAX_WATCHED_HOUSES,
+    NOT_WATCHED, REACTIVATED, WatchlistRepository,
 )
 
 LONDON = ZoneInfo("Europe/London")
@@ -50,6 +54,12 @@ PROPERTY_URL = "https://www.rightmove.co.uk/properties/{}"
 
 _DURATION = re.compile(
     r"^\s*(\d+)\s*(m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\s*$", re.IGNORECASE
+)
+
+
+_HOUSE_LIMIT = (
+    f"Refused: {MAX_WATCHED_HOUSES} houses are already watched, the most allowed. "
+    "Stop watching one with `rm <listing_id>` first."
 )
 
 
@@ -172,11 +182,18 @@ async def add_watch(
 ) -> int:
     dwelling = await DwellingRepository(pool).for_listing(listing_id)
     if dwelling is None:
+        # A new listing means a new house, so refuse before the fetch.
+        if await WatchlistRepository(pool).active_count() >= MAX_WATCHED_HOUSES:
+            print(_HOUSE_LIMIT)
+            return 1
         dwelling = await _first_sight(pool, listing_id, fetch)
         if dwelling is None:
             return 1
 
     outcome = await WatchlistRepository(pool).add(dwelling["id"], listing_id, reason, every)
+    if outcome == LIMIT_REACHED:
+        print(_HOUSE_LIMIT)
+        return 1
     watch = await WatchlistRepository(pool).get(dwelling["id"])
     house = f"house {dwelling['id']} ({fmt_address(dwelling)})"
     every_text = f"checked every {fmt_interval(watch['check_every'])}"
@@ -200,8 +217,15 @@ async def remove_watch(pool, listing_id: str) -> int:
 
 async def set_hot(pool, listing_id: str, until: Optional[datetime]) -> int:
     dwelling = await DwellingRepository(pool).for_listing(listing_id)
-    if dwelling is None or not await WatchlistRepository(pool).set_hot_until(dwelling["id"], until):
+    outcome = NOT_WATCHED
+    if dwelling is not None:
+        outcome = await WatchlistRepository(pool).set_hot_until(dwelling["id"], until)
+    if outcome == NOT_WATCHED:
         print(f"Listing {listing_id} is not part of a watched house.")
+        return 1
+    if outcome == LIMIT_REACHED:
+        print(f"Refused: {MAX_HOT_HOUSES} houses are already in a hot window, the most allowed. "
+              "Clear one with `hot <listing_id> off` first.")
         return 1
     if until is None:
         print(f"House {dwelling['id']} is back on its own interval.")

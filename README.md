@@ -22,6 +22,7 @@ The system scrapes configurable Rightmove search URLs, normalises property data 
 - **Per-property watchdog with restart** — every detail-page scrape is wrapped in an `asyncio.wait_for(..., 120s)`. On timeout, the property is marked failed, the Playwright browser is restarted (the tab is poisoned), and the loop continues with the next property — silent Playwright hangs can't take the whole batch down.
 - **Nightly database housekeeping** — a `cleanup` task type runs at 03:00 against a retention policy in code (`workers/task_handlers.py::RETENTION`). Walks `task_queue`, `listing_scrapes`, `processed_events`, `user_notifications`, and `email_batches`; each step runs in its own transaction so one failure doesn't roll back the rest.
 - **Daily freshness audit** — a lightweight HTTP-only `freshness_audit` task runs at 08:00, walks the 250 oldest `completed` properties (skipping already off-the-market ones), parses Rightmove's SSR `__PAGE_MODEL`, and re-queues for Phase 2 anything showing a removal banner or price/status drift vs the latest snapshot. Closes the gap where Phase 1's card-hash check stops seeing a property once it leaves the searchable pages — without this, removed and sold-STC properties stayed frozen at their last-known-good snapshot forever.
+- **Watchlist check** — a `watchlist_check` task runs every 15 minutes and checks each listing of every watched house with the same plain HTTP request as the freshness audit: a watched house every 8 hours by default, hourly in a hot window, and its off-the-market listings once a day. Requests go one at a time with a random pause of up to 2 minutes between them, only from 07:00 to 21:00 London time, never within 30 minutes of the daily scrape or while any scraper task is running, and at most 300 a day. Anything that changed (price, status, removal, or an off-the-market listing back on sale) gets one targeted scrape at high priority, so the change is confirmed with the full scraper in minutes.
 - **Alembic-only schema** — a single consolidated baseline (`alembic/versions/012`) creates the entire current schema idempotently. The old `init_schema()` Python method (~395 lines of CREATE statements) and 16 standalone `db/migrate_*.sql` files were deleted; the dual source of truth caused repeated drift bugs (CREATE INDEX on a table the DB had dropped, etc.). Fresh databases run `alembic stamp 011 && alembic upgrade head`; production runs `alembic upgrade head` on every deploy. One place to look, one place to edit.
 
 ---
@@ -109,6 +110,15 @@ scrape_hash = compute_scrape_hash_from_card(price, status)
 await enqueue_task('scraper', {'listing_ids': ['123456789']})
 ```
 
+**Watchlist check.** `workers/watchlist.py` runs every 15 minutes (schedule row `watchlist_check_15m`, Alembic `022`). Each run:
+
+1. Does nothing, and sends no request, outside 07:00 to 21:00 London time, from 30 minutes before the daily scrape's start until 30 minutes after it, while any scraper task is pending or claimed, or once 300 requests have been made today (counted from the run results in `processed_events`). These gates are checked again before every request, so a long run stops cleanly.
+2. Picks the due listings of the watched houses: completed listings whose last check is older than the house's interval (8 hours by default, 1 hour in a hot window), and off-the-market listings once a day.
+3. Checks them one at a time with `check_property()`, pausing up to 2 minutes between requests. No change refreshes `last_checked_at` only. A page with neither price nor status counts as an error, not as unchanged, so a change in Rightmove's page format cannot quietly silence the watchlist. An off-the-market listing whose page is live again is marked for a scrape. HTTP 403 or 429 stops the run. Each check also stores the listing's agent from the page it read.
+4. Enqueues one targeted scrape (priority 10) for every listing that changed, plus any listing of a watched house already waiting idle (for example one the freshness audit marked, or one just added with `manage_watchlist.py`).
+
+The interval schedule is not enqueued again while its previous run is pending or claimed. The settings (hours, margins, pause, cap, run length) can be overridden in the schedule row's `task_payload`; see `CheckSettings.from_payload()`. Grafana shows one `Watchlist check complete` or `Watchlist check skipped` line per run, with the counters or the reason.
+
 ### 3. Immutable snapshot history
 
 The `listing_snapshots` table never UPDATEs listing data — every meaningful change is a new row. `has_changes(listing_id, new_data)` in `db/database.py` compares against the latest row on the tracked fields:
@@ -158,7 +168,7 @@ Every `await page.query_selector` / `await page.evaluate` inside the parser sat 
 
 The two-phase pipeline only re-scrapes a property when Phase 1 sees its search-result card with a changed hash. Once a listing falls off the searchable pages (removed, sold-and-delisted, search sort pushes it out), it's frozen at its last snapshot indefinitely — a SQL audit found 666 stale-but-marked-active properties.
 
-`workers/freshness_audit.py` runs daily at 08:00, walks the 250 oldest `completed` properties (excluding already-OFF-THE-MARKET — terminal state, never legitimately reverts), fetches each over plain HTTP with a browser UA, and re-queues for Phase 2 anything showing a removal banner (BEM `propertyUnpublished*` selector OR strong phrase) or price/status drift vs the latest stored snapshot. No Playwright = ~30 seconds for the batch. Price, sale status and agent come from the packed `window.__PAGE_MODEL` data in the raw page (`prices.primaryPrice`; status from the `SOLD_STC` / `UNDER_OFFER` / `RESERVED` tags that match a name in `statuses`, no matching tag = available; `customer.branchId`). Pages that load but give neither price nor status are counted as `unreadable` in the run summary, and a warning is logged when most pages are unreadable, which means the page format changed. A check that fails outright (timeout, connection error, HTTP 5xx) is logged as a warning with the listing ID and the reason, and the listing is tried again on the next run.
+`workers/freshness_audit.py` runs daily at 08:00, walks the 250 oldest `completed` properties (excluding already-OFF-THE-MARKET — terminal state, never legitimately reverts), fetches each over plain HTTP with a browser UA, and re-queues for Phase 2 anything showing a removal banner (BEM `propertyUnpublished*` selector OR strong phrase) or price/status drift vs the latest stored snapshot. No Playwright = ~30 seconds for the batch. Price, sale status and agent come from the packed `window.__PAGE_MODEL` data in the raw page (`prices.primaryPrice`; status from the `SOLD_STC` / `UNDER_OFFER` / `RESERVED` tags that match a name in `statuses`, no matching tag = available; `customer.branchId`). Pages that load but give neither price nor status are counted as `unreadable` in the run summary, and a warning is logged when most pages are unreadable, which means the page format changed. A check that fails outright (timeout, connection error, HTTP 5xx) is logged as a warning with the listing ID and the reason, and the listing is tried again on the next run. The agent read from a live page is stored for listings that lack it, so older listings get their agent without a re-scrape; the run summary counts these as `agents_recorded`.
 
 When the scraper writes a removed snapshot it now *inherits* display fields (price, bedrooms, address, description, coordinates) from the previous good snapshot via `get_latest_snapshot()` and `data['address_id'] = latest['address_id']` — without inheritance the email card rendered "Price not available / Location not available / Unknown type". `insert_property()` short-circuits the address-resolution ladder when a pre-resolved `address_id` is passed.
 
@@ -213,6 +223,8 @@ python manage_watchlist.py list            # watched houses with their listings,
 python manage_watchlist.py rm 123456789    # stop watching (the entry is kept)
 ```
 
+At most 20 houses can be watched, and at most 10 can be in a hot window at once (`MAX_WATCHED_HOUSES` and `MAX_HOT_HOUSES` in `db/repositories/watchlist.py`).
+
 ---
 
 ## Project Structure
@@ -266,12 +278,14 @@ movePaser/
 │                                    # watchlist, matches, image hashes,
 │                                    # push log, v_dwelling_latest; one
 │                                    # dwelling per existing listing
+│                                    # 022 = watchlist_check every 15 min
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner
 │   ├── scheduler.py                 # in-DB cron
-│   ├── task_handlers.py             # scraper/geocoding/email/image/cleanup/freshness_audit dispatch
+│   ├── task_handlers.py             # scraper/geocoding/email/image/cleanup/freshness_audit/watchlist_check dispatch
 │   ├── freshness_audit.py           # HTTP-only daily check for stale completed properties
+│   ├── watchlist.py                 # 15-minute light check of watched houses
 │   ├── email/
 │   │   ├── models.py                # Badge enum + summarize_badges()
 │   │   ├── notification_service.py  # subject + recipients
