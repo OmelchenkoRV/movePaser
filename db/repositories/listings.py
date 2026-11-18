@@ -13,9 +13,23 @@ from typing import Optional
 import asyncpg
 
 from db.repositories.agents import AgentRepository
+from utils.address_parts import split_house_number
 
 logger = logging.getLogger(__name__)
 
+
+# The street text and postcode of a listing's latest address ($1). The
+# postcode is known only when the address points at a postcode place.
+LATEST_ADDRESS_SQL = """
+    SELECT a.building,
+           CASE WHEN pl.place_type = 'postcode' THEN pl.name END AS postcode
+    FROM listing_snapshots s
+    JOIN addresses a    ON a.id = s.address_id
+    LEFT JOIN places pl ON pl.id = a.place_id
+    WHERE s.listing_id = $1
+    ORDER BY s.created_at DESC
+    LIMIT 1
+"""
 
 # Outcomes of record_live_scrape().
 CREATED = "created"            # new listings row and dwelling
@@ -53,7 +67,8 @@ class ListingRepository:
         without one (agent_required, FR-9.5), so without an agent nothing is
         written and the next scrape tries again. The new dwelling takes the
         street and postcode of the listing's latest address, as the
-        revision 021 backfill does.
+        revision 021 backfill does; a house number at the start of the
+        street text becomes its PAON, with source LISTING (FR-8.6).
         """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
@@ -93,24 +108,15 @@ class ListingRepository:
                     )
                     return NO_AGENT
 
+                address = await conn.fetchrow(LATEST_ADDRESS_SQL, listing_id)
+                paon, street = split_house_number(address["building"] if address else None)
                 dwelling_id = await conn.fetchval(
-                    """
-                    INSERT INTO dwellings (street, postcode)
-                    SELECT NULLIF(btrim(a.building), ''),
-                           CASE WHEN pl.place_type = 'postcode' THEN pl.name END
-                    FROM (SELECT 1) AS one
-                    LEFT JOIN LATERAL (
-                        SELECT s.address_id
-                        FROM listing_snapshots s
-                        WHERE s.listing_id = $1 AND s.address_id IS NOT NULL
-                        ORDER BY s.created_at DESC
-                        LIMIT 1
-                    ) latest ON true
-                    LEFT JOIN addresses a ON a.id = latest.address_id
-                    LEFT JOIN places pl   ON pl.id = a.place_id
-                    RETURNING id
-                    """,
-                    listing_id,
+                    """INSERT INTO dwellings (paon, street, postcode, address_source)
+                       VALUES ($1, $2, $3, CASE WHEN $1::text IS NOT NULL THEN 'LISTING' END)
+                       RETURNING id""",
+                    paon,
+                    street,
+                    address["postcode"] if address else None,
                 )
                 await conn.execute(
                     """INSERT INTO listings (listing_id, dwelling_id, agent_id)

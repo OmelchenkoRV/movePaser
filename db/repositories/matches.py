@@ -1,0 +1,211 @@
+"""
+listing_matches: one row per matched pair of listings, kept as evidence
+(FR-4.5, FR-4.6).
+
+A row holds the pair in ID order (listing_id_a < listing_id_b), its
+confidence (MATCH or POSSIBLE), what it rests on (LOCATION, ADDRESS,
+MANUAL, and photos in a later phase) and whether it is active or was
+rejected by hand. Later evidence updates the same row: it can raise a
+POSSIBLE to a MATCH but never lowers a MATCH, and a rejected pair stays
+rejected until it is confirmed by hand.
+
+The features the matcher compares come from each listing's latest
+snapshot: bedrooms, property type, coordinates, size, and the street
+text and postcode of its address.
+"""
+import logging
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import asyncpg
+
+logger = logging.getLogger(__name__)
+
+MATCH = "MATCH"
+POSSIBLE = "POSSIBLE"
+
+# Candidates off the market longer than this are no longer compared,
+# unless their house is watched (FR-4.2).
+OFF_MARKET_CANDIDATE_DAYS = 90
+
+# Position tolerance for a location match (FR-4.3), in degrees: about
+# 33 m north-south and 35 m east-west at Reading's latitude.
+LATITUDE_TOLERANCE = 0.0003
+LONGITUDE_TOLERANCE = 0.0005
+
+_FEATURES_SQL = """
+    SELECT l.listing_id,
+           l.dwelling_id,
+           l.agent_id,
+           v.bedrooms,
+           v.property_type_id,
+           v.latitude,
+           v.longitude,
+           v.size,
+           v.address_id,
+           v.created_at            AS latest_at,
+           a.building,
+           CASE WHEN pl.place_type = 'postcode' THEN pl.name END AS address_postcode,
+           st.name                 AS status,
+           d.paon,
+           d.postcode              AS dwelling_postcode,
+           d.created_at            AS dwelling_created_at
+    FROM listings l
+    JOIN dwellings d          ON d.id = l.dwelling_id
+    JOIN v_listing_latest v   ON v.listing_id = l.listing_id
+    LEFT JOIN statuses st     ON st.id = v.status_id
+    LEFT JOIN addresses a     ON a.id = v.address_id
+    LEFT JOIN places pl       ON pl.id = a.place_id
+"""
+
+# A candidate is live, went off the market within $days, or belongs to a
+# watched house ($watched, bigint[]) whatever its age (FR-4.2).
+_CANDIDATE_FILTER = """
+      AND d.merged_into IS NULL
+      AND (UPPER(COALESCE(st.name, '')) <> 'OFF THE MARKET'
+           OR v.created_at > now() - make_interval(days => {days})
+           OR l.dwelling_id = ANY({watched}::bigint[]))
+"""
+
+LISTING_FEATURES_SQL = _FEATURES_SQL + " WHERE l.listing_id = $1"
+
+# Same bedrooms and type, and the same address or a close position.
+# $1 listing, $2 its dwelling, $3 bedrooms, $4 type, $5 address,
+# $6 latitude, $7 longitude, $8 days, $9 watched dwellings.
+LOCATION_CANDIDATES_SQL = _FEATURES_SQL + """
+    WHERE l.listing_id <> $1
+      AND l.dwelling_id <> $2
+      AND v.bedrooms = $3
+      AND v.property_type_id = $4
+      AND (v.address_id = $5
+           OR (abs(v.latitude - $6::numeric) < {lat} AND abs(v.longitude - $7::numeric) < {lon}))
+""".format(lat=LATITUDE_TOLERANCE, lon=LONGITUDE_TOLERANCE) + _CANDIDATE_FILTER.format(days="$8", watched="$9")
+
+# Same postcode, and the same house number on the dwelling or at the start
+# of the street text. $1 listing, $2 its dwelling, $3 postcode (no
+# spaces, upper case), $4 house number (normalised), $5 a regex for the
+# number at the start of the street text, $6 days, $7 watched dwellings.
+ADDRESS_CANDIDATES_SQL = _FEATURES_SQL + """
+    WHERE l.listing_id <> $1
+      AND l.dwelling_id <> $2
+      AND (upper(replace(d.postcode, ' ', '')) = $3
+           OR (pl.place_type = 'postcode' AND upper(replace(pl.name, ' ', '')) = $3))
+      AND (upper(replace(d.paon, ' ', '')) = $4 OR a.building ~* $5)
+""" + _CANDIDATE_FILTER.format(days="$6", watched="$7")
+
+# Insert a pair, or update it with new evidence. A MATCH is never lowered
+# to POSSIBLE, and a rejected pair is left alone: then no row comes back.
+_RECORD_SQL = """
+    INSERT INTO listing_matches (listing_id_a, listing_id_b, confidence, match_basis)
+    VALUES ($1, $2, $3, $4)
+    ON CONFLICT (listing_id_a, listing_id_b) DO UPDATE
+       SET confidence  = CASE WHEN listing_matches.confidence = 'MATCH' THEN 'MATCH'
+                              ELSE EXCLUDED.confidence END,
+           match_basis = CASE WHEN listing_matches.confidence = 'MATCH' AND EXCLUDED.confidence <> 'MATCH'
+                              THEN listing_matches.match_basis ELSE EXCLUDED.match_basis END,
+           updated_at  = CASE WHEN listing_matches.confidence = 'MATCH' OR listing_matches.confidence = EXCLUDED.confidence
+                              THEN listing_matches.updated_at ELSE now() END
+     WHERE listing_matches.status = 'active'
+    RETURNING confidence, match_basis, status, (xmax = 0) AS inserted
+"""
+
+# Possible matches still waiting for a decision, newest first, with what
+# a person needs to judge them.
+POSSIBLE_MATCHES_SQL = """
+    SELECT m.listing_id_a, m.listing_id_b, m.match_basis, m.detected_at,
+           a_side.summary AS a, b_side.summary AS b
+    FROM listing_matches m
+    CROSS JOIN LATERAL (
+        SELECT jsonb_build_object(
+                   'dwelling_id', l.dwelling_id, 'agent', ag.name, 'price', v.price,
+                   'status', st.name, 'bedrooms', v.bedrooms, 'building', a.building) AS summary
+        FROM listings l
+        JOIN v_listing_latest v ON v.listing_id = l.listing_id
+        LEFT JOIN agents ag     ON ag.id = l.agent_id
+        LEFT JOIN statuses st   ON st.id = v.status_id
+        LEFT JOIN addresses a   ON a.id = v.address_id
+        WHERE l.listing_id = m.listing_id_a
+    ) a_side
+    CROSS JOIN LATERAL (
+        SELECT jsonb_build_object(
+                   'dwelling_id', l.dwelling_id, 'agent', ag.name, 'price', v.price,
+                   'status', st.name, 'bedrooms', v.bedrooms, 'building', a.building) AS summary
+        FROM listings l
+        JOIN v_listing_latest v ON v.listing_id = l.listing_id
+        LEFT JOIN agents ag     ON ag.id = l.agent_id
+        LEFT JOIN statuses st   ON st.id = v.status_id
+        LEFT JOIN addresses a   ON a.id = v.address_id
+        WHERE l.listing_id = m.listing_id_b
+    ) b_side
+    WHERE m.status = 'active' AND m.confidence = 'POSSIBLE'
+    ORDER BY m.detected_at DESC
+"""
+
+
+def ordered_pair(listing_a: str, listing_b: str) -> Tuple[str, str]:
+    """The pair as stored: listing_id_a < listing_id_b."""
+    return (listing_a, listing_b) if listing_a < listing_b else (listing_b, listing_a)
+
+
+class MatchRepository:
+    def __init__(self, pool: asyncpg.Pool):
+        self.pool = pool
+
+    async def features(self, listing_id: str) -> Optional[Dict]:
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(LISTING_FEATURES_SQL, listing_id)
+        return dict(row) if row else None
+
+    async def location_candidates(self, target: Dict, watched: Sequence[int]) -> List[Dict]:
+        if target["bedrooms"] is None or target["property_type_id"] is None:
+            return []
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                LOCATION_CANDIDATES_SQL,
+                target["listing_id"], target["dwelling_id"], target["bedrooms"],
+                target["property_type_id"], target["address_id"],
+                target["latitude"], target["longitude"],
+                OFF_MARKET_CANDIDATE_DAYS, list(watched),
+            )
+        return [dict(r) for r in rows]
+
+    async def address_candidates(
+        self, target: Dict, postcode: str, house_number: str, number_regex: str, watched: Sequence[int],
+    ) -> List[Dict]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                ADDRESS_CANDIDATES_SQL,
+                target["listing_id"], target["dwelling_id"], postcode, house_number, number_regex,
+                OFF_MARKET_CANDIDATE_DAYS, list(watched),
+            )
+        return [dict(r) for r in rows]
+
+    async def record(self, listing_a: str, listing_b: str, confidence: str, basis: str) -> Optional[Dict]:
+        """Store or update the evidence for a pair. None when the pair was
+        rejected by hand and is left as it is."""
+        a, b = ordered_pair(listing_a, listing_b)
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(_RECORD_SQL, a, b, confidence, basis)
+        return dict(row) if row else None
+
+    async def get(self, listing_a: str, listing_b: str) -> Optional[Dict]:
+        a, b = ordered_pair(listing_a, listing_b)
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM listing_matches WHERE listing_id_a = $1 AND listing_id_b = $2", a, b)
+        return dict(row) if row else None
+
+    async def for_listings(self, listing_ids: Sequence[str]) -> List[Dict]:
+        """Every match, active or rejected, that involves these listings."""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT * FROM listing_matches
+                   WHERE listing_id_a = ANY($1::text[]) OR listing_id_b = ANY($1::text[])
+                   ORDER BY detected_at""",
+                list(listing_ids),
+            )
+        return [dict(r) for r in rows]
+
+    async def possible(self) -> List[Dict]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(POSSIBLE_MATCHES_SQL)
+        return [dict(r) for r in rows]

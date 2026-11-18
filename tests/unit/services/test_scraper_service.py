@@ -613,3 +613,39 @@ class TestHandleRemovedPropertyInheritance:
         assert 'address_id' not in data
         # Falls back to the placeholder so the card has *something*
         assert data.get('description') == 'Property off the market'
+
+
+class TestRecordListingRunsTheMatcher:
+    """FR-4.2: the matcher runs for a listing that just got its row, and a
+    matcher failure never fails the scrape."""
+
+    @pytest.fixture
+    def service(self):
+        from unittest.mock import MagicMock
+        db = MagicMock()
+        db.record_live_listing = AsyncMock(return_value="created")
+        db.match_new_listing = AsyncMock(return_value=[])
+        return ScraperService(search_page=MagicMock(), detail_page=MagicMock(), db=db,
+                              state_service=MagicMock(), scrapes_service=MagicMock())
+
+    async def test_new_listing_is_matched(self, service):
+        await service._record_listing("100", {"branch_id": "1"})
+        service.db.match_new_listing.assert_awaited_once_with("100")
+
+    @pytest.mark.parametrize("outcome", ["agent_set", "unchanged", "no_agent"])
+    async def test_existing_listing_is_not_matched_again(self, service, outcome):
+        service.db.record_live_listing.return_value = outcome
+        await service._record_listing("100", {"branch_id": "1"})
+        service.db.match_new_listing.assert_not_awaited()
+
+    async def test_matcher_failure_is_logged_not_raised(self, service, caplog):
+        import logging
+        service.db.match_new_listing.side_effect = RuntimeError("db down")
+        with caplog.at_level(logging.WARNING):
+            await service._record_listing("100", {"branch_id": "1"})
+        assert any("Could not run the matcher" in r.getMessage() for r in caplog.records)
+
+    async def test_row_failure_skips_the_matcher(self, service):
+        service.db.record_live_listing.side_effect = RuntimeError("db down")
+        await service._record_listing("100", None)
+        service.db.match_new_listing.assert_not_awaited()

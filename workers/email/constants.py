@@ -76,6 +76,24 @@ BADGE_STYLES = {
         'color': 'white',
         'text': 'UPDATED'
     },
+    'relisted': {
+        # FR-4.12: the house was listed before and went off the market.
+        'background': '#0b7285',
+        'color': 'white',
+        'text': 'RELISTED'
+    },
+    'duplicate_listing': {
+        # FR-4.12: another agent has the same house live now.
+        'background': '#5f3dc4',
+        'color': 'white',
+        'text': 'DUPLICATE LISTING'
+    },
+    'possible_match': {
+        # FR-4.12: may be the same house as another listing; not merged.
+        'background': '#f8f9fa',
+        'color': '#343a40',
+        'text': 'POSSIBLE MATCH'
+    },
     'watchlist': {
         # Shown beside the change badge on every card of a watched house
         # (FR-5.12). A colour no change badge uses, so it stands out.

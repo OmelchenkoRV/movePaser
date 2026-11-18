@@ -12,6 +12,13 @@
             <span style="background: {{ badge_styles.watchlist.background }}; color: {{ badge_styles.watchlist.color }}; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">{{ badge_styles.watchlist.text }}</span>
         {% endif %}
 
+        {# RELISTED, DUPLICATE LISTING, POSSIBLE MATCH on a new listing's
+           card (FR-4.12), also beside the change badge. #}
+        {% for relation in snapshot.relations %}
+            {% set style = badge_styles[relation] %}
+            <span style="background: {{ style.background }}; color: {{ style.color }}; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold; border: 1px solid {{ style.color }};">{{ style.text }}</span>
+        {% endfor %}
+
         {# OFF THE MARKET is terminal and outranks every other badge.
            Checked first so an off-market listing renders as OFF THE
            MARKET regardless of which change_type the SQL classifier

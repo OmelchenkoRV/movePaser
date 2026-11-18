@@ -1,0 +1,175 @@
+"""
+The matcher (FR-4.2 to FR-4.6, FR-8.5): runs once for each new listing,
+when its listings row is created at its first live scrape.
+
+Candidates are live listings, listings off the market for at most 90
+days, and every listing of a watched house (FR-4.2). For each candidate:
+
+- never matched: two live listings from the same known agent (FR-4.4),
+  and two listings with different known house numbers (FR-8.5), which
+  are neighbours, not one house;
+- MATCH on ADDRESS: the same house number, street and postcode (FR-8.5);
+- POSSIBLE on LOCATION: the same bedrooms, property type and street,
+  positions within 0.0003° of latitude and 0.0005° of longitude, and
+  sizes within 5% when both are known; a shared address row counts as
+  the same street and position (FR-4.3). A location match alone is never
+  more than POSSIBLE, because neighbouring houses of one type pass it
+  (FR-4.6).
+
+A MATCH merges the two dwellings; a POSSIBLE only stores the evidence.
+A pair rejected by hand is never matched again by the matcher.
+"""
+import logging
+import re
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any, Dict, List, Optional
+
+import asyncpg
+
+from db.repositories.dwellings import DwellingRepository, HouseNumbersDiffer
+from db.repositories.matches import (
+    LATITUDE_TOLERANCE, LONGITUDE_TOLERANCE, MATCH, POSSIBLE, MatchRepository,
+)
+from db.repositories.watchlist import WatchlistRepository
+from utils.address_parts import (
+    normalise_house_number, normalise_postcode, normalise_street, split_house_number,
+)
+
+logger = logging.getLogger(__name__)
+
+SIZE_TOLERANCE = 0.05       # FR-4.3: sizes within 5%
+LOCATION = "LOCATION"
+ADDRESS = "ADDRESS"
+
+
+def _is_live(features: Dict[str, Any]) -> bool:
+    return (features.get("status") or "").strip().upper() != "OFF THE MARKET"
+
+
+def house_number(features: Dict[str, Any]) -> Optional[str]:
+    """The dwelling's house number, or the one at the start of the
+    listing's street text."""
+    return normalise_house_number(features.get("paon")) or split_house_number(features.get("building"))[0]
+
+
+def postcode(features: Dict[str, Any]) -> Optional[str]:
+    return normalise_postcode(features.get("dwelling_postcode") or features.get("address_postcode"))
+
+
+def blocked(a: Dict[str, Any], b: Dict[str, Any]) -> Optional[str]:
+    """Why two listings must never match, or None."""
+    if a.get("agent_id") and a.get("agent_id") == b.get("agent_id") and _is_live(a) and _is_live(b):
+        return "same_agent"                                 # FR-4.4
+    number_a, number_b = house_number(a), house_number(b)
+    if number_a and number_b and number_a != number_b:
+        return "different_house_numbers"                    # FR-8.5
+    return None
+
+
+def address_match(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """FR-8.5: same house number, street and postcode, all known."""
+    number = house_number(a)
+    street = normalise_street(a.get("building"))
+    code = postcode(a)
+    return bool(number and street and code
+                and number == house_number(b)
+                and street == normalise_street(b.get("building"))
+                and code == postcode(b))
+
+
+def location_match(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """FR-4.3: same bedrooms, type and street, close positions, similar
+    size."""
+    if not a.get("bedrooms") or str(a["bedrooms"]).strip() != str(b.get("bedrooms") or "").strip():
+        return False
+    if a.get("property_type_id") is None or a["property_type_id"] != b.get("property_type_id"):
+        return False
+    same_address = a.get("address_id") is not None and a["address_id"] == b.get("address_id")
+    if not same_address:
+        street = normalise_street(a.get("building"))
+        if not street or street != normalise_street(b.get("building")):
+            return False
+        coords = (a.get("latitude"), a.get("longitude"), b.get("latitude"), b.get("longitude"))
+        if any(c is None for c in coords):
+            return False
+        # Decimal, as stored (numeric), so the tolerance edge is exact.
+        lat_a, lon_a, lat_b, lon_b = (Decimal(str(c)) for c in coords)
+        if abs(lat_a - lat_b) >= Decimal(str(LATITUDE_TOLERANCE)):
+            return False
+        if abs(lon_a - lon_b) >= Decimal(str(LONGITUDE_TOLERANCE)):
+            return False
+    size_a, size_b = a.get("size"), b.get("size")
+    if size_a and size_b and abs(size_a - size_b) > SIZE_TOLERANCE * max(size_a, size_b):
+        return False
+    return True
+
+
+def judge(a: Dict[str, Any], b: Dict[str, Any]) -> Optional[tuple]:
+    """(confidence, basis) for a pair, or None when they do not match."""
+    if blocked(a, b):
+        return None
+    if address_match(a, b):
+        return MATCH, ADDRESS
+    if location_match(a, b):
+        return POSSIBLE, LOCATION
+    return None
+
+
+@dataclass
+class MatchResult:
+    listing_id: str
+    other_listing_id: str
+    confidence: str
+    basis: str
+    inserted: bool
+    dwelling_id: Optional[int] = None       # the surviving dwelling after a merge
+
+
+async def match_new_listing(pool: asyncpg.Pool, listing_id: str) -> List[MatchResult]:
+    """Compare a new listing with its candidates, store the matches and
+    merge on MATCH. Returns what was stored."""
+    matches = MatchRepository(pool)
+    target = await matches.features(listing_id)
+    if target is None:
+        return []
+    watched = await WatchlistRepository(pool).watched_dwelling_ids()
+
+    candidates = {c["listing_id"]: c for c in await matches.location_candidates(target, watched)}
+    number, code = house_number(target), postcode(target)
+    if number and code:
+        regex = r"^\s*" + re.escape(number) + r"\M"
+        for c in await matches.address_candidates(target, code, number, regex, watched):
+            candidates.setdefault(c["listing_id"], c)
+
+    results: List[MatchResult] = []
+    dwellings = DwellingRepository(pool)
+    for other_id in sorted(candidates):
+        candidate = candidates[other_id]
+        reason = blocked(target, candidate)
+        if reason:
+            logger.debug("Listings not matched", extra={"listing_id": listing_id,
+                                                        "other_listing_id": other_id, "reason": reason})
+            continue
+        verdict = judge(target, candidate)
+        if verdict is None:
+            continue
+        confidence, basis = verdict
+        stored = await matches.record(listing_id, other_id, confidence, basis)
+        if stored is None:
+            logger.info("Listing match left rejected", extra={"listing_id": listing_id, "other_listing_id": other_id})
+            continue
+        result = MatchResult(listing_id, other_id, stored["confidence"], stored["match_basis"], stored["inserted"])
+        if stored["confidence"] == MATCH:
+            try:
+                result.dwelling_id = await dwellings.merge_listings(listing_id, other_id)
+            except HouseNumbersDiffer as e:
+                logger.warning("Match not merged: different house numbers",
+                               extra={"listing_id": listing_id, "other_listing_id": other_id, "error": str(e)})
+        results.append(result)
+        logger.info(
+            "Listing match stored",
+            extra={"listing_id": listing_id, "other_listing_id": other_id, "confidence": result.confidence,
+                   "match_basis": result.basis, "dwelling_id": result.dwelling_id},
+        )
+    return results

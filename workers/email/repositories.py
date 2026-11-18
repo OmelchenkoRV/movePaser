@@ -10,6 +10,7 @@ import asyncpg
 from typing import List
 from datetime import datetime, timedelta
 
+from db.repositories.relations import relations_for
 from db.repositories.watchlist import WATCHED_LISTINGS_SQL
 from .models import PropertySnapshot, EmailRecipient, ChangeType, order_for_email
 
@@ -124,7 +125,19 @@ class PropertyRepository:
             snapshots.append(PropertySnapshot(**row_dict))
 
         await self._mark_watched(snapshots)
+        await self._mark_relations(snapshots)
         return order_for_email(snapshots)
+
+    async def _mark_relations(self, snapshots: List[PropertySnapshot]) -> None:
+        """FR-4.12: on the card of a new listing, say whether its house was
+        listed before, is listed by another agent now, or may match
+        another listing. Derived from the dwelling (FR-4.9)."""
+        new = [s for s in snapshots if s.change_type == ChangeType.NEW]
+        if not new:
+            return
+        relations = await relations_for(self.conn, [s.listing_id for s in new])
+        for snapshot in new:
+            snapshot.relations = relations.get(snapshot.listing_id, [])
 
     async def _mark_watched(self, snapshots: List[PropertySnapshot]) -> None:
         """

@@ -156,3 +156,43 @@ class TestPrivacyAndSize:
         house = [listing("1", "A", 200000, "OFF THE MARKET"), listing("2", "B", None), listing("3", "C", 350000)]
         assert lowest_live(house)["agent"] == "C"
         assert lowest_live([]) is None
+
+
+class TestMatchPush:
+    @staticmethod
+    def match_event(confidence="POSSIBLE", basis="LOCATION", house=None, hot=False):
+        a = {"listing_id": "100", "agent": "Romans, Reading", "price": 345000, "status": None,
+             "first_seen": "2026-10-01"}
+        b = {"listing_id": "200", "agent": "Davis Tate, Reading", "price": 360000, "status": None,
+             "first_seen": "2026-11-18"}
+        return dict(event_key=f"match:100:200:{confidence}", listing_id_a="100", listing_id_b="200",
+                    confidence=confidence, match_basis=basis, street="14 Tyle Road", reason="Auction",
+                    hot=hot, listing_a=a, listing_b=b,
+                    house_listings=house if house is not None else [listing("100", "Romans, Reading", 345000)])
+
+    def test_fr58_possible_match_with_the_other_listing(self):
+        from workers.push.content import build_match_push
+        push = build_match_push(self.match_event())
+
+        assert push.title == "Watchlist: Tyle Road, possible second listing (Davis Tate, Reading, £360,000)"
+        assert push.click == "https://www.rightmove.co.uk/properties/200"
+        assert push.message.splitlines() == [
+            "Possible match: same street, bedrooms and type, pins within about 35 m",
+            "Other listing: Davis Tate, Reading, £360,000, available",
+            "Reason: Auction",
+            "Listings of the house:",
+            "- Romans, Reading: £345,000, available",
+            "Lowest live price: £345,000 (Romans, Reading)",
+            "Same house? manage_dwellings.py confirm 100 200, or reject 100 200",
+        ]
+        assert "14" not in push.title
+
+    def test_confirmed_match_inside_the_house_names_the_newer_listing(self):
+        from workers.push.content import build_match_push
+        house = [listing("100", "Romans, Reading", 345000), listing("200", "Davis Tate, Reading", 360000)]
+        push = build_match_push(self.match_event("MATCH", "ADDRESS", house=house, hot=True))
+
+        assert push.title == "Watchlist: Tyle Road, another listing of the house (Davis Tate, Reading, £360,000)"
+        assert push.message.startswith("Matched: same house number, street and postcode")
+        assert "confirm" not in push.message
+        assert push.priority == PRIORITY_HOT

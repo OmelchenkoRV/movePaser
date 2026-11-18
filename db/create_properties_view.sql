@@ -1,14 +1,36 @@
 -- Create view for latest unique properties with location data
 -- Uses hierarchical places system to extract town, county, and postcode
+--
+-- One row per house (dwelling), not per listing: requires v_dwelling_latest
+-- (Alembic 021). Re-run this file, then db/create_context_views.sql, after
+-- changing either.
 
 -- First, create a view for all latest properties with their location hierarchy
 CREATE OR REPLACE VIEW latest_properties_with_full_location AS
 WITH latest_props AS (
-    -- Get the most recent snapshot for each property
-    SELECT DISTINCT ON (listing_id)
-        p.*
-    FROM listing_snapshots p
-    ORDER BY p.listing_id, p.created_at DESC
+    -- One row per house (FR-8.10): the latest snapshot of the dwelling's
+    -- representative listing in v_dwelling_latest (a live listing before
+    -- one off the market, an agreed sale before one still available, then
+    -- the lowest price). A house advertised by two agents, or relisted,
+    -- counts once, and is off the market only when all its listings are.
+    -- FR-8.11: the house's live listings, and the earliest added_on across
+    -- its listings, so that time on the market does not restart with a
+    -- relist. added_on is stored as DD/MM/YYYY text (ISO in test data).
+    SELECT p.*,
+           dl.dwelling_id,
+           dl.live_listings,
+           fa.first_added_on
+    FROM v_dwelling_latest dl
+    JOIN listing_snapshots p ON p.id = dl.listing_snapshot_id
+    LEFT JOIN LATERAL (
+        SELECT min(CASE
+                       WHEN s.added_on ~ '^\d{2}/\d{2}/\d{4}$' THEN to_date(s.added_on, 'DD/MM/YYYY')
+                       WHEN s.added_on ~ '^\d{4}-\d{2}-\d{2}$' THEN s.added_on::date
+                   END) AS first_added_on
+        FROM listings l
+        JOIN listing_snapshots s ON s.listing_id = l.listing_id
+        WHERE l.dwelling_id = dl.dwelling_id
+    ) fa ON true
 ),
 property_locations AS (
     -- Get location data by traversing the places hierarchy
@@ -66,7 +88,11 @@ property_locations AS (
         pt.name as property_type,
         ot.name as offer_type,
         s.name as status,
-        tt.name as tenure
+        tt.name as tenure,
+        -- FR-8.11, at the end so CREATE OR REPLACE VIEW keeps the old columns
+        lp.dwelling_id,
+        lp.live_listings,
+        lp.first_added_on
     FROM latest_props lp
     LEFT JOIN listing_state ps ON lp.listing_id = ps.listing_id
     LEFT JOIN addresses a ON lp.address_id = a.id

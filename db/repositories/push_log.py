@@ -6,7 +6,8 @@ A row is inserted as pending when the push step first sees the event. It
 becomes sent when ntfy accepts the message, and stays pending after a
 failed attempt, so the next push step tries again. A pending row older
 than the event window becomes failed. The key names the event:
-'snapshot:<uuid>' in this version.
+'snapshot:<uuid>' for a change to a listing, and
+'match:<listing_a>:<listing_b>:<confidence>' for a match (FR-5.8).
 
 Works on one connection, so the push step can claim pending rows with
 FOR UPDATE SKIP LOCKED and hold them while it sends.
@@ -19,6 +20,8 @@ import asyncpg
 logger = logging.getLogger(__name__)
 
 SNAPSHOT_PREFIX = "snapshot:"
+MATCH_PREFIX = "match:"
+PUSHED_PREFIXES = (SNAPSHOT_PREFIX, MATCH_PREFIX)
 
 
 def snapshot_key(snapshot_id: str) -> str:
@@ -55,15 +58,16 @@ class PushLogRepository:
         )
         return int(result.split()[-1])
 
-    async def claim_pending(self, prefix: str = SNAPSHOT_PREFIX, channel: str = "ntfy") -> List[str]:
-        """Pending keys, oldest first, locked for this transaction. Rows
-        another push step holds are skipped."""
+    async def claim_pending(self, prefixes=PUSHED_PREFIXES, channel: str = "ntfy") -> List[str]:
+        """Pending keys of the given kinds, oldest first, locked for this
+        transaction. Rows another push step holds are skipped."""
         rows = await self.conn.fetch(
             """SELECT event_key FROM push_log
-               WHERE status = 'pending' AND channel = $2 AND event_key LIKE $1 || '%'
+               WHERE status = 'pending' AND channel = $2
+                 AND split_part(event_key, ':', 1) || ':' = ANY($1::text[])
                ORDER BY created_at, event_key
                FOR UPDATE SKIP LOCKED""",
-            prefix,
+            list(prefixes),
             channel,
         )
         return [r["event_key"] for r in rows]

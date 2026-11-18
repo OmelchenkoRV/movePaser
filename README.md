@@ -136,6 +136,18 @@ Priority is 4 in a hot window and 3 otherwise. A removal names the status before
 
 The daily email is unchanged in timing and filter, and still includes pushed changes. Cards of watched houses come first, grouped by house, with a WATCHLIST badge beside the change badge, the watch reason, the agent and the house's other listings; the subject counts them first ("Property Updates - 2 watchlist, 3 new, 1 Sold STC").
 
+**Matching listings to houses.** A listing is one agent's advert; a dwelling is the house. When a new listing gets its row at its first live scrape, `db/matching.py` compares it with live listings, listings off the market in the last 90 days, and every listing of a watched house:
+
+- **Never matched:** two live listings from the same agent (an agent does not advertise one house twice), or two listings with different known house numbers (neighbours).
+- **MATCH on address:** the same house number, street and postcode. The two dwellings merge: the newer one's listings move to the older one, which keeps its own details and takes those it lacks, and a watch moves with them.
+- **POSSIBLE on location:** the same bedrooms, property type and street (`Tyle Rd` = `Tyle Road`), pins within about 35 m, and sizes within 5% when both are known. Neighbouring houses of one type pass this too, so it only stores evidence; a person decides with `manage_dwellings.py`.
+
+Every pair is one row in `listing_matches`. Confirming a pair stores a MANUAL match and merges; rejecting it marks the pair rejected, so it is never matched again, and splits a dwelling that holds both back into houses rebuilt from the remaining matches. The house number stays with the older dwelling and the watch with the listing it was added through. A house number at the start of an address is stored as the dwelling's PAON with source `LISTING`; numbers found later (a viewing, the photos, an EPC) are set by hand with their source. Fields follow Land Registry naming (PAON, SAON) for later lookups.
+
+Relist, duplicate listing and possible match are derived from the dwelling and shown as badges on the email card of a new listing. A house that comes back after a completed sale (Sold STC, Under Offer or Reserved, then off the market at least 45 days later) is not called a relist. A match that involves a watched house, possible or confirmed, is pushed once, with the confirm and reject commands in the message.
+
+The analytics views `latest_properties_with_full_location` and `properties_summary_market` return one row per house, from its representative listing in `v_dwelling_latest`: a house advertised by two agents, or relisted, counts once, and is off the market only when all its listings are. They end with `dwelling_id`, `live_listings` and `first_added_on` (the earliest `added_on` across the house's listings). The two view files live outside Alembic, so after a change they are re-applied by hand, each in one transaction: `psql -1 -v ON_ERROR_STOP=1 -f db/create_properties_view.sql`, then the same for `db/create_context_views.sql`.
+
 ### 3. Immutable snapshot history
 
 The `listing_snapshots` table never UPDATEs listing data — every meaningful change is a new row. `has_changes(listing_id, new_data)` in `db/database.py` compares against the latest row on the tracked fields:
@@ -238,6 +250,11 @@ python manage_watchlist.py add 123456789 --reason "auction soon"  # watch the ho
 python manage_watchlist.py hot 123456789 2026-12-03               # check it hourly until then
 python manage_watchlist.py list            # watched houses with their listings, agents, prices, statuses
 python manage_watchlist.py rm 123456789    # stop watching (the entry is kept)
+python manage_dwellings.py show 123456789   # the house of a listing: its listings, matches, number, notes
+python manage_dwellings.py possible         # possible matches waiting for a decision
+python manage_dwellings.py confirm 123456789 987654321   # same house: merge
+python manage_dwellings.py reject 123456789 987654321    # different houses: never match again
+python manage_dwellings.py set 123456789 --number 14 --source VIEWING   # also --flat, --postcode, --notes
 ```
 
 At most 20 houses can be watched, and at most 10 can be in a hot window at once (`MAX_WATCHED_HOUSES` and `MAX_HOT_HOUSES` in `db/repositories/watchlist.py`).
@@ -284,8 +301,11 @@ movePaser/
 │   ├── property_scrapes.py          # per-attempt audit trail
 │   ├── init_test_db.py              # CI bootstrap: alembic stamp + upgrade + seed
 │   ├── seed_test_data.sql           # fixtures for email integration tests
-│   ├── create_properties_view.sql   # latest_properties_with_full_location view
-│   ├── create_context_views.sql     # properties_summary_market (uses place_transitions)
+│   ├── matching.py                  # matcher: new listing vs candidates, merge on MATCH
+│   ├── repositories/                # agents, listings, dwellings (merge/split), matches,
+│   │                                # relations (relist/duplicate), watchlist, push_log
+│   ├── create_properties_view.sql   # latest_properties_with_full_location, one row per house
+│   ├── create_context_views.sql     # properties_summary_market (uses place_transitions), one row per house
 │   ├── migrate_place_transitions.sql + seed_place_transitions.sql  # context-views feature
 │   ├── hierarchical_helpers.sql     # v_addresses_full + helpers (apply manually)
 │   └── queries.sql / normalized_queries.sql  # reference SELECTs
