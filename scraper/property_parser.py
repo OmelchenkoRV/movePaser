@@ -8,6 +8,7 @@ JSON dumps) treat as part of the contract.
 from datetime import datetime
 
 from scraper.extractors.address import extract_address, parse_address
+from scraper.extractors.agent import extract_agent
 from scraper.extractors.attributes import (
     extract_council_tax_band,
     extract_size,
@@ -71,5 +72,6 @@ async def extract_property_details(page, url):
     data["tenure"] = await extract_tenure(page, listing_id)
     data["council_tax_band"] = await extract_council_tax_band(page, listing_id)
     data["images"] = await extract_images(page, listing_id)
+    data["agent"] = await extract_agent(page, listing_id)
 
     return data

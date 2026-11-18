@@ -89,6 +89,9 @@ def _make_rich_page():
     page.query_selector_all = AsyncMock(side_effect=query_selector_all)
 
     async def evaluate(script, *args):
+        if "branchDisplayName" in script:
+            return {"branch_id": "6443", "branch_name": "Example Estates, Springfield",
+                    "source": "page_model"}
         if "displayPriceQualifier" in script:
             return "Guide Price"
         if "ksc_lozenge" in script:
@@ -136,6 +139,7 @@ async def test_full_output_dict_pinned():
         "tenure": "Freehold",
         "council_tax_band": "C",
         "images": {"count": 2, "full": [IMG_1, IMG_2]},
+        "agent": {"branch_id": "6443", "branch_name": "Example Estates, Springfield"},
     }
 
 
@@ -170,4 +174,5 @@ async def test_output_key_order_pinned():
         "tenure",
         "council_tax_band",
         "images",
+        "agent",
     ]

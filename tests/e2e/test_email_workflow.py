@@ -82,16 +82,15 @@ async def test_price_reduction_notification_workflow(db_connection):
         old_snapshot_id = await db_connection.fetchval(
             """
             INSERT INTO listing_snapshots (
-                listing_id, url, price, bedrooms, property_type_id, offer_type_id,
+                listing_id, price, bedrooms, property_type_id, offer_type_id,
                 status_id, address_id, description, added_on, created_at
             )
             VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
             )
             RETURNING id
             """,
             listing_id,
-            f"https://www.rightmove.co.uk/properties/{listing_id}",
             500000,
             '4',
             property_type_id,
@@ -107,16 +106,15 @@ async def test_price_reduction_notification_workflow(db_connection):
         new_snapshot_id = await db_connection.fetchval(
             """
             INSERT INTO listing_snapshots (
-                listing_id, url, price, bedrooms, property_type_id, offer_type_id,
+                listing_id, price, bedrooms, property_type_id, offer_type_id,
                 status_id, address_id, description, added_on, reduced_on, created_at
             )
             VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
             )
             RETURNING id
             """,
             listing_id,
-            f"https://www.rightmove.co.uk/properties/{listing_id}",
             465000,  # Reduced by £35,000
             '4',
             property_type_id,

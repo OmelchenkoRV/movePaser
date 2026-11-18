@@ -252,6 +252,10 @@ movePaser/
 │                                    # property_id -> listing_id,
 │                                    # v_property_latest -> v_listing_latest),
 │                                    # 020 = freshness audit batch 100 -> 250
+│                                    # 021 = dwellings, agents, listings,
+│                                    # watchlist, matches, image hashes,
+│                                    # push log, v_dwelling_latest; one
+│                                    # dwelling per existing listing
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner

@@ -10,11 +10,15 @@ The places repository predates this package - it lives in db/places.py
 (PlaceRepository) because it is shared with the geocoding worker.
 """
 from db.repositories.addresses import AddressRepository
+from db.repositories.agents import AgentRepository
+from db.repositories.listings import ListingRepository
 from db.repositories.lookups import LookupRepository
 from db.repositories.snapshots import SnapshotRepository
 
 __all__ = [
     "AddressRepository",
+    "AgentRepository",
+    "ListingRepository",
     "LookupRepository",
     "SnapshotRepository",
 ]
