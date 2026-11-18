@@ -266,3 +266,16 @@ class TestAlerts:
     def test_backoff_in_summer_time(self):
         push = build_backoff_push({"until": datetime(2026, 7, 1, 15, 15, tzinfo=timezone.utc), "http_status": 403})
         assert "until 16:15 on Wed 01 Jul" in push.message
+
+
+class TestPhotoMatchPush:
+    def test_names_the_number_of_matching_photos(self):
+        from workers.push.content import build_match_push
+        side = lambda i, agent: {"listing_id": i, "agent": agent, "price": 345000, "status": None,  # noqa: E731
+                                 "first_seen": "2026-11-18"}
+        push = build_match_push(dict(
+            listing_id_a="1", listing_id_b="2", confidence="MATCH", match_basis="PHOTO_HASH", photo_matches=24,
+            street="Heron Way", display_address=None, reason=None, hot=False,
+            house_listings=[{"listing_id": "1", "agent": "Romans", "price": 360000, "status": None, "live": True}],
+            listing_a=side("1", "Romans"), listing_b=side("2", "Davis Tate")))
+        assert push.message.startswith("Matched: 24 matching photos")

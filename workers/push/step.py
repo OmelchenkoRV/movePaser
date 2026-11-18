@@ -11,7 +11,10 @@ scraper task, targeted or daily.
    its own alerts the same way, "check failing" (FR-2.13) and the
    back-off (NFR-2), and runs this step to send them.
 3. Send every pending row, oldest first, rebuilding the message from the
-   database for rows left from an earlier step. A sent row is marked
+   database for rows left from an earlier step. A listing that joins a
+   watched house by a match gets one push, the match's: the "new
+   listing" push of its first snapshot is folded into it and marked sent
+   without sending (AC-4). A sent row is marked
    sent. A failed one stays pending for the next step; when ntfy is
    unreachable or refuses our token, the rest wait too.
 
@@ -34,7 +37,7 @@ from db.repositories.push_log import (
 )
 from db.repositories.watchlist import WatchlistRepository
 from workers.push.content import (
-    PushMessage, build_backoff_push, build_check_failing_push, build_match_push, build_push,
+    PushMessage, build_backoff_push, build_check_failing_push, build_match_push, build_push, other_side,
 )
 from workers.push.ntfy import NtfyClient
 
@@ -62,7 +65,7 @@ class PushSettings:
 
 
 def _new_stats() -> Dict[str, Any]:
-    return {"new": 0, "sent": 0, "failed": 0, "pending": 0, "expired": 0, "skipped": None}
+    return {"new": 0, "sent": 0, "folded": 0, "failed": 0, "pending": 0, "expired": 0, "skipped": None}
 
 
 async def run_push_step(
@@ -130,6 +133,20 @@ async def _push(pool: asyncpg.Pool, topic: str, client: NtfyClient) -> Dict[str,
             # first, then matches. Rows recorded in one step share their
             # created_at, so push_log's order is not enough.
             pending.sort(key=_send_order(events))
+
+            # A listing that joined a watched house by a match in this step:
+            # the match push announces it, so its first snapshot is not
+            # pushed on its own.
+            joined = {other_side(events[k])["listing_id"] for k in pending
+                      if k.startswith(MATCH_PREFIX) and k in events and events[k]["confidence"] == "MATCH"}
+            for key in [k for k in pending if k.startswith(SNAPSHOT_PREFIX) and k in events]:
+                event = events[key]
+                if not event.get("has_previous") and event["listing_id"] in joined:
+                    await log.mark_sent(key, f"(in the match push) {messages[key].title}", 0)
+                    pending.remove(key)
+                    stats["folded"] += 1
+                    logger.info("Push folded into the match push",
+                                extra={"event_key": key, "listing_id": event["listing_id"]})
 
             for index, key in enumerate(pending):
                 message = messages.get(key)

@@ -108,7 +108,8 @@ async def show(pool, listing_id: str) -> int:
         print("  Matches:")
         for m in matches:
             sign = "=" if m["confidence"] == "MATCH" else "~"
-            print(f"    {m['listing_id_a']} {sign} {m['listing_id_b']}   {m['confidence']} by {m['match_basis']}, "
+            photos = f" ({m['photo_matches']} photos)" if m.get("photo_matches") else ""
+            print(f"    {m['listing_id_a']} {sign} {m['listing_id_b']}   {m['confidence']} by {m['match_basis']}{photos}, "
                   f"{m['status']} since {fmt_time(m['updated_at'])}")
     print()
     return 0

@@ -129,3 +129,15 @@ async def test_manage_dwellings_clear_takes_no_verdict(monkeypatch):
     with pytest.raises(manage_dwellings.UsageError, match="--clear"):
         await manage_dwellings.run(args)
     pool.close.assert_awaited_once()
+
+
+def test_manage_photos_parser():
+    import manage_photos
+    parser = manage_photos.build_parser()
+    args = parser.parse_args(["backfill", "--listing", "1", "--listing", "2", "--limit", "5"])
+    assert (args.command, args.listing, args.all, args.limit) == ("backfill", ["1", "2"], False, 5)
+    args = parser.parse_args(["whitest", "--top", "10", "--save", "/tmp/x"])
+    assert (args.top, args.save) == (10, "/tmp/x")
+    assert parser.parse_args(["compare", "1", "2"]).other_listing_id == "2"
+    assert parser.parse_args(["match", "--apply"]).apply is True
+    assert parser.parse_args(["report"]).command == "report"
