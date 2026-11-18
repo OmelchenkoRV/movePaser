@@ -6,9 +6,11 @@ Supports task chains (sequential execution).
 """
 import asyncio
 import asyncpg
+import json
 import logging
 from typing import Optional
 from db.config import DB_CONFIG
+from utils.task_deduplication import is_task_pending
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -77,7 +79,8 @@ class TaskScheduler:
             tasks = await conn.fetch("""
                 SELECT id, name, task_type, task_payload,
                        next_task_type, next_task_payload,
-                       priority, max_retries, next_run_at
+                       priority, max_retries, next_run_at,
+                       schedule_type
                 FROM scheduled_tasks
                 WHERE enabled = true
                   AND next_run_at IS NOT NULL
@@ -114,6 +117,26 @@ class TaskScheduler:
         max_retries = schedule['max_retries']
         next_task_type = schedule.get('next_task_type')
         next_task_payload = schedule.get('next_task_payload')
+
+        # An interval schedule is not enqueued again while its previous
+        # task is still pending or claimed (FR-2.12): a watchlist check
+        # can run longer than its 15-minute interval, and the worker would
+        # otherwise start a second one beside it. The skipped run counts
+        # as no run; the schedule moves on by one interval. Cron schedules
+        # are unchanged.
+        if schedule.get('schedule_type') == 'interval':
+            payload = json.loads(task_payload) if isinstance(task_payload, str) else (task_payload or {})
+            if await is_task_pending(conn, task_type, payload):
+                logger.info(
+                    "[SCHEDULER] Skipping %s: its previous task is still pending or claimed",
+                    schedule_name,
+                )
+                await conn.execute("""
+                    UPDATE scheduled_tasks
+                    SET next_run_at = now() + make_interval(secs => interval_seconds)
+                    WHERE id = $1
+                """, schedule_id)
+                return
 
         logger.info(f"[SCHEDULER] Enqueueing task: {schedule_name} (type: {task_type})")
 

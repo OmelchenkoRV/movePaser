@@ -17,7 +17,39 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CHECK_EVERY = timedelta(hours=8)        # FR-1.3
 HOT_CHECK_EVERY = timedelta(hours=1)            # FR-1.4
+OFF_MARKET_CHECK_EVERY = timedelta(hours=24)    # FR-2.3
 WATCH_INACTIVE_AFTER_DAYS = 90                  # FR-1.9
+MAX_WATCHED_HOUSES = 20                         # NFR-1
+MAX_HOT_HOUSES = 10                             # NFR-1
+
+# FR-2.2, FR-2.3: the listings of watched houses that are due a light
+# check, oldest check first. A live listing is due when it is completed
+# and its last check is older than the house's effective interval (the
+# hot interval inside a hot window); a listing stored as OFF THE MARKET is
+# due once a day. A listing with no snapshot yet is not due: it waits idle
+# for its first scrape. The columns match fetch_candidates() in the
+# freshness audit, so each row can go to decide_and_apply().
+# Bind $1 = now, $2 = hot interval, $3 = off-market interval.
+DUE_LISTINGS_SQL = """
+    SELECT vll.listing_id,
+           vll.price AS latest_price,
+           s.name    AS latest_status_name,
+           ls.last_checked_at,
+           w.dwelling_id
+    FROM watchlist w
+    JOIN listings l           ON l.dwelling_id  = w.dwelling_id
+    JOIN v_listing_latest vll ON vll.listing_id = l.listing_id
+    JOIN listing_state ls     ON ls.listing_id  = l.listing_id
+    LEFT JOIN statuses s      ON s.id = vll.status_id
+    WHERE w.active
+      AND ls.scrape_status = 'completed'
+      AND (ls.last_checked_at IS NULL
+           OR ls.last_checked_at < $1::timestamptz - CASE
+                  WHEN LOWER(COALESCE(s.name, '')) = 'off the market' THEN $3::interval
+                  WHEN w.hot_until > $1::timestamptz                THEN $2::interval
+                  ELSE w.check_every END)
+    ORDER BY ls.last_checked_at NULLS FIRST, vll.listing_id
+"""
 
 # FR-1.9: deactivate an active watch once every listing of the house has
 # been off the market for WATCH_INACTIVE_AFTER_DAYS. A listing counts as
@@ -47,6 +79,15 @@ DEACTIVATE_STALE_WATCHES_SQL = """
 ADDED = "added"
 REACTIVATED = "reactivated"
 UPDATED = "updated"
+LIMIT_REACHED = "limit_reached"     # also returned by set_hot_until()
+
+# Outcomes of set_hot_until().
+HOT_SET = "hot_set"
+HOT_CLEARED = "hot_cleared"
+NOT_WATCHED = "not_watched"
+
+# One writer at a time for the checks against the house limits.
+_LIMITS_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('watchlist:limits'))"
 
 
 class WatchlistRepository:
@@ -61,20 +102,32 @@ class WatchlistRepository:
         via_listing_id: str,
         reason: Optional[str] = None,
         check_every: Optional[timedelta] = None,
+        max_houses: int = MAX_WATCHED_HOUSES,
     ) -> str:
         """Watch a house, or update the watch it already has.
 
         A new watch takes the default interval unless one is given. An
         inactive watch is reactivated through the listing named now. An
         active watch keeps its listing and its start date; a reason or an
-        interval given now replaces the stored one.
+        interval given now replaces the stored one. A new or reactivated
+        watch is refused with LIMIT_REACHED once max_houses houses are
+        watched (NFR-1).
         """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                await conn.execute(_LIMITS_LOCK_SQL)
                 existing = await conn.fetchrow(
                     "SELECT active FROM watchlist WHERE dwelling_id = $1 FOR UPDATE",
                     dwelling_id,
                 )
+                if (existing is None or not existing["active"]) and (
+                    await conn.fetchval("SELECT count(*) FROM watchlist WHERE active") >= max_houses
+                ):
+                    logger.info(
+                        "Watchlist entry refused: house limit reached",
+                        extra={"dwelling_id": dwelling_id, "max_houses": max_houses},
+                    )
+                    return LIMIT_REACHED
                 if existing is None:
                     await conn.execute(
                         """INSERT INTO watchlist (dwelling_id, added_via_listing_id, reason, check_every)
@@ -122,20 +175,76 @@ class WatchlistRepository:
             )
         return result.endswith(" 1")
 
-    async def set_hot_until(self, dwelling_id: int, until: Optional[datetime]) -> bool:
-        """Set or clear the hot window (FR-1.4). Returns False when the
-        house has no active watch."""
+    async def set_hot_until(
+        self,
+        dwelling_id: int,
+        until: Optional[datetime],
+        max_hot: int = MAX_HOT_HOUSES,
+    ) -> str:
+        """Set or clear the hot window (FR-1.4).
+
+        Returns HOT_SET or HOT_CLEARED; NOT_WATCHED when the house has no
+        active watch; LIMIT_REACHED when the house is not in a hot window
+        yet and max_hot houses already are (NFR-1). Moving the end of a
+        window that is already open is always allowed.
+        """
         async with self.pool.acquire() as conn:
-            result = await conn.execute(
-                "UPDATE watchlist SET hot_until = $2 WHERE dwelling_id = $1 AND active",
-                dwelling_id, until,
-            )
-        return result.endswith(" 1")
+            async with conn.transaction():
+                await conn.execute(_LIMITS_LOCK_SQL)
+                row = await conn.fetchrow(
+                    """SELECT COALESCE(hot_until > now(), false) AS hot
+                       FROM watchlist WHERE dwelling_id = $1 AND active FOR UPDATE""",
+                    dwelling_id,
+                )
+                if row is None:
+                    return NOT_WATCHED
+                if until is not None and not row["hot"] and await conn.fetchval(
+                    "SELECT count(*) FROM watchlist WHERE active AND hot_until > now()"
+                ) >= max_hot:
+                    logger.info(
+                        "Hot window refused: hot house limit reached",
+                        extra={"dwelling_id": dwelling_id, "max_hot": max_hot},
+                    )
+                    return LIMIT_REACHED
+                await conn.execute(
+                    "UPDATE watchlist SET hot_until = $2 WHERE dwelling_id = $1",
+                    dwelling_id, until,
+                )
+        return HOT_CLEARED if until is None else HOT_SET
+
+    async def active_count(self) -> int:
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval("SELECT count(*) FROM watchlist WHERE active")
 
     async def get(self, dwelling_id: int) -> Optional[Dict]:
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow("SELECT * FROM watchlist WHERE dwelling_id = $1", dwelling_id)
         return dict(row) if row else None
+
+    async def due_listings(self, now: datetime) -> List[Dict]:
+        """The listings due a light check at `now` (DUE_LISTINGS_SQL)."""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                DUE_LISTINGS_SQL, now, HOT_CHECK_EVERY, OFF_MARKET_CHECK_EVERY,
+            )
+        return [dict(r) for r in rows]
+
+    async def waiting_listings(self) -> List[str]:
+        """Listings of watched houses that are idle: marked for a scrape
+        that has not run yet, by an earlier check that could not start
+        its targeted scrape, by the freshness audit, or by manage_watchlist
+        for a listing never scraped. The watchlist check adds them to its
+        targeted scrape."""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT l.listing_id
+                   FROM watchlist w
+                   JOIN listings l       ON l.dwelling_id = w.dwelling_id
+                   JOIN listing_state ls ON ls.listing_id = l.listing_id
+                   WHERE w.active AND ls.scrape_status = 'idle'
+                   ORDER BY l.listing_id"""
+            )
+        return [r["listing_id"] for r in rows]
 
     async def list(self, include_inactive: bool = False) -> List[Dict]:
         """Watched houses with their listings, agents, prices and statuses

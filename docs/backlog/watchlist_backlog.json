@@ -743,7 +743,7 @@
           "accept": []
         },
         {
-          "title": "Alembic revision 022: verdicts on dwellings",
+          "title": "Alembic revision 023: verdicts on dwellings",
           "summary": "`dwelling_verdicts` with one verdict per house, the `v_listing_verdicts` view, the verdict column in the dwelling and analytics views, the verdict command in `manage_dwellings.py`, and the merge and split rules.",
           "covers": [
             "FR-8.12",

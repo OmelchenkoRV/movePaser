@@ -767,6 +767,25 @@ class TestFetchCandidatesExcludesRemoved:
 # ---------------------------------------------------------------------------
 
 
+class _Acquire:
+    def __init__(self, conn):
+        self.conn = conn
+
+    async def __aenter__(self):
+        return self.conn
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def _pool(conn):
+    """A stand-in asyncpg pool whose every connection is `conn`."""
+    pool = MagicMock()
+    pool.acquire = MagicMock(side_effect=lambda: _Acquire(conn))
+    pool.close = AsyncMock()
+    return pool
+
+
 class TestRunFreshnessAuditSummary:
     """Drives run_freshness_audit() with a mock connection and a stubbed
     check_property(), so only the summary logic is under test."""
@@ -799,7 +818,7 @@ class TestRunFreshnessAuditSummary:
             return candidates
 
         conn.fetch = AsyncMock(side_effect=fetch)
-        monkeypatch.setattr(freshness_audit.asyncpg, "connect", AsyncMock(return_value=conn))
+        monkeypatch.setattr(freshness_audit.asyncpg, "create_pool", AsyncMock(return_value=_pool(conn)))
 
         seen_statuses = []
 
@@ -820,6 +839,7 @@ class TestRunFreshnessAuditSummary:
             "unchanged": 2,
             "errors": 1,
             "unreadable": 1,
+            "agents_recorded": 0,
         }
         buckets = (
             stats["re_queued_removed"] + stats["re_queued_drift"]
@@ -857,9 +877,76 @@ class TestRunFreshnessAuditSummary:
         conn = MagicMock()
         conn.fetch = AsyncMock(return_value=[])
         conn.close = AsyncMock()
-        monkeypatch.setattr(freshness_audit.asyncpg, "connect", AsyncMock(return_value=conn))
+        monkeypatch.setattr(freshness_audit.asyncpg, "create_pool", AsyncMock(return_value=_pool(conn)))
 
         stats = await run_freshness_audit(batch_size=5)
 
         assert stats["checked"] == 0
         assert stats["unreadable"] == 0
+
+
+# ---------------------------------------------------------------------------
+# record_agent — FR-9.6, the agent from the page the check already read
+# ---------------------------------------------------------------------------
+
+
+class TestRecordAgent:
+    @pytest.fixture
+    def listings(self, monkeypatch):
+        repo = MagicMock()
+        repo.record_checked_agent = AsyncMock(return_value="agent_set")
+        monkeypatch.setattr(freshness_audit, "ListingRepository", MagicMock(return_value=repo))
+        return repo
+
+    @pytest.mark.parametrize("signal", [
+        _signal(branch_id=None),                               # page has no agent
+        _signal(removed=True, branch_id=245048),               # removed page: not a live listing
+        _signal(error="HTTP 503", http_status=503, branch_id=6443),
+    ])
+    async def test_nothing_recorded_without_a_live_agent(self, listings, signal):
+        assert await freshness_audit.record_agent(MagicMock(), signal) is False
+        listings.record_checked_agent.assert_not_awaited()
+
+    async def test_live_page_records_the_branch_as_text(self, listings):
+        signal = _signal(listing_id="94556889", current_price=350000, current_status_text="SOLD_STC",
+                         branch_id=6443, branch_name="Parkers, Woodley")
+
+        assert await freshness_audit.record_agent(MagicMock(), signal) is True
+        listings.record_checked_agent.assert_awaited_once_with("94556889", "6443", "Parkers, Woodley")
+
+    @pytest.mark.parametrize("outcome", ["unchanged", "no_row"])
+    async def test_only_a_set_agent_counts(self, listings, outcome):
+        listings.record_checked_agent.return_value = outcome
+        assert await freshness_audit.record_agent(MagicMock(), _signal(branch_id=6443)) is False
+
+    async def test_database_error_is_logged_not_raised(self, listings, caplog):
+        listings.record_checked_agent.side_effect = RuntimeError("connection lost")
+
+        with caplog.at_level(logging.WARNING, logger="workers.freshness_audit"):
+            assert await freshness_audit.record_agent(MagicMock(), _signal(branch_id=6443)) is False
+
+        assert any("Could not record the agent" in r.getMessage() for r in caplog.records)
+
+    async def test_audit_counts_agents_recorded(self, monkeypatch):
+        candidates = [
+            {"listing_id": "A", "latest_price": 300000, "latest_status_name": None, "last_checked_at": None},
+            {"listing_id": "B", "latest_price": 300000, "latest_status_name": None, "last_checked_at": None},
+        ]
+        conn = MagicMock()
+        conn.execute = AsyncMock()
+        conn.fetch = AsyncMock(side_effect=lambda sql, *a: [] if "from statuses" in sql.lower() else candidates)
+        monkeypatch.setattr(freshness_audit.asyncpg, "create_pool", AsyncMock(return_value=_pool(conn)))
+
+        async def fake_check(session, listing_id, semaphore, timeout_seconds=15, known_statuses=None):
+            return _signal(listing_id=listing_id, current_price=300000, current_status_text="",
+                           branch_id=6443 if listing_id == "A" else None)
+
+        monkeypatch.setattr(freshness_audit, "check_property", fake_check)
+        recorded = AsyncMock(side_effect=lambda pool, signal: signal.branch_id is not None)
+        monkeypatch.setattr(freshness_audit, "record_agent", recorded)
+
+        stats = await run_freshness_audit(batch_size=2)
+
+        assert stats["agents_recorded"] == 1
+        assert stats["unchanged"] == 2
+        assert recorded.await_count == 2

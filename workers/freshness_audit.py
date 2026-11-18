@@ -27,6 +27,10 @@ unreadable in the run summary, so a change in Rightmove's page format
 shows up there instead of silently turning the audit into a
 removal-only check.
 
+The same response also gives the listing's agent, which is stored for
+listings that do not have it yet (FR-9.6, record_agent()), so existing
+live listings get their agent without a re-scrape or an extra request.
+
 If either signal fires, the property is reset to 'idle' so the next
 Phase 2 run re-scrapes it with the full Playwright pipeline (which then
 runs the authoritative `is_removed()` / status-detection / change
@@ -49,6 +53,7 @@ import aiohttp
 import asyncpg
 
 from db.config import DB_CONFIG
+from db.repositories.listings import AGENT_SET, ListingRepository
 
 
 logger = logging.getLogger(__name__)
@@ -441,6 +446,31 @@ async def _bump_check_timestamp(conn: asyncpg.Connection, listing_id: str) -> No
     )
 
 
+async def record_agent(pool: asyncpg.Pool, signal: FreshnessSignal) -> bool:
+    """FR-9.6: store the agent a light check read for a live listing.
+
+    Uses the page check_property() already fetched, so no request is
+    added. Only live pages count: a removed page or a failed check
+    records nothing, and a listing without a listings row is left to its
+    next full scrape. Returns True when the listing's agent was set or
+    changed. A database error is logged and swallowed, so the agent
+    never fails the check that read it.
+    """
+    if signal.error is not None or signal.removed or signal.branch_id is None:
+        return False
+    try:
+        outcome = await ListingRepository(pool).record_checked_agent(
+            signal.listing_id, str(signal.branch_id), signal.branch_name,
+        )
+    except Exception as e:
+        logger.warning(
+            "Could not record the agent read by a light check",
+            extra={"listing_id": signal.listing_id, "error": f"{type(e).__name__}: {e}"},
+        )
+        return False
+    return outcome == AGENT_SET
+
+
 async def decide_and_apply(
     conn: asyncpg.Connection,
     candidate: Dict[str, Any],
@@ -536,115 +566,133 @@ async def run_freshness_audit(
 
     `unreadable` is not an outcome bucket: it counts pages that loaded,
     showed no removal and gave neither price nor status. Those pages land
-    in `unchanged`, so the buckets still add up to `checked`.
+    in `unchanged`, so the buckets still add up to `checked`. Neither is
+    `agents_recorded`, the number of listings whose agent was stored from
+    the same pages (FR-9.6).
     """
-    conn = await asyncpg.connect(**DB_CONFIG)
+    # A pool of two: one connection for the run, one for record_agent().
+    pool = await asyncpg.create_pool(**DB_CONFIG, min_size=1, max_size=2)
     try:
-        candidates = await fetch_candidates(conn, batch_size)
-        if not candidates:
-            logger.info("No completed properties to audit")
-            return {
-                "checked": 0,
-                "re_queued_removed": 0,
-                "re_queued_drift": 0,
-                "unchanged": 0,
-                "errors": 0,
-                "unreadable": 0,
-            }
+        async with pool.acquire() as conn:
+            return await _audit(pool, conn, batch_size, concurrency)
+    finally:
+        await pool.close()
 
-        known_statuses = await fetch_known_statuses(conn)
 
-        logger.info(
-            "Auditing %d properties",
-            len(candidates),
-            extra={"batch_size": len(candidates), "concurrency": concurrency},
-        )
-
-        semaphore = asyncio.Semaphore(concurrency)
-        headers = {
-            "User-Agent": BROWSER_UA,
-            "Accept": "text/html,application/xhtml+xml",
-        }
-        async with aiohttp.ClientSession(headers=headers) as session:
-            signals = await asyncio.gather(*[
-                check_property(
-                    session, c["listing_id"], semaphore,
-                    known_statuses=known_statuses,
-                )
-                for c in candidates
-            ])
-
-        stats = {
-            "checked": len(candidates),
+async def _audit(
+    pool: asyncpg.Pool,
+    conn: asyncpg.Connection,
+    batch_size: int,
+    concurrency: int,
+) -> Dict[str, Any]:
+    """One audit run on `conn`; `pool` serves record_agent()."""
+    candidates = await fetch_candidates(conn, batch_size)
+    if not candidates:
+        logger.info("No completed properties to audit")
+        return {
+            "checked": 0,
             "re_queued_removed": 0,
             "re_queued_drift": 0,
             "unchanged": 0,
             "errors": 0,
             "unreadable": 0,
         }
-        pages_read = 0
-        for candidate, signal in zip(candidates, signals):
-            if signal.error is None and not signal.removed:
-                pages_read += 1
-                if signal.unreadable:
-                    stats["unreadable"] += 1
-            outcome = await decide_and_apply(conn, candidate, signal)
-            if outcome not in stats:
-                # Regression guard: a new/renamed outcome from
-                # decide_and_apply that doesn't match a pre-declared
-                # stats key would silently pollute the dict via
-                # stats.get(outcome, 0) + 1 - the "errors" vs "error"
-                # bug that made the summary counters not add up.
-                logger.error(
-                    "Unknown audit outcome; discarding to keep summary honest",
-                    extra={"outcome": outcome, "listing_id": candidate["listing_id"]},
-                )
-                stats["errors"] += 1
-                continue
-            stats[outcome] += 1
 
-        # Cheap postcondition: every checked property must land in
-        # exactly one of the outcome buckets. If this fires, a new
-        # outcome path was added to decide_and_apply without a matching
-        # stats key.
-        bucket_total = (
-            stats["re_queued_removed"]
-            + stats["re_queued_drift"]
-            + stats["unchanged"]
-            + stats["errors"]
-        )
-        if bucket_total != stats["checked"]:
+    known_statuses = await fetch_known_statuses(conn)
+
+    logger.info(
+        "Auditing %d properties",
+        len(candidates),
+        extra={"batch_size": len(candidates), "concurrency": concurrency},
+    )
+
+    semaphore = asyncio.Semaphore(concurrency)
+    headers = {
+        "User-Agent": BROWSER_UA,
+        "Accept": "text/html,application/xhtml+xml",
+    }
+    async with aiohttp.ClientSession(headers=headers) as session:
+        signals = await asyncio.gather(*[
+            check_property(
+                session, c["listing_id"], semaphore,
+                known_statuses=known_statuses,
+            )
+            for c in candidates
+        ])
+
+    stats = {
+        "checked": len(candidates),
+        "re_queued_removed": 0,
+        "re_queued_drift": 0,
+        "unchanged": 0,
+        "errors": 0,
+        "unreadable": 0,
+        "agents_recorded": 0,
+    }
+    pages_read = 0
+    for candidate, signal in zip(candidates, signals):
+        if signal.error is None and not signal.removed:
+            pages_read += 1
+            if signal.unreadable:
+                stats["unreadable"] += 1
+        outcome = await decide_and_apply(conn, candidate, signal)
+        if await record_agent(pool, signal):
+            stats["agents_recorded"] += 1
+        if outcome not in stats:
+            # Regression guard: a new/renamed outcome from
+            # decide_and_apply that doesn't match a pre-declared
+            # stats key would silently pollute the dict via
+            # stats.get(outcome, 0) + 1 - the "errors" vs "error"
+            # bug that made the summary counters not add up.
             logger.error(
-                "Audit summary invariant broken: bucket_total != checked",
-                extra={
-                    "checked": stats["checked"],
-                    "bucket_total": bucket_total,
-                    "buckets": {
-                        k: v for k, v in stats.items()
-                        if k not in ("checked", "unreadable")
-                    },
-                },
+                "Unknown audit outcome; discarding to keep summary honest",
+                extra={"outcome": outcome, "listing_id": candidate["listing_id"]},
             )
+            stats["errors"] += 1
+            continue
+        stats[outcome] += 1
 
-        # Most live pages unreadable means Rightmove changed the page
-        # format and the audit has quietly become a removal-only check.
-        if pages_read and stats["unreadable"] * 2 > pages_read:
-            logger.warning(
-                "Most listing pages were unreadable; the page format may have changed",
-                extra={"unreadable": stats["unreadable"], "pages_read": pages_read},
-            )
-
-        logger.info(
-            "Audit complete",
+    # Cheap postcondition: every checked property must land in
+    # exactly one of the outcome buckets. If this fires, a new
+    # outcome path was added to decide_and_apply without a matching
+    # stats key.
+    bucket_total = (
+        stats["re_queued_removed"]
+        + stats["re_queued_drift"]
+        + stats["unchanged"]
+        + stats["errors"]
+    )
+    if bucket_total != stats["checked"]:
+        logger.error(
+            "Audit summary invariant broken: bucket_total != checked",
             extra={
                 "checked": stats["checked"],
-                "re_queued_removed": stats["re_queued_removed"],
-                "re_queued_drift": stats["re_queued_drift"],
-                "unchanged": stats["unchanged"],
-                "errors": stats["errors"],
-                "unreadable": stats["unreadable"],
+                "bucket_total": bucket_total,
+                "buckets": {
+                    k: v for k, v in stats.items()
+                    if k not in ("checked", "unreadable", "agents_recorded")
+                },
             },
         )
-        return stats
-    finally:
-        await conn.close()
+
+    # Most live pages unreadable means Rightmove changed the page
+    # format and the audit has quietly become a removal-only check.
+    if pages_read and stats["unreadable"] * 2 > pages_read:
+        logger.warning(
+            "Most listing pages were unreadable; the page format may have changed",
+            extra={"unreadable": stats["unreadable"], "pages_read": pages_read},
+        )
+
+    logger.info(
+        "Audit complete",
+        extra={
+            "checked": stats["checked"],
+            "re_queued_removed": stats["re_queued_removed"],
+            "re_queued_drift": stats["re_queued_drift"],
+            "unchanged": stats["unchanged"],
+            "errors": stats["errors"],
+            "unreadable": stats["unreadable"],
+            "agents_recorded": stats["agents_recorded"],
+        },
+    )
+    return stats

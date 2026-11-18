@@ -375,3 +375,55 @@ class TestHandleTaskCompletion:
         conn = _make_conn(fetch=chains, fetchval=60)
         with patch("asyncpg.connect", new_callable=AsyncMock, return_value=conn):
             await handle_task_completion(3)  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# Interval schedules are not enqueued again while their task is in flight
+# (FR-2.12)
+# ---------------------------------------------------------------------------
+
+
+class TestIntervalScheduleDeduplication:
+    SCHEDULE = {
+        "id": 9, "name": "watchlist_check_15m", "task_type": "watchlist_check",
+        "task_payload": "{}", "next_task_type": None, "next_task_payload": None,
+        "priority": 0, "max_retries": 1, "schedule_type": "interval",
+    }
+
+    async def test_skipped_while_the_previous_task_is_pending_or_claimed(self):
+        s = TaskScheduler()
+        conn = _make_conn(fetchval=True)        # is_task_pending -> True
+
+        await s._enqueue_scheduled_task(conn, dict(self.SCHEDULE))
+
+        sqls = " ".join(str(c) for c in conn.execute.call_args_list)
+        assert "INSERT INTO task_queue" not in " ".join(str(c) for c in conn.fetchval.call_args_list)
+        assert "NOTIFY" not in sqls
+        assert "update_next_run_time" not in sqls      # a skip is not a run
+        assert "interval_seconds" in sqls               # next_run_at moves on one interval
+        # The dedup query received the parsed payload, not the JSON string.
+        dedup_call = conn.fetchval.call_args_list[0]
+        assert dedup_call.args[1:] == ("watchlist_check", "{}")
+
+    async def test_enqueued_when_nothing_is_in_flight(self):
+        s = TaskScheduler()
+        conn = _make_conn()
+        conn.fetchval = AsyncMock(side_effect=[False, 77, "2026-11-18 10:15"])
+
+        await s._enqueue_scheduled_task(conn, dict(self.SCHEDULE))
+
+        assert "INSERT INTO task_queue" in str(conn.fetchval.call_args_list[1])
+        sqls = " ".join(str(c) for c in conn.execute.call_args_list)
+        assert "NOTIFY task_watchlist_check" in sqls
+        assert "update_next_run_time" in sqls
+
+    async def test_cron_schedules_are_not_deduplicated(self):
+        s = TaskScheduler()
+        conn = _make_conn()
+        conn.fetchval = AsyncMock(side_effect=[12, "2026-11-19 14:00"])
+        schedule = dict(self.SCHEDULE, name="daily_scraper_14:00", task_type="scraper", schedule_type="cron")
+
+        await s._enqueue_scheduled_task(conn, schedule)
+
+        assert "INSERT INTO task_queue" in str(conn.fetchval.call_args_list[0])
+        assert conn.fetchval.await_count == 2

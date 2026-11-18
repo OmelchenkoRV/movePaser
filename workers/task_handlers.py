@@ -537,7 +537,7 @@ async def freshness_audit_handler(
 
     Returns:
         Dict with keys: status, checked, re_queued_removed,
-        re_queued_drift, unchanged, errors, unreadable.
+        re_queued_drift, unchanged, errors, unreadable, agents_recorded.
     """
     batch_size = payload.get('batch_size', 250)
     concurrency = payload.get('concurrency', 10)
@@ -566,6 +566,7 @@ async def freshness_audit_handler(
                 "unchanged": stats['unchanged'],
                 "errors": stats['errors'],
                 "unreadable": stats.get('unreadable', 0),
+                "agents_recorded": stats.get('agents_recorded', 0),
             },
         )
 
@@ -581,6 +582,50 @@ async def freshness_audit_handler(
         raise
 
 
+# ═══════════════════════════════════════════════════════════════
+# Watchlist check handler
+# ═══════════════════════════════════════════════════════════════
+
+
+async def watchlist_check_handler(
+    payload: Dict[str, Any], task_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Run one watchlist check (workers/watchlist.py, FR-2).
+
+    The schedule row 'watchlist_check_15m' (Alembic 022) enqueues it every
+    15 minutes, and the scheduler does not enqueue another while one is
+    pending or claimed (FR-2.12). Outside the active hours, inside the
+    daily scrape's quiet window, while a scraper task is in flight or
+    once today's request cap is spent, the run returns at once with the
+    reason in `skipped`.
+
+    Args:
+        payload: Optional settings, see CheckSettings.from_payload().
+        task_id: Optional task ID (used for task chains)
+
+    Returns:
+        Dict with keys: status, due, checked, re_queued_removed,
+        re_queued_drift, revived, unchanged, errors, unreadable,
+        agents_recorded, targeted, scraper_task_id, skipped, stopped.
+    """
+    try:
+        from workers.watchlist import CheckSettings, run_watchlist_check
+        settings = CheckSettings.from_payload(payload)
+        stats = await run_watchlist_check(settings)
+
+        # Trigger next task in chain if exists
+        if task_id:
+            from workers.scheduler import handle_task_completion
+            await handle_task_completion(task_id)
+
+        return {'status': 'success', **stats}
+
+    except Exception:
+        logger.exception("Watchlist check failed", extra={"task_id": task_id})
+        raise
+
+
 # Export all handlers as a dict for easy registration
 TASK_HANDLERS = {
     'scraper': scraper_handler,
@@ -589,4 +634,5 @@ TASK_HANDLERS = {
     'image': image_handler,
     'cleanup': cleanup_handler,
     'freshness_audit': freshness_audit_handler,
+    'watchlist_check': watchlist_check_handler,
 }
