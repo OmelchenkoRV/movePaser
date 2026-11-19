@@ -1,22 +1,30 @@
 {# Property card component - used in property update emails #}
-<div style="border: 1px solid #ddd; padding: 15px; margin-bottom: 20px; border-radius: 5px;
-            display: table; width: 100%; background-color: #fafafa;">
 
-    {# Change badges — multiple can appear together (e.g. PRICE REDUCED + SOLD STC) #}
+{# One badge: a coloured label on a single line. #}
+{% macro badge(background, color, text, border=false) -%}
+<span style="display: inline-block; margin: 0 2px 6px 0; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold; line-height: 16px; white-space: nowrap; background: {{ background }}; color: {{ color }};{% if border %} border: 1px solid {{ color }};{% endif %}">{{ text }}</span>
+{%- endmacro %}
+
+<div style="border: 1px solid #ddd; padding: 15px; margin-bottom: 20px; border-radius: 5px; background-color: #fafafa;">
+
+    {# Change badges — multiple can appear together (e.g. PRICE REDUCED + SOLD STC).
+       One row across the whole card, above both columns, each badge on a
+       single line; badges that do not fit wrap to the next row. Inline
+       blocks rather than flex, which Outlook ignores. #}
     {% if snapshot.change_type %}
-    <div style="margin-bottom: 10px; display: flex; flex-wrap: wrap; gap: 6px;">
+    <div style="margin-bottom: 6px;">
 
         {# WATCHLIST sits beside the change badge on every card of a
            watched house (FR-5.12); it never replaces it. #}
         {% if snapshot.watched %}
-            <span style="background: {{ badge_styles.watchlist.background }}; color: {{ badge_styles.watchlist.color }}; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">{{ badge_styles.watchlist.text }}</span>
+            {{ badge(badge_styles.watchlist.background, badge_styles.watchlist.color, badge_styles.watchlist.text) }}
         {% endif %}
 
         {# RELISTED, DUPLICATE LISTING, POSSIBLE MATCH on a new listing's
            card (FR-4.12), also beside the change badge. #}
         {% for relation in snapshot.relations %}
             {% set style = badge_styles[relation] %}
-            <span style="background: {{ style.background }}; color: {{ style.color }}; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold; border: 1px solid {{ style.color }};">{{ style.text }}</span>
+            {{ badge(style.background, style.color, style.text, border=true) }}
         {% endfor %}
 
         {# OFF THE MARKET is terminal and outranks every other badge.
@@ -26,41 +34,37 @@
            change_type to 'price_change', which would otherwise fall
            through to UPDATED). #}
         {% if snapshot.is_off_the_market %}
-            <span style="background: #343a40; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">OFF THE MARKET</span>
+            {{ badge("#343a40", "white", "OFF THE MARKET") }}
 
         {# --- NEW or sold/under-offer status for first snapshot --- #}
         {% elif snapshot.change_type.value == 'new' %}
             {% if snapshot.is_sold_stc %}
-                <span style="background: #dc3545; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">SOLD STC</span>
+                {{ badge("#dc3545", "white", "SOLD STC") }}
             {% elif snapshot.is_under_offer %}
-                <span style="background: #fd7e14; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">UNDER OFFER</span>
+                {{ badge("#fd7e14", "white", "UNDER OFFER") }}
             {% elif snapshot.is_reserved %}
-                <span style="background: #e8590c; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">RESERVED</span>
+                {{ badge("#e8590c", "white", "RESERVED") }}
             {# Already reduced on Rightmove when first seen - previous price unknown #}
             {% elif snapshot.is_reduced_before_tracking %}
-                <span style="background: #6f42c1; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">PRICE REDUCED</span>
+                {{ badge("#6f42c1", "white", "PRICE REDUCED") }}
             {% else %}
-                <span style="background: #28a745; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">NEW</span>
+                {{ badge("#28a745", "white", "NEW") }}
             {% endif %}
 
         {# --- Price change — always show price badge --- #}
         {% elif snapshot.change_type.value == 'price_change' %}
             {% if snapshot.is_price_reduced %}
-                <span style="background: #6f42c1; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">
-                    PRICE REDUCED (was {{ snapshot.previous_price|format_price }})
-                </span>
+                {{ badge("#6f42c1", "white", "PRICE REDUCED (was " ~ snapshot.previous_price|format_price ~ ")") }}
             {% elif snapshot.is_price_increased %}
-                <span style="background: #ffc107; color: black; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">
-                    PRICE INCREASED (was {{ snapshot.previous_price|format_price }})
-                </span>
+                {{ badge("#ffc107", "black", "PRICE INCREASED (was " ~ snapshot.previous_price|format_price ~ ")") }}
             {% endif %}
             {# Also show sold/under-offer/reserved badge if status warrants it #}
             {% if snapshot.is_sold_stc %}
-                <span style="background: #dc3545; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">SOLD STC</span>
+                {{ badge("#dc3545", "white", "SOLD STC") }}
             {% elif snapshot.is_under_offer %}
-                <span style="background: #fd7e14; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">UNDER OFFER</span>
+                {{ badge("#fd7e14", "white", "UNDER OFFER") }}
             {% elif snapshot.is_reserved %}
-                <span style="background: #e8590c; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">RESERVED</span>
+                {{ badge("#e8590c", "white", "RESERVED") }}
             {% endif %}
 
         {# --- Status change ---
@@ -69,46 +73,47 @@
            non-removed status changes. #}
         {% elif snapshot.change_type.value == 'status_change' %}
             {% if snapshot.is_back_to_market %}
-                <span style="background: #28a745; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">BACK TO MARKET</span>
+                {{ badge("#28a745", "white", "BACK TO MARKET") }}
             {% elif snapshot.is_sold_stc %}
-                <span style="background: #dc3545; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">SOLD STC</span>
+                {{ badge("#dc3545", "white", "SOLD STC") }}
             {% elif snapshot.is_under_offer %}
-                <span style="background: #fd7e14; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">UNDER OFFER</span>
+                {{ badge("#fd7e14", "white", "UNDER OFFER") }}
             {% elif snapshot.is_reserved %}
-                <span style="background: #e8590c; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">RESERVED</span>
+                {{ badge("#e8590c", "white", "RESERVED") }}
             {% else %}
-                <span style="background: #17a2b8; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">
-                    STATUS: {{ snapshot.status or 'AVAILABLE' }} (was {{ snapshot.previous_status or 'AVAILABLE' }})
-                </span>
+                {{ badge("#17a2b8", "white", "STATUS: " ~ (snapshot.status or 'AVAILABLE') ~ " (was " ~ (snapshot.previous_status or 'AVAILABLE') ~ ")") }}
             {% endif %}
 
         {# --- Default: other_change. UPDATED only when the change was not
            an offer type or a flag phrase, which have badges below. --- #}
         {% elif not snapshot.offer_type_changed and not snapshot.flags_appeared %}
-            <span style="background: #6c757d; color: white; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">UPDATED</span>
+            {{ badge("#6c757d", "white", "UPDATED") }}
         {% endif %}
 
         {# FR-3.4: the price qualifier changed, on its own or with the price. #}
         {% if snapshot.offer_type_changed and not snapshot.is_off_the_market %}
             {% set style = badge_styles.offer_type_change %}
-            <span style="background: {{ style.background }}; color: {{ style.color }}; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">
-                {{ style.text }}: {{ snapshot.offer_type }} (was {{ snapshot.previous_offer_type or 'none' }})
-            </span>
+            {{ badge(style.background, style.color, style.text ~ ": " ~ snapshot.offer_type ~ " (was " ~ (snapshot.previous_offer_type or 'none') ~ ")") }}
         {% endif %}
 
         {# FR-3.6: a flag phrase that appeared in the description. #}
         {% for phrase in snapshot.flags_appeared %}
             {% set style = badge_styles.description_flag %}
-            <span style="background: {{ style.background }}; color: {{ style.color }}; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold;">{{ style.text }}: {{ phrase|upper }}</span>
+            {{ badge(style.background, style.color, style.text ~ ": " ~ phrase|upper) }}
         {% endfor %}
 
     </div>
     {% endif %}
 
-    <div style="display: table-row;">
+    {# The two columns as a layout table: it holds in every mail client.
+       The badges stay above it, so they get the card's full width. On a
+       phone the columns stack (the card-col rule in base.html). #}
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+           style="border-collapse: collapse; width: 100%;">
+    <tr>
         {# Left column: Property info (35%) #}
-        <div style="display: table-cell; width: 35%; vertical-align: top; padding-right: 15px;
-                    border-right: 2px solid #e0e0e0;">
+        <td class="card-col card-col-left" style="width: 35%; vertical-align: top; padding: 0 15px 0 0;
+                   border-right: 2px solid #e0e0e0;">
             <h3 style="margin-top: 0; font-size: 18px;">
                 <a href="{{ snapshot.url }}" style="color: #0066cc; text-decoration: none;">
                     {{ snapshot.price|format_price }} -
@@ -165,16 +170,17 @@
                     View on Rightmove
                 </a>
             </p>
-        </div>
+        </td>
 
         {# Right column: Description (65%) #}
-        <div style="display: table-cell; width: 65%; vertical-align: top; padding-left: 15px;">
+        <td class="card-col card-col-right" style="width: 65%; vertical-align: top; padding: 0 0 0 15px;">
             <h4 style="margin-top: 0; margin-bottom: 8px; color: #555; font-size: 14px;">
                 Property Description
             </h4>
             <p style="margin: 0; font-size: 13px; line-height: 1.7; color: #444; text-align: justify;">
                 {{ snapshot.description|truncate_description }}
             </p>
-        </div>
-    </div>
+        </td>
+    </tr>
+    </table>
 </div>

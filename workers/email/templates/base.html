@@ -46,6 +46,28 @@
         .footer p {
             margin: 5px 0;
         }
+        /* Phones: the card's two columns stack, details above the
+           description, each the full width. !important beats the
+           cells' inline styles. Desktop Outlook ignores media queries
+           and keeps the columns, which suits a wide window. */
+        @media only screen and (max-width: 600px) {
+            .content {
+                padding: 12px !important;
+            }
+            .card-col {
+                display: block !important;
+                width: 100% !important;
+                box-sizing: border-box;
+            }
+            .card-col-left {
+                padding: 0 0 12px 0 !important;
+                border-right: none !important;
+                border-bottom: 2px solid #e0e0e0;
+            }
+            .card-col-right {
+                padding: 12px 0 0 0 !important;
+            }
+        }
     </style>
     {% block extra_styles %}{% endblock %}
 </head>

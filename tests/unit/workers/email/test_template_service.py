@@ -405,3 +405,36 @@ class TestEmailAdditions:
         snapshot = _snapshot()
         snapshot.verdict = "SHORTLIST"
         assert "<strong>Verdict:</strong> SHORTLIST" in svc.render_property_updates_email("R", [snapshot])
+
+
+class TestBadgeLayout:
+    """The badges run across the whole card, above both columns, each on
+    one line, so four of them do not crowd the left column."""
+
+    def _html(self, svc):
+        snapshot = _snapshot(change_type=ChangeType.PRICE_CHANGE, price=350000, previous_price=375000)
+        snapshot.status = snapshot.previous_status = "SOLD STC"
+        snapshot.offer_type, snapshot.previous_offer_type = "Offers in Excess of", None
+        snapshot.previous_description = "Nice house."
+        snapshot.description = "Nice house. No onward chain."
+        return svc.render_property_updates_email("R", [snapshot])
+
+    def test_badges_sit_above_the_column_table(self, svc):
+        html = self._html(svc)
+        card = html[html.index("PRICE REDUCED (was £375,000)") - 2000:]
+        badges_end = card.index("DESCRIPTION: NO ONWARD CHAIN")
+        assert card.index('<table role="presentation"') > badges_end
+        for text in ("PRICE REDUCED (was £375,000)", ">SOLD STC<", "OFFER TYPE: Offers in Excess of (was none)"):
+            assert card.index(text) < badges_end + 50
+
+    def test_each_badge_stays_on_one_line_without_flex(self, svc):
+        html = self._html(svc)
+        spans = [s for s in html.split("<span ")[1:] if "font-weight: bold" in s]
+        assert len(spans) == 4
+        assert all("white-space: nowrap" in s and "display: inline-block" in s for s in spans)
+        assert "display: flex" not in html
+
+    def test_columns_stack_on_a_phone(self, svc):
+        html = self._html(svc)
+        assert "@media only screen and (max-width: 600px)" in html
+        assert 'class="card-col card-col-left"' in html and 'class="card-col card-col-right"' in html
