@@ -364,6 +364,9 @@ movePaser/
 │                                    # 024 = listing_matches.photos_compared
 │                                    # 025 = repair run-together addresses
 │                                    # 026 = v_listing_history
+│                                    # 027 = a database built by migrations
+│                                    # gets production's column types and
+│                                    # rules (no change on production)
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner

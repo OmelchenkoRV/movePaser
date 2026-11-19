@@ -74,8 +74,11 @@ async def _scraped(pool, listing_id, branch, *, building="Itest Heron Way", bedr
     (status, days ago)), then its listings row and dwelling the way the
     scraper creates them. Returns the CREATED outcome."""
     async with pool.acquire() as conn:
+        # One address row per listing, with its own display text: production
+        # keeps display addresses unique (Alembic 027).
         address_id = await conn.fetchval(
-            "INSERT INTO addresses (building, display_address) VALUES ($1, $1 || ', Reading') RETURNING id", building)
+            "INSERT INTO addresses (building, display_address) VALUES ($1, $1 || ', Reading, ' || $2) RETURNING id",
+            building, listing_id)
         status_ids = {}
         for name in {s for s, _ in history} | {status}:
             if name:
