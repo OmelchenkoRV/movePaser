@@ -587,7 +587,7 @@ class TestPhotoMatchingAfterImages:
              patch("db.repositories.photos.PHOTO_MATCHING_ON", True):
             yield pool
 
-    async def test_fr713_off_until_the_white_canvas_share_is_set(self):
+    async def test_the_switch_turns_it_off(self):
         from workers.task_handlers import _match_photos_after_images
         with patch("db.repositories.photos.PHOTO_MATCHING_ON", False), \
              patch("db.photo_matching.match_photos", new_callable=AsyncMock) as matching:

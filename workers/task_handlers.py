@@ -302,7 +302,7 @@ async def _match_photos_after_images(listing_id: str, task_id: Optional[int]) ->
     match was stored, so a match with a watched house is pushed now rather
     than after the next scrape (AC-4). Never raises: the images are stored
     already, and the next image task of either listing compares again.
-    Does nothing until PHOTO_MATCHING_ON (db/repositories/photos.py)."""
+    Does nothing while PHOTO_MATCHING_ON (db/repositories/photos.py) is off."""
     from db.repositories.photos import PHOTO_MATCHING_ON
     if not PHOTO_MATCHING_ON:
         return {'skipped': 'photo_matching_off'}
