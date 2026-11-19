@@ -1,14 +1,12 @@
 """
 Unit tests for the management API's frame (FR-10.1, FR-10.3): the token
 check, the rate limit, the write log, the listing ID type and the health
-check. A test router stands in for the watchlist routes, which come later
-in phase 9; the database pool is a fake. The health check against a real
+check. A test router stands in for real routes (the watchlist routes are
+tested in test_watchlist_routes.py); the database pool is a fake. The health check against a real
 database is in tests/integration/test_api_health.py.
 """
 import logging
-from contextlib import asynccontextmanager
 
-import httpx
 import pytest
 from fastapi import APIRouter
 from pydantic import BaseModel
@@ -16,13 +14,10 @@ from pydantic import BaseModel
 from api.app import PROTECTED_ROUTERS, create_app
 from api.settings import MIN_TOKEN_LENGTH, RATE_LIMIT, RATE_WINDOW_SECONDS, ApiSettings
 from api.types import ListingId, ListingIdPath
+from tests.unit.api import helpers
+from tests.unit.api.helpers import AUTH, CLIENT, TOKEN, Clock, FakePool, audit_records, client, running
 
 pytestmark = [pytest.mark.unit]
-
-TOKEN = "k" * 64
-AUTH = {"Authorization": f"Bearer {TOKEN}"}
-CLIENT = "203.0.113.5"
-
 
 # A stand-in for the routes of later issues.
 router = APIRouter()
@@ -47,54 +42,8 @@ async def boom():
     raise RuntimeError("boom")
 
 
-class FakePool:
-    def __init__(self, fail=False):
-        self.fail = fail
-        self.closed = False
-
-    @asynccontextmanager
-    async def acquire(self, timeout=None):
-        if self.fail:
-            raise ConnectionRefusedError("database down")
-        yield self
-
-    async def fetchval(self, sql, timeout=None):
-        return 1
-
-    async def close(self):
-        self.closed = True
-
-
-class Clock:
-    def __init__(self):
-        self.now = 1000.0
-
-    def __call__(self):
-        return self.now
-
-
-def make_app(settings=None, pool=None, clock=None, docs=False):
-    pool = pool or FakePool()
-
-    async def pool_factory():
-        return pool
-    return create_app(settings or ApiSettings(token=TOKEN, docs=docs), pool_factory=pool_factory,
-                      routers=[router], clock=clock or Clock())
-
-
-@asynccontextmanager
-async def running(app):
-    async with app.router.lifespan_context(app):
-        yield
-
-
-def client(app, address=CLIENT):
-    transport = httpx.ASGITransport(app=app, client=(address, 50000), raise_app_exceptions=False)
-    return httpx.AsyncClient(transport=transport, base_url="http://test")
-
-
-def audit_records(caplog):
-    return [r for r in caplog.records if r.name == "api.audit"]
+def make_app(**kwargs):
+    return helpers.make_app([router], **kwargs)
 
 
 # Health check

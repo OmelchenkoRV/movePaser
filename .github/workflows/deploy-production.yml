@@ -149,16 +149,25 @@ jobs:
               build
           EOF
 
-      - name: Stop the worker before migrations
+      - name: Stop the worker and the API before migrations
         run: |
           ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
             cd /opt/movepaser
 
             # Migrations can rename or alter tables the running worker
-            # queries. Stopping it first means no task runs against a
-            # schema it does not expect. The deploy step below starts it
-            # again on the new code; if the migration fails, the step
-            # after it restarts the old worker instead.
+            # and the API query. Stopping them first means no task and no
+            # API request runs against a schema it does not expect. The
+            # deploy step below starts them again on the new code; if the
+            # migration fails, the step after it restarts the old ones
+            # instead. Before the first deploy with the API there is no
+            # api container, so its stop may find nothing to stop.
+            echo "Stopping the API..."
+            docker compose \
+              --env-file .env.prod \
+              -f docker-compose.yml \
+              -f docker-compose.prod.yml \
+              stop api || echo "No API container to stop"
+
             echo "Stopping the worker..."
             docker compose \
               --env-file .env.prod \
@@ -194,7 +203,7 @@ jobs:
             fi
           EOF
 
-      - name: Restart the previous worker if migrations failed
+      - name: Restart the previous worker and API if migrations failed
         if: failure() && steps.migrate.outcome == 'failure'
         run: |
           ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
@@ -204,7 +213,12 @@ jobs:
             # migration leaves the schema as the stopped worker expects it.
             # `start` reuses that stopped container with its old image; it
             # does not pick up the image built above.
-            echo "Migration failed; restarting the previous worker..."
+            echo "Migration failed; restarting the previous API and worker..."
+            docker compose \
+              --env-file .env.prod \
+              -f docker-compose.yml \
+              -f docker-compose.prod.yml \
+              start api || echo "No API container to restart"
             docker compose \
               --env-file .env.prod \
               -f docker-compose.yml \
@@ -262,6 +276,13 @@ jobs:
               -f docker-compose.yml \
               -f docker-compose.prod.yml \
               logs --tail=30 postgres_worker
+
+            echo "Checking API logs..."
+            docker compose \
+              --env-file .env.prod \
+              -f docker-compose.yml \
+              -f docker-compose.prod.yml \
+              logs --tail=10 api
 
             echo "Health check complete"
           EOF

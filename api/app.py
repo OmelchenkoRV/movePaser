@@ -6,11 +6,11 @@ route is under /api, which is the path Caddy sends to this container
 (Caddyfile), so the app needs no root path and its redirects stay right.
 
     GET /api/health      no token: 200 when the database answers, else 503
+    /api/watchlist...    the watchlist routes (watchlist.py, FR-10.2)
 
 Routes that need the token are added through PROTECTED_ROUTERS, which
 include_router() gives the token check, so a route cannot be added
-without it. The watchlist routes (FR-10.2) and the settings routes
-(FR-10.6) come in later issues of phase 9.
+without it. The settings routes (FR-10.6) come later in phase 9.
 
 The database pool is opened when the app starts and closed when it stops.
 It opens no connection until a request needs one, so the API starts, and
@@ -25,6 +25,7 @@ import asyncpg
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from api import watchlist
 from api.audit import AuditLogMiddleware
 from api.security import RateLimitMiddleware, require_token
 from api.settings import RATE_LIMIT, ApiSettings
@@ -35,7 +36,7 @@ PREFIX = "/api"
 HEALTH_TIMEOUT_SECONDS = 3
 
 # Routers whose routes need the token.
-PROTECTED_ROUTERS: tuple = ()
+PROTECTED_ROUTERS: tuple = (watchlist.router,)
 
 
 async def create_pool() -> asyncpg.Pool:
