@@ -408,6 +408,16 @@ class WatchlistRepository:
             )
         return result.endswith(" 1")
 
+    async def set_check_every(self, dwelling_id: int, check_every: timedelta) -> bool:
+        """Change the interval of an active watch (FR-1.3). Returns False
+        when the house has no active watch; it never starts one."""
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE watchlist SET check_every = $2 WHERE dwelling_id = $1 AND active",
+                dwelling_id, check_every,
+            )
+        return result.endswith(" 1")
+
     async def set_hot_until(
         self,
         dwelling_id: int,

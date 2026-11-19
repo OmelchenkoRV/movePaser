@@ -11,5 +11,6 @@ proxy that serves ntfy, under /api.
     security.py   the bearer token check and the rate limit
     audit.py      the log of every write
     types.py      the listing ID type: digits only
+    watchlist.py  the watchlist routes (FR-10.2)
     app.py        create_app(): the app, its database pool and /api/health
 """

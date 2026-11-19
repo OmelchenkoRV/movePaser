@@ -5,7 +5,9 @@ Every POST, PUT, PATCH and DELETE is logged once it is answered, with its
 route, status and outcome: INFO when it succeeded, WARNING when it was
 refused (no token, invalid input, unknown route), ERROR when it failed.
 The route is the template, such as /api/watchlist/{listing_id}, so log
-queries can group by it; the listing ID itself is in `path`.
+queries can group by it; the listing ID itself is in `path`. A route can
+name what its command did in request.state.result (added, not_watched,
+limit_reached ...), which is logged as `result`.
 
 A read is logged only when it is refused for its token or fails. Requests
 refused by the rate limit are not logged here: the limiter logs each
@@ -83,6 +85,7 @@ class AuditLogMiddleware:
                 "path": scope.get("path", "")[:200],
                 "status": status,
                 "outcome": outcome_of(status),
+                "result": (scope.get("state") or {}).get("result"),
                 "client": client_address(scope),
                 "duration_ms": round(seconds * 1000, 1),
             },

@@ -304,7 +304,7 @@ Until step 4, every scrape logs `Watchlist pushes are off: NTFY_TOPIC is not set
 
 ### Management API
 
-A small FastAPI app (`api/`, started by `run_api.py`) runs as a second container from the worker's image (`api` in `docker-compose.prod.yml`) and calls the same repositories as the CLIs. It publishes no port: Caddy serves it over HTTPS at `https://<NTFY_DOMAIN>/api/`, beside ntfy. Every route but the health check needs the bearer token from `API_TOKEN`, each client address gets 30 requests a minute (then 429 with `Retry-After`), listing IDs must be digits only, and every write is logged with its route and outcome (`logger: api.audit` in Loki). The watchlist routes come next; for now the app has the health check.
+A small FastAPI app (`api/`, started by `run_api.py`) runs as a second container from the worker's image (`api` in `docker-compose.prod.yml`) and calls the same repositories as the CLIs. It publishes no port: Caddy serves it over HTTPS at `https://<NTFY_DOMAIN>/api/`, beside ntfy. Every route but the health check needs the bearer token from `API_TOKEN`, each client address gets 30 requests a minute (then 429 with `Retry-After`), listing IDs must be digits only, and every write is logged with its route and outcome (`logger: api.audit` in Loki). The watchlist routes run the same commands as `manage_watchlist.py` (`db/watchlist_commands.py`), so they follow the same rules and limits.
 
 1. Make a token: `openssl rand -hex 32`. A token under 32 characters is ignored, and the API then answers every route but the health check with 503.
 2. Add it as the GitHub Actions secret `API_TOKEN` and deploy.
@@ -312,8 +312,26 @@ A small FastAPI app (`api/`, started by `run_api.py`) runs as a second container
 
    ```bash
    curl https://ntfy.example.com/api/health                       # {"status":"ok"}, no token needed
-   curl -H "Authorization: Bearer $API_TOKEN" https://ntfy.example.com/api/...
+   curl -H "Authorization: Bearer $API_TOKEN" https://ntfy.example.com/api/watchlist
    ```
+
+The watchlist routes (a house is named by any of its listing IDs):
+
+| Route | Body | Does |
+|---|---|---|
+| `GET /api/watchlist[?all=true]` | | watched houses with their listings, agents, prices and statuses |
+| `POST /api/watchlist` | `{"listing_id": "123456789", "reason": "auction soon", "every": "8h"}` | watch the house (201), or update its reason and interval (200) |
+| `PATCH /api/watchlist/{listing_id}` | `{"every": "4h"}` | change the interval (at least `1h`) |
+| `PUT /api/watchlist/{listing_id}/hot` | `{"until": "2026-12-03"}` (or `2026-12-02T18:00`, `48h`) | check it hourly until then |
+| `DELETE /api/watchlist/{listing_id}/hot` | | back to its own interval |
+| `DELETE /api/watchlist/{listing_id}` | | stop watching; the entry is kept |
+
+```bash
+curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
+     -d '{"listing_id": "123456789", "reason": "auction soon"}' https://ntfy.example.com/api/watchlist
+```
+
+A listing that is not part of a watched house gets 404, the house limits 409, invalid input 422, and a new listing whose page cannot be read 502 (or 422 when it is removed or names no agent). Every answer carries an `outcome` (`added`, `updated`, `not_watched`, `limit_reached` ...), which the write log records as `result`.
 
 `API_DOCS=true` in the container's environment serves the OpenAPI schema and docs at `/api/docs`; they are off by default, because they need no token. An ntfy topic named `api` would be hidden behind the API, so the topic must have another name.
 
@@ -323,7 +341,7 @@ A small FastAPI app (`api/`, started by `run_api.py`) runs as a second container
 
 ```
 movePaser/
-├── api/                             # management API (phase 9): token, rate limit, write log, /api/health
+├── api/                             # management API (phase 9): token, rate limit, write log, health, watchlist routes
 ├── run_api.py                       # serves the API with uvicorn (the `api` container)
 ├── scraper/
 │   ├── pages/                       # Page Object Model (search + detail)
@@ -339,6 +357,7 @@ movePaser/
 │   ├── seed_test_data.sql           # fixtures for email integration tests
 │   ├── matching.py                  # matcher: new listing vs candidates, merge on MATCH
 │   ├── photo_matching.py            # photo matching after the image task (pHash, tier 1)
+│   ├── watchlist_commands.py        # watchlist add/rm/hot/interval, shared by the CLI and the API
 │   ├── repositories/                # agents, listings, dwellings (merge/split), matches,
 │   │                                # relations (relist/duplicate), verdicts, watchlist, push_log
 │   ├── create_properties_view.sql   # latest_properties_with_full_location, one row per house

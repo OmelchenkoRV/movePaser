@@ -34,37 +34,27 @@ import re
 import sys
 from datetime import datetime, timedelta
 from typing import Awaitable, Callable, Optional
-from zoneinfo import ZoneInfo
 
-import aiohttp
 import asyncpg
 
+from db import watchlist_commands as commands
 from db.config import DB_CONFIG
-from db.repositories.agents import AgentRepository
-from db.repositories.dwellings import DwellingRepository
-from db.repositories.listings import ListingRepository
 from db.repositories.watchlist import (
     ADDED, HOT_CHECK_EVERY, LIMIT_REACHED, MAX_HOT_HOUSES, MAX_WATCHED_HOUSES,
     NOT_WATCHED, REACTIVATED, WatchlistRepository,
 )
-
-LONDON = ZoneInfo("Europe/London")
-MIN_CHECK_EVERY = timedelta(hours=1)
-PROPERTY_URL = "https://www.rightmove.co.uk/properties/{}"
-
-_DURATION = re.compile(
-    r"^\s*(\d+)\s*(m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\s*$", re.IGNORECASE
+# The parsing and the rules are shared with the API (db/watchlist_commands.py);
+# they are imported here under the names the other CLIs use.
+from db.watchlist_commands import (  # noqa: F401
+    LONDON, MIN_CHECK_EVERY, PROPERTY_URL, fmt_interval, light_fetch, parse_check_every,
+    parse_duration, parse_until,
 )
-
+from db.watchlist_commands import InvalidInput as UsageError
 
 _HOUSE_LIMIT = (
     f"Refused: {MAX_WATCHED_HOUSES} houses are already watched, the most allowed. "
     "Stop watching one with `rm <listing_id>` first."
 )
-
-
-class UsageError(ValueError):
-    """Bad command-line input, reported without a traceback."""
 
 
 def parse_listing_id(text: str) -> str:
@@ -73,59 +63,6 @@ def parse_listing_id(text: str) -> str:
     if not match:
         raise UsageError(f"Not a listing ID or Rightmove property URL: {text!r}")
     return match.group(1)
-
-
-def parse_duration(text: str) -> timedelta:
-    match = _DURATION.match(text)
-    if not match:
-        raise UsageError(f"Not a duration: {text!r} (use for example 30m, 8h or 2d)")
-    amount, unit = int(match.group(1)), match.group(2).lower()
-    if unit.startswith("m"):
-        return timedelta(minutes=amount)
-    if unit.startswith("h"):
-        return timedelta(hours=amount)
-    return timedelta(days=amount)
-
-
-def parse_check_every(text: Optional[str]) -> Optional[timedelta]:
-    if text is None:
-        return None
-    every = parse_duration(text)
-    if every < MIN_CHECK_EVERY:
-        raise UsageError("The check interval must be at least 1 hour")
-    return every
-
-
-def parse_until(text: str, now: Optional[datetime] = None) -> Optional[datetime]:
-    """End of the hot window as an aware datetime, or None for "off"."""
-    now = now or datetime.now(LONDON)
-    if text.strip().lower() in ("off", "none", "clear"):
-        return None
-    if _DURATION.match(text):
-        until = now + parse_duration(text)
-    else:
-        try:
-            until = datetime.fromisoformat(text.strip())
-        except ValueError:
-            raise UsageError(
-                f"Not a date, time or duration: {text!r} (use 2026-12-03, 2026-12-02T18:00, 48h or off)"
-            ) from None
-        if until.tzinfo is None:
-            until = until.replace(tzinfo=LONDON)
-    if until <= now:
-        raise UsageError(f"The hot window must end in the future: {until:%Y-%m-%d %H:%M}")
-    return until
-
-
-def fmt_interval(every: Optional[timedelta]) -> str:
-    if every is None:
-        return "-"
-    minutes = int(every.total_seconds() // 60)
-    if minutes % 1440 == 0:
-        return f"{minutes // 1440}d"
-    if minutes % 60 == 0:
-        return f"{minutes // 60}h"
-    return f"{minutes}m"
 
 
 def fmt_time(value: Optional[datetime]) -> str:
@@ -141,38 +78,6 @@ def fmt_address(watch: dict) -> str:
     return ", ".join(parts) or "(no address yet)"
 
 
-async def light_fetch(listing_id: str):
-    """One plain HTTP read of the listing page, as the freshness audit does."""
-    from workers.freshness_audit import BROWSER_UA, check_property
-
-    headers = {"User-Agent": BROWSER_UA, "Accept": "text/html,application/xhtml+xml"}
-    async with aiohttp.ClientSession(headers=headers) as session:
-        return await check_property(session, listing_id, asyncio.Semaphore(1))
-
-
-async def _first_sight(pool, listing_id: str, fetch) -> Optional[dict]:
-    """FR-1.5: give a listing with no listings row its agent, its queue entry
-    and its dwelling, or explain why not."""
-    signal = await fetch(listing_id)
-    if signal.error is not None:
-        print(f"Refused: could not fetch listing {listing_id} ({signal.error}).")
-        return None
-    if signal.removed:
-        print(f"Refused: listing {listing_id} has been removed from Rightmove, so its agent cannot be read.")
-        return None
-    if signal.branch_id is None:
-        print(f"Refused: no agent found on the page of listing {listing_id}.")
-        return None
-
-    agent_id = await AgentRepository(pool).get_or_create(str(signal.branch_id), signal.branch_name)
-    listings = ListingRepository(pool)
-    queued = await listings.ensure_listing_state(listing_id, PROPERTY_URL.format(listing_id))
-    await listings.record_live_scrape(listing_id, agent_id)
-    print(f"Listing {listing_id} ({signal.branch_name or 'agent ' + str(signal.branch_id)}) "
-          f"{'queued for its first full scrape' if queued else 'is already queued'}.")
-    return await DwellingRepository(pool).for_listing(listing_id)
-
-
 async def add_watch(
     pool,
     listing_id: str,
@@ -180,25 +85,28 @@ async def add_watch(
     every: Optional[timedelta] = None,
     fetch: Callable[[str], Awaitable] = light_fetch,
 ) -> int:
-    dwelling = await DwellingRepository(pool).for_listing(listing_id)
-    if dwelling is None:
-        # A new listing means a new house, so refuse before the fetch.
-        if await WatchlistRepository(pool).active_count() >= MAX_WATCHED_HOUSES:
-            print(_HOUSE_LIMIT)
-            return 1
-        dwelling = await _first_sight(pool, listing_id, fetch)
-        if dwelling is None:
-            return 1
-
-    outcome = await WatchlistRepository(pool).add(dwelling["id"], listing_id, reason, every)
-    if outcome == LIMIT_REACHED:
+    result = await commands.add(pool, listing_id, reason, every, fetch)
+    if result.outcome == LIMIT_REACHED:
         print(_HOUSE_LIMIT)
         return 1
-    watch = await WatchlistRepository(pool).get(dwelling["id"])
+    if result.outcome == commands.FETCH_FAILED:
+        print(f"Refused: could not fetch listing {listing_id} ({result.error}).")
+        return 1
+    if result.outcome == commands.LISTING_REMOVED:
+        print(f"Refused: listing {listing_id} has been removed from Rightmove, so its agent cannot be read.")
+        return 1
+    if result.outcome == commands.NO_AGENT:
+        print(f"Refused: no agent found on the page of listing {listing_id}.")
+        return 1
+
+    if result.first_sight:
+        print(f"Listing {listing_id} ({result.first_sight.agent}) "
+              f"{'queued for its first full scrape' if result.first_sight.queued else 'is already queued'}.")
+    watch, dwelling = result.watch, result.dwelling
     house = f"house {dwelling['id']} ({fmt_address(dwelling)})"
     every_text = f"checked every {fmt_interval(watch['check_every'])}"
-    if outcome in (ADDED, REACTIVATED):
-        verb = "Watching" if outcome == ADDED else "Watching again"
+    if result.outcome in (ADDED, REACTIVATED):
+        verb = "Watching" if result.outcome == ADDED else "Watching again"
         print(f"{verb} {house} via listing {listing_id}, {every_text}.")
     else:
         print(f"Already watching {house} via listing {watch['added_via_listing_id']}; "
@@ -207,30 +115,28 @@ async def add_watch(
 
 
 async def remove_watch(pool, listing_id: str) -> int:
-    dwelling = await DwellingRepository(pool).for_listing(listing_id)
-    if dwelling is None or not await WatchlistRepository(pool).deactivate(dwelling["id"]):
+    result = await commands.remove(pool, listing_id)
+    if not result.ok:
         print(f"Listing {listing_id} is not part of a watched house.")
         return 1
-    print(f"Stopped watching house {dwelling['id']} ({fmt_address(dwelling)}). The entry is kept.")
+    print(f"Stopped watching house {result.dwelling['id']} ({fmt_address(result.dwelling)}). The entry is kept.")
     return 0
 
 
 async def set_hot(pool, listing_id: str, until: Optional[datetime]) -> int:
-    dwelling = await DwellingRepository(pool).for_listing(listing_id)
-    outcome = NOT_WATCHED
-    if dwelling is not None:
-        outcome = await WatchlistRepository(pool).set_hot_until(dwelling["id"], until)
-    if outcome == NOT_WATCHED:
+    result = await commands.set_hot(pool, listing_id, until)
+    if result.outcome == NOT_WATCHED:
         print(f"Listing {listing_id} is not part of a watched house.")
         return 1
-    if outcome == LIMIT_REACHED:
+    if result.outcome == LIMIT_REACHED:
         print(f"Refused: {MAX_HOT_HOUSES} houses are already in a hot window, the most allowed. "
               "Clear one with `hot <listing_id> off` first.")
         return 1
     if until is None:
-        print(f"House {dwelling['id']} is back on its own interval.")
+        print(f"House {result.dwelling['id']} is back on its own interval.")
     else:
-        print(f"House {dwelling['id']} is checked every {fmt_interval(HOT_CHECK_EVERY)} until {fmt_time(until)}.")
+        print(f"House {result.dwelling['id']} is checked every {fmt_interval(HOT_CHECK_EVERY)} "
+              f"until {fmt_time(until)}.")
     return 0
 
 
