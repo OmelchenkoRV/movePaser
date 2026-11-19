@@ -386,7 +386,15 @@ curl http://localhost:9000/minio/health/live
 ```
 
 **Access MinIO Console**:
-- URL: http://YOUR_VPS_IP:9001
+
+MinIO's ports are published on the VPS's loopback address only (the
+bucket allows downloads without a login), so open an SSH tunnel first:
+
+```bash
+ssh -L 9001:127.0.0.1:9001 root@YOUR_VPS_IP
+```
+
+- URL: http://localhost:9001
 - Username: minioadmin
 - Password: (your MINIO_ROOT_PASSWORD)
 
