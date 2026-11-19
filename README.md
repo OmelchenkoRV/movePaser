@@ -157,6 +157,8 @@ Relist, duplicate listing and possible match are derived from the dwelling and s
 
 The analytics views `latest_properties_with_full_location` and `properties_summary_market` return one row per house, from its representative listing in `v_dwelling_latest`: a house advertised by two agents, or relisted, counts once, and is off the market only when all its listings are. They end with `dwelling_id`, `live_listings`, `first_added_on` (the earliest `added_on` across the house's listings) and `verdict`. The two view files live outside Alembic, so after a change they are re-applied by hand, each in one transaction: `psql -1 -v ON_ERROR_STOP=1 -f db/create_properties_view.sql`, then the same for `db/create_context_views.sql`.
 
+`v_listing_history` (Alembic `026`) is every snapshot with `valid_during`, the period it was current: from its `created_at` up to the listing's next snapshot, open for the latest. The listings as they stood at a moment are one filter, `SELECT * FROM v_listing_history WHERE valid_during @> timestamp '2026-10-01 12:00'`. The period starts when the scraper saw the change, not when it happened on Rightmove.
+
 ### 3. Immutable snapshot history
 
 The `listing_snapshots` table never UPDATEs listing data — every meaningful change is a new row. `has_changes(listing_id, new_data)` in `db/database.py` compares against the latest row on the tracked fields:
@@ -358,6 +360,10 @@ movePaser/
 │                                    # push log, v_dwelling_latest; one
 │                                    # dwelling per existing listing
 │                                    # 022 = watchlist_check every 15 min
+│                                    # 023 = dwelling verdicts
+│                                    # 024 = listing_matches.photos_compared
+│                                    # 025 = repair run-together addresses
+│                                    # 026 = v_listing_history
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner
