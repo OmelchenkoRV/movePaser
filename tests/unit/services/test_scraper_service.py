@@ -105,6 +105,26 @@ class TestScraperService:
 
         assert len(result) == 0
 
+    @pytest.mark.parametrize("empty_page, level", [(1, "WARNING"), (2, "INFO")])
+    async def test_an_empty_page_warns_only_when_it_is_the_first(
+        self, scraper_service, mock_search_results_page, mock_property_state_service, caplog, empty_page, level
+    ):
+        """An empty page after the first is how the results end; only an
+        empty first page means the search is broken."""
+        import logging
+        pages = [[("1", "https://www.rightmove.co.uk/properties/1", 300000, None)]] * (empty_page - 1) + [[]]
+        mock_search_results_page.get_property_cards = AsyncMock(side_effect=pages)
+        mock_search_results_page.has_property_cards = AsyncMock(side_effect=[True] * (empty_page - 1) + [False])
+        mock_property_state_service.manager.insert_discovered_urls_batch_with_hash = AsyncMock(
+            return_value={'inserted': 0, 'reset': 0, 'skipped': 0}
+        )
+
+        with caplog.at_level(logging.INFO):
+            await scraper_service.discover_urls("https://test.url")
+
+        records = [r for r in caplog.records if r.getMessage() == "Phase 1: no property cards found on page"]
+        assert [(r.levelname, r.page_number) for r in records] == [(level, empty_page)]
+
     async def test_discover_urls_stops_at_max_pages(
         self,
         scraper_service,
