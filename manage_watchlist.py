@@ -92,6 +92,10 @@ async def add_watch(
     if result.outcome == commands.FETCH_FAILED:
         print(f"Refused: could not fetch listing {listing_id} ({result.error}).")
         return 1
+    if result.outcome == commands.LISTING_NOT_FOUND:
+        print(f"Refused: listing {listing_id} was not found on Rightmove "
+              "(the ID does not exist, or its page was taken down).")
+        return 1
     if result.outcome == commands.LISTING_REMOVED:
         print(f"Refused: listing {listing_id} has been removed from Rightmove, so its agent cannot be read.")
         return 1

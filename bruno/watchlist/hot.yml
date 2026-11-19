@@ -1,0 +1,27 @@
+info:
+  name: Set the hot window
+  type: http
+  seq: 4
+
+http:
+  method: PUT
+  url: "{{baseUrl}}/watchlist/{{listingId}}/hot"
+  body:
+    type: json
+    data: |-
+      {
+        "until": "48h"
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: |-
+  Check the house hourly until `until`: a date (2026-12-03 is the start of that day, London time),
+  a date and time (2026-12-02T18:00), a duration from now (48h, 3d), or "off" to clear it.
+  At most 10 houses are in a hot window at once (409).

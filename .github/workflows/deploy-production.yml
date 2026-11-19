@@ -5,7 +5,7 @@ on:
   # must pass before the deploy job runs - no dependency on the CI workflow.
   push:
     branches: [main]
-    paths-ignore: ['**.md', 'docs/**', 'graphify-out/**', '.claude/**']
+    paths-ignore: ['**.md', 'docs/**', 'graphify-out/**', '.claude/**', 'bruno/**']
   workflow_dispatch:
 
 jobs:

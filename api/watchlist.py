@@ -18,7 +18,8 @@ times take the CLI's forms: every "8h", "2d" (at least 1h); until
     201  a house is watched (again)            200  any other change
     404  the listing is not part of a watched house
     409  the house limit or the hot-house limit is reached (NFR-1)
-    422  invalid input, or a new listing that is removed or names no agent
+    422  invalid input, or a new listing that Rightmove has no page for,
+         that its agent removed, or whose page names no agent
     502  the light fetch of a new listing failed (FR-1.5)
 
 Each answer carries the command's outcome, which the write log records
@@ -68,7 +69,7 @@ _STATUS = {
     ADDED: 201, REACTIVATED: 201,
     NOT_WATCHED: 404,
     LIMIT_REACHED: 409,
-    commands.LISTING_REMOVED: 422, commands.NO_AGENT: 422,
+    commands.LISTING_NOT_FOUND: 422, commands.LISTING_REMOVED: 422, commands.NO_AGENT: 422,
     commands.FETCH_FAILED: 502,
 }
 
@@ -160,6 +161,8 @@ async def add_watch(request: Request, body: WatchIn, fetch: Callable = Depends(g
     return await _run(request, commands.add, body.listing_id, body.reason, every, fetch, refusals={
         LIMIT_REACHED: f"{MAX_WATCHED_HOUSES} houses are already watched, the most allowed.",
         commands.FETCH_FAILED: f"Could not fetch listing {body.listing_id} from Rightmove.",
+        commands.LISTING_NOT_FOUND: f"Listing {body.listing_id} was not found on Rightmove: "
+                                    "the ID does not exist, or its page was taken down.",
         commands.LISTING_REMOVED: f"Listing {body.listing_id} has been removed from Rightmove, "
                                   "so its agent cannot be read.",
         commands.NO_AGENT: f"No agent found on the page of listing {body.listing_id}.",

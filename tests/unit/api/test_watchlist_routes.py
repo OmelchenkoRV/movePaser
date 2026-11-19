@@ -108,7 +108,8 @@ async def test_add_without_a_reason_or_interval_passes_none(api, fake):
 
 @pytest.mark.parametrize("outcome, status", [
     (ADDED, 201), (REACTIVATED, 201), (UPDATED, 200),
-    (LIMIT_REACHED, 409), (commands.LISTING_REMOVED, 422), (commands.NO_AGENT, 422),
+    (LIMIT_REACHED, 409), (commands.LISTING_NOT_FOUND, 422), (commands.LISTING_REMOVED, 422),
+    (commands.NO_AGENT, 422),
     (commands.FETCH_FAILED, 502),
 ])
 async def test_each_add_outcome_has_its_status(api, fake, outcome, status):
@@ -117,6 +118,15 @@ async def test_each_add_outcome_has_its_status(api, fake, outcome, status):
     assert (r.status_code, r.json()["outcome"]) == (status, outcome)
     if status >= 400:
         assert r.json()["detail"] and "house" not in r.json()
+
+
+async def test_an_id_rightmove_does_not_know_is_not_found_rather_than_removed(api, fake):
+    fake.outcome = commands.LISTING_NOT_FOUND
+    r = await api.post("/api/watchlist", json={"listing_id": LISTING}, headers=AUTH)
+    assert r.status_code == 422
+    assert r.json() == {"outcome": "listing_not_found",
+                        "detail": f"Listing {LISTING} was not found on Rightmove: "
+                                  "the ID does not exist, or its page was taken down."}
 
 
 @pytest.mark.parametrize("body", [
