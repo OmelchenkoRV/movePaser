@@ -3,9 +3,14 @@ services:
   minio:
     image: minio/minio:latest
     container_name: rightmove_minio
+    # Published on loopback only, here and on the VPS: the setup below
+    # makes the bucket downloadable without a login, and the worker
+    # reaches MinIO over the compose network (minio:9000) anyway. On the
+    # VPS, reach the console through an SSH tunnel:
+    #   ssh -L 9001:127.0.0.1:9001 root@<vps>   then http://localhost:9001
     ports:
-      - "9000:9000"      # API
-      - "9001:9001"      # Console UI
+      - "127.0.0.1:9000:9000"      # API
+      - "127.0.0.1:9001:9001"      # Console UI
     environment:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
