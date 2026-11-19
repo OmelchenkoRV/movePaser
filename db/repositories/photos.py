@@ -20,16 +20,23 @@ import asyncpg
 
 logger = logging.getLogger(__name__)
 
-# FR-7.13: photo matching after the image task starts only once the
-# white-canvas share has been set from the plans the backfill finds.
-# Until then photos are hashed, and manage_photos.py compares and matches
-# by hand.
-PHOTO_MATCHING_ON = False
+# FR-7.5: photo matching runs after each image task. Off until the
+# white-canvas share had been checked against real images (FR-7.13).
+PHOTO_MATCHING_ON = True
 
 MAX_HASH_DISTANCE = 8           # FR-7.4: two photos match within 8 of 64 bits
 MIN_PHOTO_PAIRS = 2             # FR-7.4: two listings match on 2 photo pairs
 FREQUENT_HASH_DWELLINGS = 5     # FR-7.3: a hash in more dwellings is ignored
-WHITE_CANVAS_SHARE = 0.50       # FR-7.13: from this share an image is white canvas
+# FR-7.13: from this share an image is white canvas. Checked in November
+# 2026 on the 400 whitest of 52,900 stored images (white share 0.38 to
+# 0.87): the galleries hold Google map screenshots, broadband and local
+# area cards, floorplans and planning drawings, and no single share
+# separates them from bright photos. Of the 327 images from 0.50, 302 are
+# maps, cards or drawings and 25 are bright rooms; of the 73 from 0.38 to
+# 0.49, 26 are maps or drawings. A higher share lets more drawings in to
+# save a few photos, a lower one loses more photos than it removes
+# drawings, so 0.50 stays.
+WHITE_CANVAS_SHARE = 0.50
 WIDE_CANDIDATE_METRES = 200     # FR-7.7: pins this far apart, same street
 
 # (image_key, phash, white_ratio)
