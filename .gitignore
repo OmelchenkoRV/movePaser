@@ -136,3 +136,7 @@ minio_storage
 
 # Markup files
 *.mdnul
+
+# Graphify
+/graphify-out/
+
