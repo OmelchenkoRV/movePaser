@@ -44,12 +44,19 @@ PROPERTY_URL = "https://www.rightmove.co.uk/properties/{}"
 # Outcomes beyond the repository's ADDED, REACTIVATED, UPDATED,
 # LIMIT_REACHED, HOT_SET, HOT_CLEARED and NOT_WATCHED.
 FETCH_FAILED = "fetch_failed"          # FR-1.5: the light fetch of a new listing failed
-LISTING_REMOVED = "listing_removed"    # ... the listing has been removed from Rightmove
+LISTING_NOT_FOUND = "listing_not_found"  # ... Rightmove has no page for the ID (404 or 410)
+LISTING_REMOVED = "listing_removed"    # ... its page says the agent removed it
 NO_AGENT = "no_agent"                  # ... the page names no agent
 DEACTIVATED = "deactivated"
 INTERVAL_SET = "interval_set"
 
 SUCCEEDED = frozenset({ADDED, REACTIVATED, UPDATED, DEACTIVATED, HOT_SET, HOT_CLEARED, INTERVAL_SET})
+
+# Rightmove answers an ID it has no listing for with 404 or 410. A listing
+# its agent removed usually keeps its page, with the removal banner, so a
+# 404 is reported as not found: the ID does not exist, or its page was
+# taken down; the two cannot be told apart.
+_NOT_FOUND_STATUSES = (404, 410)
 
 _DURATION = re.compile(
     r"^\s*(\d{1,6})\s*(m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)\s*$", re.IGNORECASE
@@ -168,12 +175,22 @@ async def _first_sight(pool, listing_id: str, fetch) -> Result:
     entry and its dwelling, or say why not. Nothing is written when the
     fetch fails."""
     signal = await fetch(listing_id)
+    refused = None
     if signal.error is not None:
-        return Result(FETCH_FAILED, listing_id, error=str(signal.error))
-    if signal.removed:
-        return Result(LISTING_REMOVED, listing_id)
-    if signal.branch_id is None:
-        return Result(NO_AGENT, listing_id)
+        refused = Result(FETCH_FAILED, listing_id, error=str(signal.error))
+    elif signal.removed and getattr(signal, "http_status", None) in _NOT_FOUND_STATUSES:
+        refused = Result(LISTING_NOT_FOUND, listing_id)
+    elif signal.removed:
+        refused = Result(LISTING_REMOVED, listing_id)
+    elif signal.branch_id is None:
+        refused = Result(NO_AGENT, listing_id)
+    if refused is not None:
+        logger.info(
+            "Watch refused: the page of a new listing gives no agent",
+            extra={"listing_id": listing_id, "outcome": refused.outcome,
+                   "http_status": getattr(signal, "http_status", None)},
+        )
+        return refused
 
     agent_id = await AgentRepository(pool).get_or_create(str(signal.branch_id), signal.branch_name)
     listings = ListingRepository(pool)

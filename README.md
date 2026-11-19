@@ -331,7 +331,7 @@ curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application
      -d '{"listing_id": "123456789", "reason": "auction soon"}' https://ntfy.example.com/api/watchlist
 ```
 
-A listing that is not part of a watched house gets 404, the house limits 409, invalid input 422, and a new listing whose page cannot be read 502 (or 422 when it is removed or names no agent). Every answer carries an `outcome` (`added`, `updated`, `not_watched`, `limit_reached` ...), which the write log records as `result`.
+A listing that is not part of a watched house gets 404, the house limits 409, invalid input 422, and a new listing whose page cannot be read 502 (or 422 when Rightmove has no page for the ID, the agent removed it, or it names no agent). Every answer carries an `outcome` (`added`, `updated`, `not_watched`, `limit_reached` ...), which the write log records as `result`.
 
 Every route is also in a [Bruno](https://www.usebruno.com) collection in `bruno/`. Open the folder in Bruno, copy `bruno/.env.sample` to `bruno/.env` (git ignores it) and fill in the base URL and the token, then choose the Production environment and set `listingId` there. The requests inherit the token from the collection; Health sends none.
 

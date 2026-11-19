@@ -11,6 +11,7 @@ docs:
     The watchlist routes (FR-10.2). They run the same commands as manage_watchlist.py.
 
     404 the listing is not part of a watched house; 409 the house limit (20) or the hot-house limit (10);
-    422 invalid input, or a new listing that is removed or names no agent; 502 the page of a new listing
+    422 invalid input, or a new listing that Rightmove has no page for, that its agent removed, or that
+    names no agent; 502 the page of a new listing
     could not be fetched. Every answer carries an `outcome`.
   type: text/markdown

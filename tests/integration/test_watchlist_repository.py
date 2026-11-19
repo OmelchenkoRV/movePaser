@@ -156,15 +156,17 @@ async def test_fr15_never_scraped_listing_is_fetched_queued_and_watched(pool):
     assert (await WatchlistRepository(pool).get(listing["dwelling_id"]))["active"] is True
 
 
-@pytest.mark.parametrize("signal", [
-    _signal(error="HTTP 503"),
-    _signal(removed=True),
-    _signal(),                      # page read, but no agent on it
+@pytest.mark.parametrize("signal, says", [
+    (_signal(error="HTTP 503"), "could not fetch listing"),
+    (_signal(removed=True, http_status=404), "was not found on Rightmove"),   # an ID Rightmove does not know
+    (_signal(removed=True, http_status=200), "has been removed from Rightmove"),
+    (_signal(), "no agent found"),                                            # page read, but no agent on it
 ])
-async def test_fr15_add_is_refused_when_the_fetch_fails(pool, signal):
+async def test_fr15_add_is_refused_when_the_fetch_fails(pool, signal, says, capsys):
     fetch = _fetch(signal)
 
     assert await cli.add_watch(pool, IDS[7], fetch=fetch) == 1
+    assert says in capsys.readouterr().out
 
     async with pool.acquire() as conn:
         assert await conn.fetchval("SELECT count(*) FROM listings WHERE listing_id = $1", IDS[7]) == 0

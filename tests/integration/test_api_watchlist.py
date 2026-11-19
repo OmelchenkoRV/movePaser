@@ -145,7 +145,9 @@ async def test_a_never_scraped_listing_is_fetched_queued_and_watched(api, pool, 
 
 @pytest.mark.parametrize("signal, status, outcome", [
     (dict(error="HTTP 503"), 502, "fetch_failed"),
-    (dict(removed=True), 422, "listing_removed"),
+    (dict(removed=True, http_status=404), 422, "listing_not_found"),     # an ID Rightmove does not know
+    (dict(removed=True, http_status=410), 422, "listing_not_found"),
+    (dict(removed=True, http_status=200), 422, "listing_removed"),       # the page with the removal banner
     (dict(), 422, "no_agent"),
 ])
 async def test_a_failed_fetch_refuses_the_add_and_writes_nothing(api, pool, fetch, signal, status, outcome):
