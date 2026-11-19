@@ -37,8 +37,8 @@ def _http(bodies):
 def _run(image_task, bodies):
     saved = {}
 
-    def save(listing_id, keys, rows):
-        saved.update(listing_id=listing_id, keys=keys, rows=rows)
+    def save(listing_id, keys, rows, attempted=None):
+        saved.update(listing_id=listing_id, keys=keys, rows=rows, attempted=attempted)
 
         async def done():
             return None
@@ -68,4 +68,5 @@ def test_a_photo_that_cannot_be_read_is_still_stored(image_task, caplog):
 
     assert result["images_saved"] == 2 and result["images_hashed"] == 1
     assert [r[0] for r in saved["rows"]] == ["properties/100/1.jpg"]
+    assert saved["attempted"] == 2
     assert any(r.getMessage().startswith("Could not fingerprint image") for r in caplog.records)

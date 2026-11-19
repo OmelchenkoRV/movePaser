@@ -4,13 +4,16 @@ of near-white pixels (FR-7.1 to FR-7.4, FR-7.13).
 
 Image keys are positional (properties/<id>/0.jpg, 1.jpg and so on), so a
 later scrape can store a different picture under the same key. Storing a
-listing's photos therefore replaces the rows of the keys it stored and
-removes the rows of every other key of that listing.
+listing's photos therefore replaces the rows of the keys it stored, and
+keeps the rows of its other keys: those objects are still in MinIO and
+still show the same house, from an earlier gallery (FR-7.1). Only the
+backfill removes rows, for objects that are no longer in MinIO.
 
 The thresholds of photo matching live here too (NFR-8).
 """
 import json
 import logging
+from datetime import datetime
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import asyncpg
@@ -39,9 +42,9 @@ _UPSERT_SQL = """
        SET phash = EXCLUDED.phash, white_ratio = EXCLUDED.white_ratio, created_at = now()
 """
 
-_REMOVE_OTHERS_SQL = """
+_REMOVE_SQL = """
     DELETE FROM listing_image_hashes
-    WHERE listing_id = $1 AND NOT (image_key = ANY($2::text[]))
+    WHERE listing_id = $1 AND image_key = ANY($2::text[])
 """
 
 HASHES_FOR_LISTINGS_SQL = """
@@ -62,21 +65,24 @@ FREQUENT_HASHES_SQL = """
     HAVING count(DISTINCT l.dwelling_id) > $2
 """
 
-# FR-7.2: each listing's stored image keys, from its latest snapshot that
-# has any. $1 = listing IDs to limit to, or NULL for all.
-STORED_IMAGES_SQL = """
-    SELECT DISTINCT ON (listing_id) listing_id, minio_images
+# What the listing's last image task stored: the minio_images of its
+# latest snapshot that has any. The scraper compares the gallery size with
+# the gallery it sees, to fetch the photos again when it has grown.
+LAST_STORED_IMAGES_SQL = """
+    SELECT minio_images
     FROM listing_snapshots
-    WHERE minio_images IS NOT NULL
-      AND ($1::text[] IS NULL OR listing_id = ANY($1::text[]))
-    ORDER BY listing_id, created_at DESC
+    WHERE listing_id = $1 AND minio_images IS NOT NULL
+    ORDER BY created_at DESC
+    LIMIT 1
 """
 
-HASHED_KEYS_SQL = """
-    SELECT listing_id, array_agg(image_key) AS keys
+# FR-7.2: when each hash row was written, to hash an object again after a
+# later image task stored a new picture under its key. $1 = listing IDs
+# to limit to, or NULL for all.
+HASHED_AT_SQL = """
+    SELECT listing_id, image_key, created_at
     FROM listing_image_hashes
     WHERE $1::text[] IS NULL OR listing_id = ANY($1::text[])
-    GROUP BY listing_id
 """
 
 WHITEST_SQL = """
@@ -115,6 +121,14 @@ LINKED_PAIRS_SQL = """
 """
 
 
+def share_text(matches: int, compared: Optional[int]) -> str:
+    """'4 of 8 photos match (50%)', or '4 matching photos' when the number
+    compared is not known (a match stored before revision 024)."""
+    if not compared:
+        return f"{matches} matching photo{'s' if matches != 1 else ''}"
+    return f"{matches} of {compared} photos match ({matches / compared:.0%})"
+
+
 def image_keys(minio_images) -> List[str]:
     """The keys in a snapshot's minio_images value: {"keys": [...]} as the
     image task writes it, or a bare list."""
@@ -124,16 +138,35 @@ def image_keys(minio_images) -> List[str]:
     return [k for k in (value or []) if isinstance(k, str)]
 
 
-async def store_hashes(conn: asyncpg.Connection, listing_id: str, rows: Sequence[HashRow]) -> Tuple[int, int]:
-    """Replace the listing's hash rows with `rows`, in one transaction:
-    the keys given are inserted or replaced, every other key of the
-    listing is removed. Returns (stored, removed)."""
-    keys = [r[0] for r in rows]
+async def store_hashes(conn: asyncpg.Connection, listing_id: str, rows: Sequence[HashRow],
+                       remove: Sequence[str] = ()) -> Tuple[int, int]:
+    """Insert or replace the hash rows of the keys in `rows`, and delete the
+    rows of the keys in `remove`, in one transaction. The listing's other
+    rows are kept. Returns (stored, removed)."""
+    removed = 0
     async with conn.transaction():
         if rows:
-            await conn.execute(_UPSERT_SQL, listing_id, keys, [r[1] for r in rows], [r[2] for r in rows])
-        removed = await conn.execute(_REMOVE_OTHERS_SQL, listing_id, keys)
-    return len(rows), int(removed.split()[-1])
+            await conn.execute(_UPSERT_SQL, listing_id, [r[0] for r in rows], [r[1] for r in rows],
+                               [r[2] for r in rows])
+        if remove:
+            removed = int((await conn.execute(_REMOVE_SQL, listing_id, list(remove))).split()[-1])
+    return len(rows), removed
+
+
+def gallery_size(minio_images) -> int:
+    """The gallery size an image task saw: the photos it tried, or, for
+    values written before it recorded that, the photos it stored."""
+    value = json.loads(minio_images) if isinstance(minio_images, str) else minio_images
+    stored = len(image_keys(value))
+    attempted = value.get("attempted") if isinstance(value, dict) else None
+    return max(stored, attempted) if isinstance(attempted, int) else stored
+
+
+async def last_gallery_size(conn: asyncpg.Connection, listing_id: str) -> Optional[int]:
+    """The gallery size the listing's last image task saw, or None when
+    none has stored anything."""
+    value = await conn.fetchval(LAST_STORED_IMAGES_SQL, listing_id)
+    return None if value is None else gallery_size(value)
 
 
 async def hashes_for(conn: asyncpg.Connection, listing_ids: Iterable[str]) -> Dict[str, List[Dict]]:
@@ -159,25 +192,22 @@ class PhotoRepository:
     def __init__(self, pool: asyncpg.Pool):
         self.pool = pool
 
-    async def store(self, listing_id: str, rows: Sequence[HashRow]) -> Tuple[int, int]:
+    async def store(self, listing_id: str, rows: Sequence[HashRow], remove: Sequence[str] = ()) -> Tuple[int, int]:
         async with self.pool.acquire() as conn:
-            return await store_hashes(conn, listing_id, rows)
+            return await store_hashes(conn, listing_id, rows, remove)
 
     async def hashes_for(self, listing_ids: Iterable[str]) -> Dict[str, List[Dict]]:
         async with self.pool.acquire() as conn:
             return await hashes_for(conn, listing_ids)
 
-    async def stored_images(self, listing_ids: Optional[Sequence[str]] = None) -> Dict[str, List[str]]:
-        """{listing_id: [image key, ...]} from each listing's latest snapshot
-        with stored images."""
+    async def hashed_at(self, listing_ids: Optional[Sequence[str]] = None) -> Dict[str, Dict[str, datetime]]:
+        """{listing_id: {image_key: when its hash was written}}."""
         async with self.pool.acquire() as conn:
-            rows = await conn.fetch(STORED_IMAGES_SQL, list(listing_ids) if listing_ids else None)
-        return {r["listing_id"]: image_keys(r["minio_images"]) for r in rows}
-
-    async def hashed_keys(self, listing_ids: Optional[Sequence[str]] = None) -> Dict[str, Set[str]]:
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch(HASHED_KEYS_SQL, list(listing_ids) if listing_ids else None)
-        return {r["listing_id"]: set(r["keys"]) for r in rows}
+            rows = await conn.fetch(HASHED_AT_SQL, list(listing_ids) if listing_ids else None)
+        result: Dict[str, Dict[str, datetime]] = {}
+        for row in rows:
+            result.setdefault(row["listing_id"], {})[row["image_key"]] = row["created_at"]
+        return result
 
     async def hashed_listings(self) -> List[str]:
         async with self.pool.acquire() as conn:

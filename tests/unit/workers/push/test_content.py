@@ -279,3 +279,14 @@ class TestPhotoMatchPush:
             house_listings=[{"listing_id": "1", "agent": "Romans", "price": 360000, "status": None, "live": True}],
             listing_a=side("1", "Romans"), listing_b=side("2", "Davis Tate")))
         assert push.message.startswith("Matched: 24 matching photos")
+
+    def test_names_the_share_when_the_number_compared_is_known(self):
+        from workers.push.content import build_match_push
+        side = lambda i, agent: {"listing_id": i, "agent": agent, "price": 345000, "status": None,  # noqa: E731
+                                 "first_seen": "2026-11-18"}
+        push = build_match_push(dict(
+            listing_id_a="1", listing_id_b="2", confidence="POSSIBLE", match_basis="PHOTO_HASH", photo_matches=4,
+            photos_compared=8, street="Heron Way", display_address=None, reason=None, hot=False,
+            house_listings=[{"listing_id": "1", "agent": "Romans", "price": 360000, "status": None, "live": True}],
+            listing_a=side("1", "Romans"), listing_b=side("2", "Romans")))
+        assert push.message.startswith("Possible match: 4 of 8 photos match (50%)")

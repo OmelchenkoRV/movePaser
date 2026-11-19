@@ -110,11 +110,13 @@ WIDE_CANDIDATES_SQL = _FEATURES_SQL + """
 
 # Insert a pair, or update it with new evidence. A MATCH is never lowered
 # to POSSIBLE, a MANUAL basis is kept, and a rejected pair is left alone:
-# then no row comes back. $5 is the number of matching photo pairs, or
-# NULL when photos were not compared.
+# then no row comes back. $5 is the number of matching photo pairs and $6
+# the photos compared on the smaller side, both NULL when photos were not
+# compared.
 _RECORD_SQL = """
-    INSERT INTO listing_matches (listing_id_a, listing_id_b, confidence, match_basis, photo_matches)
-    VALUES ($1, $2, $3, $4, $5)
+    INSERT INTO listing_matches (listing_id_a, listing_id_b, confidence, match_basis, photo_matches,
+                                 photos_compared)
+    VALUES ($1, $2, $3, $4, $5, $6)
     ON CONFLICT (listing_id_a, listing_id_b) DO UPDATE
        SET confidence    = CASE WHEN listing_matches.confidence = 'MATCH' THEN 'MATCH'
                                 ELSE EXCLUDED.confidence END,
@@ -122,10 +124,12 @@ _RECORD_SQL = """
                                   OR (listing_matches.confidence = 'MATCH' AND EXCLUDED.confidence <> 'MATCH')
                                 THEN listing_matches.match_basis ELSE EXCLUDED.match_basis END,
            photo_matches = COALESCE(EXCLUDED.photo_matches, listing_matches.photo_matches),
+           photos_compared = CASE WHEN EXCLUDED.photo_matches IS NULL THEN listing_matches.photos_compared
+                                  ELSE EXCLUDED.photos_compared END,
            updated_at    = CASE WHEN listing_matches.confidence = 'MATCH' OR listing_matches.confidence = EXCLUDED.confidence
                                 THEN listing_matches.updated_at ELSE now() END
      WHERE listing_matches.status = 'active'
-    RETURNING confidence, match_basis, status, photo_matches, (xmax = 0) AS inserted
+    RETURNING confidence, match_basis, status, photo_matches, photos_compared, (xmax = 0) AS inserted
 """
 
 # Possible matches still waiting for a decision, newest first, with what
@@ -215,12 +219,12 @@ class MatchRepository:
         return [dict(r) for r in rows]
 
     async def record(self, listing_a: str, listing_b: str, confidence: str, basis: str,
-                     photo_matches: Optional[int] = None) -> Optional[Dict]:
+                     photo_matches: Optional[int] = None, photos_compared: Optional[int] = None) -> Optional[Dict]:
         """Store or update the evidence for a pair. None when the pair was
         rejected by hand and is left as it is."""
         a, b = ordered_pair(listing_a, listing_b)
         async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(_RECORD_SQL, a, b, confidence, basis, photo_matches)
+            row = await conn.fetchrow(_RECORD_SQL, a, b, confidence, basis, photo_matches, photos_compared)
         return dict(row) if row else None
 
     async def get(self, listing_a: str, listing_b: str) -> Optional[Dict]:

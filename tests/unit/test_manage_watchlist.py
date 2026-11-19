@@ -141,3 +141,49 @@ def test_manage_photos_parser():
     assert parser.parse_args(["compare", "1", "2"]).other_listing_id == "2"
     assert parser.parse_args(["match", "--apply"]).apply is True
     assert parser.parse_args(["report"]).command == "report"
+
+
+class _Listed:
+    def __init__(self, name, modified, is_dir=False):
+        self.object_name, self.last_modified, self.is_dir = name, modified, is_dir
+
+
+def test_manage_photos_lists_every_image_object_per_listing():
+    """FR-7.1: the backfill counts every object under a listing's folder,
+    also those of an earlier, larger gallery."""
+    from datetime import timezone
+    from unittest.mock import MagicMock
+    import manage_photos
+    when = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    client = MagicMock()
+    client.list_objects.return_value = [
+        _Listed("properties/1/0.jpg", when), _Listed("properties/1/21.png", when),
+        _Listed("properties/2/0.JPEG", when), _Listed("properties/2/notes.txt", when),
+        _Listed("properties/3/", when, is_dir=True), _Listed("other/1/0.jpg", when),
+    ]
+    found = manage_photos.stored_objects(client, "bucket", None)
+    assert found == {"1": {"properties/1/0.jpg": when, "properties/1/21.png": when},
+                     "2": {"properties/2/0.JPEG": when}}
+    client.list_objects.assert_called_once_with("bucket", prefix="properties/", recursive=True)
+
+    client.list_objects.reset_mock()
+    manage_photos.stored_objects(client, "bucket", ["1", "2"])
+    assert [c.kwargs["prefix"] for c in client.list_objects.call_args_list] == ["properties/1/", "properties/2/"]
+
+
+def test_manage_photos_plans_new_rewritten_and_gone_objects():
+    from datetime import timezone
+    import manage_photos
+    t = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    objects = {"1": {"properties/1/0.jpg": t, "properties/1/1.jpg": t + timedelta(days=2),
+                     "properties/1/2.jpg": t}}
+    hashed = {"1": {"properties/1/0.jpg": t + timedelta(hours=1),       # hashed after it was written
+                    "properties/1/1.jpg": t + timedelta(days=1),         # rewritten since
+                    "properties/1/9.jpg": t},                            # no longer in MinIO
+              "2": {"properties/2/0.jpg": t}}                            # whole folder gone
+    todo, gone = manage_photos.plan_backfill(objects, hashed, everything=False)
+    assert todo == {"1": ["properties/1/1.jpg", "properties/1/2.jpg"]}
+    assert gone == {"1": ["properties/1/9.jpg"], "2": ["properties/2/0.jpg"]}
+
+    todo, _ = manage_photos.plan_backfill(objects, hashed, everything=True)
+    assert todo == {"1": ["properties/1/0.jpg", "properties/1/1.jpg", "properties/1/2.jpg"]}

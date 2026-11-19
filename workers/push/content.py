@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
+from db.repositories.photos import share_text
 from utils.description_flags import flags_appeared, flags_gone
 
 PRIORITY_HOT = 4        # FR-5.6, inside a hot window
@@ -293,7 +294,7 @@ def build_match_push(event: Dict[str, Any]) -> PushMessage:
 
     basis = _BASIS_TEXT.get(event['match_basis'], event['match_basis'].lower())
     if event['match_basis'] == "PHOTO_HASH" and event.get("photo_matches"):
-        basis = f"{event['photo_matches']} matching photos"
+        basis = share_text(event["photo_matches"], event.get("photos_compared"))
     lines = [
         f"{'Possible match' if possible else 'Matched'}: {basis}",
         f"Other listing: {other.get('agent') or 'agent not known'}, {format_price(other.get('price'))}, "

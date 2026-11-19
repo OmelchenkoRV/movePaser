@@ -6,8 +6,10 @@ FR-7.7, FR-7.13).
 import pytest
 
 from db.photo_matching import (
-    PhotoSettings, box_degrees, metres_apart, photo_pairs, usable_photos, wide_candidate,
+    NEAR, WIDE, PhotoMatch, PhotoSettings, box_degrees, closest_misses, distance_band, metres_apart, photo_pairs,
+    usable_photos, wide_candidate,
 )
+from db.repositories.photos import gallery_size, share_text
 
 pytestmark = pytest.mark.unit
 
@@ -72,3 +74,54 @@ class TestWideCandidates:
     def test_box_covers_the_distance(self):
         lat_deg, lon_deg = box_degrees(51.45, 200)
         assert lat_deg * 111_320 > 200 and lon_deg * 111_320 * 0.62 > 200
+
+
+class TestShare:
+    """FR-7.4: the matching pairs as a share of the smaller gallery's
+    usable photos."""
+
+    def test_share_of_the_smaller_side(self):
+        match = PhotoMatch("1", "2", [("a", "b", 0)] * 4, "MATCH", compared=8)
+        assert match.share == 0.5
+        assert share_text(4, 8) == "4 of 8 photos match (50%)"
+
+    def test_without_the_number_compared(self):
+        assert share_text(4, None) == "4 matching photos"
+        assert share_text(1, 0) == "1 matching photo"
+
+    def test_closest_photo_for_each_unmatched_one(self):
+        a = [ph("a0", 0), ph("a1", 0xFFFF), ph("a2", 0xF)]
+        b = [ph("b0", 0), ph("b1", 0xFF00)]
+        pairs = photo_pairs(a, b, 4)
+        assert pairs == [("a0", "b0", 0)]
+        assert closest_misses(a, b, pairs) == [("a2", "b0", 4), ("a1", "b1", 8)]
+
+    def test_no_photos_on_the_other_side(self):
+        assert closest_misses([ph("a0", 0)], [], []) == [("a0", None, 64)]
+
+
+class TestDistanceBand:
+    BASE = dict(address_id=1, latitude=51.4500, longitude=-1.0200)
+
+    def test_same_address_is_near(self):
+        assert distance_band(self.BASE, dict(address_id=1, latitude=None, longitude=None)) == NEAR
+
+    @pytest.mark.parametrize("metres, band", [(20, NEAR), (40, WIDE), (150, WIDE)])
+    def test_the_fr43_box(self, metres, band):
+        other = dict(address_id=2, latitude=51.4500 + metres / 111_320, longitude=-1.0200)
+        assert distance_band(self.BASE, other) == band
+
+    def test_no_pins_is_wide(self):
+        assert distance_band(self.BASE, dict(address_id=2, latitude=None, longitude=None)) == WIDE
+
+
+class TestGallerySize:
+    """FR-7.1: the gallery size the last image task saw, to fetch the
+    photos again when the gallery grows."""
+
+    def test_photos_tried(self):
+        assert gallery_size({"keys": ["k0", "k1"], "count": 2, "attempted": 3}) == 3
+
+    def test_older_values_count_the_photos_stored(self):
+        assert gallery_size('{"keys": ["k0", "k1"], "count": 2}') == 2
+        assert gallery_size(["k0"]) == 1

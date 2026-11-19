@@ -9,20 +9,25 @@ Usage:
     python manage_photos.py match [--listing ID ...] [--apply]
 
 backfill  fingerprint the photos already in MinIO: a perceptual hash and
-          the share of near-white pixels per image. By default only
-          listings whose stored keys are not all hashed yet, so a run that
-          stops can be started again; --all hashes everything again.
+          the share of near-white pixels per image. Every object under
+          properties/<listing>/ counts, also those of an earlier, larger
+          gallery that the latest snapshot no longer names (FR-7.1). By
+          default only objects not hashed yet, or written since their
+          hash, so a run that stops can be started again; --all hashes
+          everything again. Rows of objects no longer in MinIO are removed.
 whitest   the images with the highest white share, and how many images
           reach each share. With --save, copies them to DIR to look at:
           floorplans and sketches should be among them, and the share they
           start from sets WHITE_CANVAS_SHARE (db/repositories/photos.py).
-compare   two listings' photos side by side: the matching pairs, what was
-          left out, and what photo matching would store for the pair.
+compare   two listings' photos side by side: the matching pairs, the share
+          of photos they make up, how close the other photos come, what
+          was left out, and what photo matching would store for the pair.
 report    the share of matched pairs (listing_matches) that photos
           confirm, by confidence and basis.
 match     run photo matching on every listing with hashes, or on the given
           ones. A dry run unless --apply: --apply stores the matches and
-          merges the houses.
+          merges the houses. Ends with the candidate pairs and matches by
+          distance: pins within 35 m, and 35 to 200 m on the same street.
 
 Run inside the worker container on the VPS, where MinIO is reachable:
     dc run --rm --no-deps postgres_worker python manage_photos.py backfill
@@ -30,16 +35,18 @@ Run inside the worker container on the VPS, where MinIO is reachable:
 import argparse
 import asyncio
 import os
+import re
 import sys
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import asyncpg
 
 from db.config import DB_CONFIG
-from db.photo_matching import PhotoSettings, compare_listings, match_photos, photo_pairs, usable_photos
-from db.repositories.photos import PhotoRepository, frequent_hashes, hashes_for
+from db.photo_matching import NEAR, WIDE, PhotoSettings, compare_listings, match_photos, photo_pairs, usable_photos
+from db.repositories.photos import PhotoRepository, frequent_hashes, hashes_for, share_text
 from manage_watchlist import UsageError, parse_listing_id
 
 
@@ -57,23 +64,69 @@ def _read_object(client, bucket: str, key: str) -> bytes:
         response.release_conn()
 
 
+# properties/<listing_id>/<n>.<ext>, as the image task names objects.
+_IMAGE_KEY = re.compile(r"^properties/([^/]+)/[^/]+\.(?:jpe?g|png)$", re.IGNORECASE)
+
+
+def stored_objects(client, bucket: str, listing_ids: Optional[List[str]]) -> Dict[str, Dict[str, datetime]]:
+    """{listing_id: {object key: last modified}} for the image objects in
+    MinIO: the whole properties/ prefix, or only the given listings'."""
+    prefixes = [f"properties/{x}/" for x in listing_ids] if listing_ids else ["properties/"]
+    result: Dict[str, Dict[str, datetime]] = {}
+    for prefix in prefixes:
+        for obj in client.list_objects(bucket, prefix=prefix, recursive=True):
+            found = _IMAGE_KEY.match(obj.object_name or "")
+            if found and not getattr(obj, "is_dir", False):
+                result.setdefault(found.group(1), {})[obj.object_name] = obj.last_modified
+    return result
+
+
+def plan_backfill(objects: Dict[str, Dict[str, datetime]], hashed: Dict[str, Dict[str, datetime]],
+                  everything: bool) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+    """(to hash, to remove), each {listing_id: [keys]}. An object is hashed
+    when it has no row, or was written after its row (a later image task
+    stored another picture under the key); a row is removed when its
+    object is gone. With `everything`, every object is hashed again."""
+    todo, gone = {}, {}
+    for listing_id in sorted(set(objects) | set(hashed)):
+        present = objects.get(listing_id, {})
+        rows = hashed.get(listing_id, {})
+        keys = sorted(k for k, modified in present.items()
+                      if everything or k not in rows or (modified is not None and modified > rows[k]))
+        missing = sorted(k for k in rows if k not in present)
+        if keys:
+            todo[listing_id] = keys
+        if missing:
+            gone[listing_id] = missing
+    return todo, gone
+
+
 async def backfill(pool, listing_ids: Optional[List[str]], everything: bool, limit: Optional[int]) -> int:
     from utils.photo_fingerprint import fingerprint
     repo = PhotoRepository(pool)
-    stored = await repo.stored_images(listing_ids)
-    hashed = {} if everything else await repo.hashed_keys(listing_ids)
-    todo = [x for x in sorted(stored) if everything or set(stored[x]) != hashed.get(x, set())]
+    client, bucket = _minio()
+    objects = stored_objects(client, bucket, listing_ids)
+    async with pool.acquire() as conn:
+        known = {r["listing_id"] for r in await conn.fetch(
+            "SELECT DISTINCT listing_id FROM listing_snapshots "
+            "WHERE $1::text[] IS NULL OR listing_id = ANY($1::text[])", listing_ids)}
+    unknown = sorted(set(objects) - known)
+    objects = {x: keys for x, keys in objects.items() if x in known}
+    todo, gone = plan_backfill(objects, await repo.hashed_at(listing_ids), everything)
+    listings = sorted(set(todo) | set(gone))
     if limit is not None:
-        todo = todo[:limit]
-    print(f"{len(stored)} listing(s) with stored images; {len(todo)} to hash.")
-    if not todo:
+        listings = listings[:limit]
+    print(f"{sum(map(len, objects.values()))} image(s) in MinIO for {len(objects)} listing(s)"
+          + (f" (and {len(unknown)} folder(s) of listings with no snapshot, skipped)" if unknown else "")
+          + f"; {sum(len(todo.get(x, [])) for x in listings)} to hash and "
+          f"{sum(len(gone.get(x, [])) for x in listings)} row(s) to remove, in {len(listings)} listing(s).")
+    if not listings:
         return 0
 
-    client, bucket = _minio()
     totals = Counter()
-    for done, listing_id in enumerate(todo, 1):
+    for done, listing_id in enumerate(listings, 1):
         rows = []
-        for key in stored[listing_id]:
+        for key in todo.get(listing_id, []):
             try:
                 result = fingerprint(_read_object(client, bucket, key))
             except Exception as e:
@@ -81,14 +134,14 @@ async def backfill(pool, listing_ids: Optional[List[str]], everything: bool, lim
                 print(f"  {listing_id} {key}: {type(e).__name__}: {e}")
                 continue
             rows.append((key, result.phash, result.white_ratio))
-        count, removed = await repo.store(listing_id, rows)
+        count, removed = await repo.store(listing_id, rows, remove=gone.get(listing_id, []))
         totals["images"] += count
         totals["removed"] += removed
         totals["listings"] += 1
-        if done % 50 == 0 or done == len(todo):
-            print(f"  {done}/{len(todo)} listings, {totals['images']} images hashed, {totals['failed']} failed")
+        if done % 50 == 0 or done == len(listings):
+            print(f"  {done}/{len(listings)} listings, {totals['images']} images hashed, {totals['failed']} failed")
     print(f"Done: {totals['listings']} listing(s), {totals['images']} image(s) hashed, "
-          f"{totals['failed']} could not be read, {totals['removed']} old row(s) removed.")
+          f"{totals['failed']} could not be read, {totals['removed']} row(s) of removed objects deleted.")
     return 0
 
 
@@ -128,13 +181,20 @@ async def compare(pool, listing_a: str, listing_b: str) -> int:
     for side, listing_id in enumerate((listing_a, listing_b)):
         print(f"  {listing_id}: {c.photos[side]} hashed, {c.white_canvas[side]} white canvas, "
               f"{c.frequent[side]} frequent (left out)")
-    print(f"  Matching pairs (at most {PhotoSettings().max_distance} bits apart): {len(c.pairs)}")
+    print(f"  Matching pairs (at most {PhotoSettings().max_distance} bits apart): {len(c.pairs)}"
+          + (f"; {share_text(len(c.pairs), c.compared)} on the smaller side" if c.compared else ""))
     for key_a, key_b, bits in c.pairs:
         print(f"    {Path(key_a).name:<8} = {Path(key_b).name:<8} {bits} bit(s)")
+    for side, listing_id in enumerate((listing_a, listing_b)):
+        misses = c.misses[side]
+        if misses:
+            print(f"  Closest photo of the other listing, for the other photos of {listing_id}:")
+            print("    " + ", ".join(f"{Path(key).name} {bits}" for key, _, bits in misses) + " bits")
     if c.would_store == "MATCH":
         print("  Photo matching would store a MATCH by PHOTO_HASH and merge the houses.")
     elif c.would_store == "POSSIBLE":
-        print("  Photo matching would store a POSSIBLE by PHOTO_HASH for review: the house numbers differ.")
+        why = ("one agent has both live" if c.blocked == "same_agent" else "the house numbers differ")
+        print(f"  Photo matching would store a POSSIBLE by PHOTO_HASH for review: {why}.")
     else:
         print("  Photo matching would store nothing for this pair.")
     print()
@@ -178,19 +238,28 @@ async def report(pool) -> int:
 async def match(pool, listing_ids: Optional[List[str]], apply: bool) -> int:
     repo = PhotoRepository(pool)
     targets = listing_ids or await repo.hashed_listings()
-    stats, seen, found = {}, set(), Counter()
+    stats, seen, found = {}, {}, Counter()
     for listing_id in targets:
         for m in await match_photos(pool, listing_id, apply=apply, stats=stats):
             pair = tuple(sorted((m.listing_id, m.other_listing_id)))
             if pair in seen:
                 continue
-            seen.add(pair)
+            seen[pair] = m
             found[m.confidence] += 1
             note = f" ({m.reason})" if m.reason else ""
             done = (" stored" + (f", house {m.dwelling_id}" if m.dwelling_id else "")) if m.stored else ""
-            print(f"  {pair[0]} ~ {pair[1]}: {len(m.pairs)} photo pair(s) -> {m.confidence}{note}{done}")
-    print(f"\n{len(targets)} listing(s) compared, {stats.get('candidates', 0)} candidate pair(s) "
-          f"(each counted from both sides), {stats.get('with_photos', 0)} with photos on both sides.")
+            print(f"  {pair[0]} ~ {pair[1]}: {share_text(len(m.pairs), m.compared)} -> {m.confidence}{note}{done}")
+
+    candidates, with_photos = stats.get("candidates", {}), stats.get("with_photos", {})
+    print(f"\n{len(targets)} listing(s) compared: {len(candidates)} candidate pair(s), "
+          f"{len(with_photos)} with photos on both sides.")
+    print(f"  {'':<26} {'candidates':>10} {'with photos':>12} {'MATCH':>6} {'POSSIBLE':>9}")
+    for band, label in ((NEAR, "same address or ~35 m"), (WIDE, "35 to 200 m, same street")):
+        in_band = [m for pair, m in seen.items() if candidates.get(pair) == band]
+        print(f"  {label:<26} {sum(1 for b in candidates.values() if b == band):>10} "
+              f"{sum(1 for b in with_photos.values() if b == band):>12} "
+              f"{sum(1 for m in in_band if m.confidence == 'MATCH'):>6} "
+              f"{sum(1 for m in in_band if m.confidence == 'POSSIBLE'):>9}")
     print(f"Photo matches: {found['MATCH']} MATCH, {found['POSSIBLE']} POSSIBLE."
           + ("" if apply else " Dry run: nothing stored; add --apply to store and merge."))
     return 0

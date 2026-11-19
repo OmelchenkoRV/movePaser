@@ -1,6 +1,9 @@
 """
 Photo matching, tier 1, against the test database (FR-7.1 to FR-7.7,
-FR-7.13): AC-4, AC-15, AC-16, AC-19 and AC-29.
+FR-7.13): AC-4, AC-15, AC-16, AC-19 and AC-29, and the coverage and
+share changes after the first measurement (photos of an earlier gallery
+kept, photos fetched again when the gallery grows, one agent's live
+listings stored for review).
 
 The photos are synthetic (tests/fixtures/photos.py) and fingerprinted
 with the real hash, except where a test needs two hashes a set number of
@@ -16,7 +19,7 @@ from db.photo_matching import PHOTO_HASH, compare_listings, match_photos
 from db.repositories.dwellings import DwellingRepository
 from db.repositories.listings import ListingRepository
 from db.repositories.matches import MatchRepository
-from db.repositories.photos import FREQUENT_HASH_DWELLINGS, store_hashes
+from db.repositories.photos import FREQUENT_HASH_DWELLINGS, last_gallery_size, store_hashes
 from db.repositories.watchlist import WatchlistRepository
 from tests.fixtures.photos import floorplan, jpeg, photo
 from utils.photo_fingerprint import fingerprint
@@ -122,14 +125,40 @@ async def _dwelling(pool, listing_id):
 # ---------------------------------------------------------------------------
 
 
-async def test_fr71_storing_replaces_positional_keys_and_removes_the_rest(pool):
-    assert await _photos(pool, IDS[0], [jpeg(photo(1)), jpeg(photo(2)), jpeg(photo(3))]) == (3, 0)
-    assert await _photos(pool, IDS[0], [jpeg(photo(7)), jpeg(photo(2))]) == (2, 1)
+async def _hashed(pool, listing_id):
     async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            "SELECT image_key, phash FROM listing_image_hashes WHERE listing_id = $1 ORDER BY image_key", IDS[0])
-    assert [r["image_key"] for r in rows] == [f"properties/{IDS[0]}/0.jpg", f"properties/{IDS[0]}/1.jpg"]
-    assert rows[0]["phash"] == fingerprint(jpeg(photo(7))).phash
+        return {r["image_key"].rsplit("/", 1)[1]: r["phash"] for r in await conn.fetch(
+            "SELECT image_key, phash FROM listing_image_hashes WHERE listing_id = $1", listing_id)}
+
+
+async def test_fr71_storing_replaces_its_keys_and_keeps_the_earlier_gallery(pool):
+    assert await _photos(pool, IDS[0], [jpeg(photo(1)), jpeg(photo(2)), jpeg(photo(3))]) == (3, 0)
+    assert await _photos(pool, IDS[0], [jpeg(photo(7)), jpeg(photo(2))]) == (2, 0)
+    hashed = await _hashed(pool, IDS[0])
+    assert sorted(hashed) == ["0.jpg", "1.jpg", "2.jpg"]          # 2.jpg is still in MinIO, from the larger gallery
+    assert hashed["0.jpg"] == fingerprint(jpeg(photo(7))).phash
+    assert hashed["2.jpg"] == fingerprint(jpeg(photo(3))).phash
+
+
+async def test_fr71_the_image_task_keeps_earlier_photos_and_records_the_gallery_size(pool, monkeypatch):
+    monkeypatch.setenv("MINIO_ACCESS_KEY", "test")
+    monkeypatch.setenv("MINIO_SECRET_KEY", "test")
+    from workers import image_tasks
+    listing_id = IDS[0]
+    await _scraped(pool, listing_id, "ITEST-P-ROMANS")
+    await _photos(pool, listing_id, [jpeg(photo(s)) for s in (1, 2, 3, 4)])
+    keys = [f"properties/{listing_id}/{i}.jpg" for i in range(2)]
+    new = fingerprint(jpeg(photo(8)))
+
+    # The gallery shrank to three photos: 0.jpg is a new picture, 1.jpg
+    # could not be fingerprinted, 2.jpg failed to download.
+    await image_tasks._save_images(listing_id, keys, [(keys[0], new.phash, new.white_ratio)], attempted=3)
+
+    hashed = await _hashed(pool, listing_id)
+    assert sorted(hashed) == ["0.jpg", "2.jpg", "3.jpg"]          # 1.jpg holds another picture now, unhashed
+    assert hashed["0.jpg"] == new.phash
+    async with pool.acquire() as conn:
+        assert await last_gallery_size(conn, listing_id) == 3     # the photos tried, not the two stored
 
 
 # ---------------------------------------------------------------------------
@@ -148,8 +177,10 @@ async def test_ac15_reused_photos_60_m_apart_merge_the_houses(pool):
     found = await match_photos(pool, b)
 
     assert [(m.other_listing_id, m.confidence, len(m.pairs), m.stored) for m in found] == [(a, "MATCH", 3, True)]
+    assert (found[0].compared, found[0].share) == (4, 0.75)
     row = await MatchRepository(pool).get(a, b)
-    assert (row["confidence"], row["match_basis"], row["photo_matches"]) == ("MATCH", PHOTO_HASH, 3)
+    assert (row["confidence"], row["match_basis"], row["photo_matches"], row["photos_compared"]) == \
+        ("MATCH", PHOTO_HASH, 3, 4)
     assert await _dwelling(pool, a) == await _dwelling(pool, b) == found[0].dwelling_id
 
 
@@ -220,13 +251,23 @@ async def test_ac29_floorplans_are_not_compared_but_a_bright_room_is(pool):
     assert [len(m.pairs) for m in await match_photos(pool, b)] == [2]
 
 
-async def test_one_agent_two_live_listings_never_match(pool):
-    await _scraped(pool, IDS[0], "ITEST-P-ROMANS")
-    await _scraped(pool, IDS[1], "ITEST-P-ROMANS", metres_north=30)
-    for listing_id in IDS[:2]:
+async def test_one_agent_two_live_listings_are_kept_for_review_not_merged(pool):
+    # FR-4.4 for photos: an agent's two live listings never merge, but
+    # shared photos point to a relist left up, so the pair is stored.
+    a, b = IDS[0], IDS[1]
+    await _scraped(pool, a, "ITEST-P-ROMANS")
+    await _scraped(pool, b, "ITEST-P-ROMANS", metres_north=30)
+    for listing_id in (a, b):
         await _photos(pool, listing_id, [jpeg(photo(1)), jpeg(photo(2))])
 
-    assert await match_photos(pool, IDS[1]) == []
+    found = await match_photos(pool, b)
+
+    assert [(m.confidence, m.reason, m.stored, m.dwelling_id) for m in found] == \
+        [("POSSIBLE", "same_agent", True, None)]
+    row = await MatchRepository(pool).get(a, b)
+    assert (row["confidence"], row["match_basis"], row["photos_compared"]) == ("POSSIBLE", PHOTO_HASH, 2)
+    assert await _dwelling(pool, a) != await _dwelling(pool, b)
+    assert (await compare_listings(pool, a, b)).would_store == "POSSIBLE"
 
 
 async def test_dry_run_and_rejected_pairs_store_nothing(pool):
@@ -278,7 +319,7 @@ async def test_ac4_a_new_listing_of_a_watched_house_found_by_photos(pool):
     stats = await run_push_step(settings, ntfy)
     await run_push_step(settings, ntfy)
     assert len(ntfy.calls) == 1 and stats["folded"] == 1               # one push: the new listing's own is folded in
-    assert ntfy.calls[0]["message"].startswith("Matched: 2 matching photos")
+    assert ntfy.calls[0]["message"].startswith("Matched: 2 of 3 photos match (67%)")
     assert ntfy.calls[0]["click"] == f"https://www.rightmove.co.uk/properties/{new}"
     assert await WatchlistRepository(pool).get(house) == watch_before   # the watch is unchanged...
     async with pool.acquire() as conn:
@@ -305,44 +346,61 @@ class _Object:
         pass
 
 
+class _Listed:
+    def __init__(self, name, modified):
+        self.object_name, self.last_modified, self.is_dir = name, modified, False
+
+
 class _MinIO:
+    """objects: {key: (bytes, last modified)}."""
+
     def __init__(self, objects):
         self.objects = objects
+
+    def list_objects(self, bucket, prefix="", recursive=False):
+        return [_Listed(k, modified) for k, (_, modified) in sorted(self.objects.items()) if k.startswith(prefix)]
 
     def get_object(self, bucket, key):
         if key not in self.objects:
             raise KeyError(key)
-        return _Object(self.objects[key])
+        return _Object(self.objects[key][0])
 
 
 async def test_backfill_whitest_compare_report_and_match(pool, monkeypatch, capsys, tmp_path):
-    import json
+    from datetime import datetime, timezone
 
     import manage_photos as cli
-    a, b = IDS[0], IDS[1]
+    a, b, unknown = IDS[0], IDS[1], IDS[19]
     await _scraped(pool, a, "ITEST-P-ROMANS")
     await _scraped(pool, b, "ITEST-P-DAVIS", metres_north=30)
+    written = datetime.now(timezone.utc) - timedelta(days=1)
     images = {
-        a: [jpeg(photo(1)), jpeg(photo(2)), jpeg(floorplan(1))],
-        b: [jpeg(photo(1, (400, 300))), jpeg(photo(2, (400, 300))), None],      # the third is missing from MinIO
+        # 3.jpg is from an earlier, larger gallery: no snapshot names it any more.
+        a: [jpeg(photo(1)), jpeg(photo(2)), jpeg(floorplan(1)), jpeg(photo(5))],
+        b: [jpeg(photo(1, (400, 300))), jpeg(photo(2, (400, 300))), b"not an image", jpeg(photo(9))],
+        unknown: [jpeg(photo(3))],                  # a folder of a listing with no snapshot
     }
-    objects = {}
-    async with pool.acquire() as conn:
-        for listing_id, files in images.items():
-            keys = [f"properties/{listing_id}/{i}.jpg" for i in range(len(files))]
-            objects.update({k: f for k, f in zip(keys, files) if f is not None})
-            await conn.execute(
-                """UPDATE listing_snapshots SET minio_images = $2
-                   WHERE id = (SELECT id FROM v_listing_latest WHERE listing_id = $1)""",
-                listing_id, json.dumps({"keys": keys, "count": len(keys)}))
+    objects = {f"properties/{x}/{i}.jpg": (data, written) for x, files in images.items() for i, data in enumerate(files)}
     monkeypatch.setattr(cli, "_minio", lambda: (_MinIO(objects), "bucket"))
 
-    assert await cli.backfill(pool, [a, b], False, None) == 0
+    assert await cli.backfill(pool, [a, b, unknown], False, None) == 0
     out = capsys.readouterr().out
-    assert "2 listing(s) with stored images; 2 to hash." in out
-    assert "5 image(s) hashed, 1 could not be read" in out
+    assert ("8 image(s) in MinIO for 2 listing(s) (and 1 folder(s) of listings with no snapshot, skipped); "
+            "8 to hash and 0 row(s) to remove, in 2 listing(s).") in out
+    assert "7 image(s) hashed, 1 could not be read" in out
     await cli.backfill(pool, [a, b], False, None)
-    assert "; 1 to hash." in capsys.readouterr().out      # b is still missing a key, so it is tried again
+    assert "; 1 to hash and 0 row(s) to remove, in 1 listing(s)." in capsys.readouterr().out   # the broken one again
+
+    # A later image task wrote another picture to a's 1.jpg, and 3.jpg was deleted.
+    objects[f"properties/{a}/1.jpg"] = (jpeg(photo(2, (640, 480))), datetime.now(timezone.utc) + timedelta(hours=1))
+    del objects[f"properties/{a}/3.jpg"]
+    await cli.backfill(pool, [a, b], False, None)
+    out = capsys.readouterr().out
+    assert "; 2 to hash and 1 row(s) to remove, in 2 listing(s)." in out
+    assert "1 row(s) of removed objects deleted" in out
+    hashed = await _hashed(pool, a)
+    assert sorted(hashed) == ["0.jpg", "1.jpg", "2.jpg"]
+    assert hashed["1.jpg"] == fingerprint(jpeg(photo(2, (640, 480)))).phash
 
     await cli.whitest(pool, 5, str(tmp_path))
     out = capsys.readouterr().out
@@ -351,11 +409,17 @@ async def test_backfill_whitest_compare_report_and_match(pool, monkeypatch, caps
 
     await cli.compare(pool, a, b)
     out = capsys.readouterr().out
-    assert "a photo candidate" in out and "Matching pairs (at most 8 bits apart): 2" in out
+    assert "a photo candidate" in out
+    assert "Matching pairs (at most 8 bits apart): 2; 2 of 2 photos match (100%) on the smaller side" in out
     assert "would store a MATCH" in out and "1 white canvas" in out
+    assert f"for the other photos of {b}:\n    3.jpg " in out
 
     await cli.match(pool, [a, b], False)
-    assert "Photo matches: 1 MATCH, 0 POSSIBLE. Dry run" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"{a} ~ {b}: 2 of 2 photos match (100%) -> MATCH" in out
+    assert "Photo matches: 1 MATCH, 0 POSSIBLE. Dry run" in out
+    near = next(line for line in out.splitlines() if "same address or ~35 m" in line)
+    assert near.split()[-4:] == ["1", "1", "1", "0"]
     assert await MatchRepository(pool).get(a, b) is None
     await cli.match(pool, [a, b], True)
     assert "stored, house" in capsys.readouterr().out

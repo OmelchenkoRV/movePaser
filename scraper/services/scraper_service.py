@@ -569,7 +569,35 @@ class ScraperService:
             "No change vs. latest snapshot",
             extra={"listing_id": listing_id},
         )
+        await self._queue_images_if_gallery_grew(listing_id, data)
         return {"no_change": True}
+
+    async def _queue_images_if_gallery_grew(self, listing_id: str, data: Dict) -> None:
+        """FR-7.1: photos are fetched with each new snapshot, and the image
+        URLs are not part of a snapshot, so photos an agent adds later would
+        wait for the next change. Fetch them now when the gallery holds more
+        photos than the last image task saw. Only listings whose photos
+        were fetched before qualify: the first fetch comes with the first
+        snapshot. A failure costs only the extra fetch, never the scrape."""
+        urls = (data.get('images') or {}).get('full') or []
+        if not urls:
+            return
+        try:
+            stored = await self.db.stored_gallery_size(listing_id)
+        except Exception:
+            logger.warning(
+                "Could not read the stored gallery size",
+                extra={"listing_id": listing_id},
+                exc_info=True,
+            )
+            return
+        if not isinstance(stored, int) or isinstance(stored, bool) or len(urls) <= stored:
+            return
+        logger.info(
+            "Gallery grew; fetching the photos again",
+            extra={"listing_id": listing_id, "photos_seen": len(urls), "photos_before": stored},
+        )
+        await self._queue_images(listing_id, data)
 
     async def _record_listing(self, listing_id: str, agent: Optional[Dict]) -> None:
         """Give a live-scraped listing its listings row, dwelling and agent,
