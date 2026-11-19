@@ -1,0 +1,10 @@
+name: Production
+variables:
+  - name: baseUrl
+    value: ntfy.my-scrape.co.uk/api
+    description: ""
+  - name: listingId
+    value: "123456789"
+    description: ""
+  - secret: true
+    name: apiToken

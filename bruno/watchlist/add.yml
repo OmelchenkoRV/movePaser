@@ -1,0 +1,31 @@
+info:
+  name: Watch a house
+  type: http
+  seq: 2
+
+http:
+  method: POST
+  url: "{{baseUrl}}/watchlist"
+  body:
+    type: json
+    data: |-
+      {
+        "listing_id": "{{listingId}}",
+        "reason": "auction soon",
+        "every": "8h"
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: |-
+  Watch the house of `listing_id`: 201 `added` or `reactivated`.
+  On a house already watched, 200 `updated`: a reason or interval given replaces the stored one.
+
+  `reason` and `every` are optional; `every` defaults to 8h and must be at least 1h (30m, 8h, 2d).
+  A listing never scraped is fetched once to read its agent, then queued for its first scrape.

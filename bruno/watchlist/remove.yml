@@ -1,0 +1,18 @@
+info:
+  name: Stop watching
+  type: http
+  seq: 6
+
+http:
+  method: DELETE
+  url: "{{baseUrl}}/watchlist/{{listingId}}"
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: Stop watching the house. The entry is kept, and watching it again reactivates it.

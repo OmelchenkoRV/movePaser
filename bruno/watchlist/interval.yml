@@ -1,0 +1,26 @@
+info:
+  name: Change the interval
+  type: http
+  seq: 3
+
+http:
+  method: PATCH
+  url: "{{baseUrl}}/watchlist/{{listingId}}"
+  body:
+    type: json
+    data: |-
+      {
+        "every": "4h"
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: |-
+  Change how often a watched house is checked: at least 1h (for example 4h or 1d).
+  It never starts a watch: 404 when the house is not watched.

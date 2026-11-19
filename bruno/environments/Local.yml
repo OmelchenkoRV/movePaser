@@ -1,0 +1,8 @@
+name: Local
+variables:
+  - name: baseUrl
+    value: http://127.0.0.1:8000/api
+  - name: apiToken
+    value: "{{process.env.LOCAL_API_TOKEN}}"
+  - name: listingId
+    value: "123456789"

@@ -1,0 +1,18 @@
+info:
+  name: Clear the hot window
+  type: http
+  seq: 5
+
+http:
+  method: DELETE
+  url: "{{baseUrl}}/watchlist/{{listingId}}/hot"
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: Put the house back on its own interval.

@@ -1,0 +1,41 @@
+opencollection: 1.0.0
+
+info:
+  name: movePaser API
+  version: "1"
+config:
+  proxy:
+    inherit: true
+    config:
+      protocol: http
+      hostname: ""
+      port: ""
+      auth:
+        username: ""
+        password: ""
+      bypassProxy: ""
+
+request:
+  auth:
+    type: bearer
+    token: "{{apiToken}}"
+  variables:
+    - name: baseUrl
+      value: https://vps.tailb9daa1.ts.net/api
+
+docs:
+  content: |-
+    # movePaser API
+
+    Every route but Health needs the bearer token, set once here and inherited by the requests.
+    A house is named by any of its listing IDs, digits only: set `listingId` in the environment.
+
+    The base URL and the token come from `.env` in this folder, which git ignores
+    (copy `.env.sample`). Limits: 30 requests a minute per client address.
+  type: text/markdown
+bundled: false
+extensions:
+  bruno:
+    ignore:
+      - node_modules
+      - .git
