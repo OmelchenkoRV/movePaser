@@ -112,7 +112,11 @@ class ScraperService:
             await self.search_page.load_search_page(base_url, page_num, page_size)
 
             if not await self.search_page.has_property_cards():
-                logger.warning(
+                # A page with no cards after the first is how a search's
+                # results end, every day; only an empty first page means
+                # the search is broken or Rightmove changed the page.
+                logger.log(
+                    logging.WARNING if page_num == 0 else logging.INFO,
                     "Phase 1: no property cards found on page",
                     extra={"page_number": page_num + 1},
                 )

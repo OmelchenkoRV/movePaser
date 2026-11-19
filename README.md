@@ -21,7 +21,7 @@ The system scrapes configurable Rightmove search URLs, normalises property data 
 - **576 unit tests, PR-gated CI, self-gated deploy** — GitHub Actions runs lint (ruff) + unit + integration on every PR; the production deploy workflow has its own unit-test gate before SSH-deploying via Docker Compose. E2E runs nightly on schedule, not on every PR, to keep Actions minutes under control on the free plan.
 - **Per-property watchdog with restart** — every detail-page scrape is wrapped in an `asyncio.wait_for(..., 120s)`. On timeout, the property is marked failed, the Playwright browser is restarted (the tab is poisoned), and the loop continues with the next property — silent Playwright hangs can't take the whole batch down.
 - **Nightly database housekeeping** — a `cleanup` task type runs at 03:00 against a retention policy in code (`workers/task_handlers.py::RETENTION`). Walks `task_queue`, `listing_scrapes`, `processed_events`, `user_notifications`, `email_batches` and `push_log` (90 days); each step runs in its own transaction so one failure doesn't roll back the rest.
-- **Daily freshness audit** — a lightweight HTTP-only `freshness_audit` task runs at 08:00, walks the 250 oldest `completed` properties (skipping already off-the-market ones), parses Rightmove's SSR `__PAGE_MODEL`, and re-queues for Phase 2 anything showing a removal banner or price/status drift vs the latest snapshot. Closes the gap where Phase 1's card-hash check stops seeing a property once it leaves the searchable pages — without this, removed and sold-STC properties stayed frozen at their last-known-good snapshot forever.
+- **Daily freshness audit** — a lightweight HTTP-only `freshness_audit` task runs at 08:00, walks the 1,500 oldest `completed` properties (skipping already off-the-market ones), which covers all of them every day, parses Rightmove's SSR `__PAGE_MODEL`, and re-queues for Phase 2 anything showing a removal banner or price/status drift vs the latest snapshot. Closes the gap where Phase 1's card-hash check stops seeing a property once it leaves the searchable pages — without this, removed and sold-STC properties stayed frozen at their last-known-good snapshot forever.
 - **Watchlist check** — a `watchlist_check` task runs every 15 minutes and checks each listing of every watched house with the same plain HTTP request as the freshness audit: a watched house every 8 hours by default, hourly in a hot window, and its off-the-market listings once a day. Requests go one at a time with a random pause of up to 2 minutes between them, only from 07:00 to 21:00 London time, never within 30 minutes of the daily scrape or while any scraper task is running, and at most 300 a day. Anything that changed (price, status, removal, or an off-the-market listing back on sale) gets one targeted scrape at high priority, so the change is confirmed with the full scraper in minutes.
 - **Instant pushes for watched houses** — every new snapshot of a watched house (price, status, removal, a second agent's listing, anything) is pushed to the phone at the end of the scrape that wrote it, through a self-hosted [ntfy](https://ntfy.sh) server behind Caddy with anonymous access denied. The push names the street but not the house number, and lists the house's other listings with the lowest live asking price. The daily email still carries every change, with watched houses first under a WATCHLIST badge.
 - **Alembic-only schema** — a single consolidated baseline (`alembic/versions/012`) creates the entire current schema idempotently. The old `init_schema()` Python method (~395 lines of CREATE statements) and 16 standalone `db/migrate_*.sql` files were deleted; the dual source of truth caused repeated drift bugs (CREATE INDEX on a table the DB had dropped, etc.). Fresh databases run `alembic stamp 011 && alembic upgrade head`; production runs `alembic upgrade head` on every deploy. One place to look, one place to edit.
@@ -71,6 +71,7 @@ Workers subscribe via `LISTEN <channel>`; producers enqueue tasks and `NOTIFY` t
 | Object storage | MinIO | S3-compatible, self-hosted, free |
 | Geocoding | Postcodes.io | Free, fast (~600 rpm), accurate UK coverage |
 | Email | SMTP + Jinja2 | Plain SMTP works with IONOS / Gmail / Outlook; templates render the badge matrix |
+| Management API | FastAPI + uvicorn | A second container from the same image, over the same repositories as the CLIs |
 | Container | Docker Compose | One file describes the production topology |
 | CI/CD | GitHub Actions → IONOS VPS | Lint+unit+integration on PR; self-gated deploy on merge |
 
@@ -208,7 +209,7 @@ Every `await page.query_selector` / `await page.evaluate` inside the parser sat 
 
 The two-phase pipeline only re-scrapes a property when Phase 1 sees its search-result card with a changed hash. Once a listing falls off the searchable pages (removed, sold-and-delisted, search sort pushes it out), it's frozen at its last snapshot indefinitely — a SQL audit found 666 stale-but-marked-active properties.
 
-`workers/freshness_audit.py` runs daily at 08:00, walks the 250 oldest `completed` properties (excluding already-OFF-THE-MARKET — terminal state, never legitimately reverts), fetches each over plain HTTP with a browser UA, and re-queues for Phase 2 anything showing a removal banner (BEM `propertyUnpublished*` selector OR strong phrase) or price/status drift vs the latest stored snapshot. No Playwright = ~30 seconds for the batch. Price, sale status and agent come from the packed `window.__PAGE_MODEL` data in the raw page (`prices.primaryPrice`; status from the `SOLD_STC` / `UNDER_OFFER` / `RESERVED` tags that match a name in `statuses`, no matching tag = available; `customer.branchId`). Pages that load but give neither price nor status are counted as `unreadable` in the run summary, and a warning is logged when most pages are unreadable, which means the page format changed. A check that fails outright (timeout, connection error, HTTP 5xx) is logged as a warning with the listing ID and the reason, and the listing is tried again on the next run. The agent read from a live page is stored for listings that lack it, so older listings get their agent without a re-scrape; the run summary counts these as `agents_recorded`.
+`workers/freshness_audit.py` runs daily at 08:00, walks the 1,500 oldest `completed` properties (excluding already-OFF-THE-MARKET — terminal state, never legitimately reverts), fetches each over plain HTTP with a browser UA, and re-queues for Phase 2 anything showing a removal banner (BEM `propertyUnpublished*` selector OR strong phrase) or price/status drift vs the latest stored snapshot. No Playwright: with 5 requests in flight the batch takes about five minutes. In November 2026 the pool held about 1,250 listings, so every one is checked daily (Alembic `028`; at the earlier 250 a day a removed listing could show as available for over a week). Price, sale status and agent come from the packed `window.__PAGE_MODEL` data in the raw page (`prices.primaryPrice`; status from the `SOLD_STC` / `UNDER_OFFER` / `RESERVED` tags that match a name in `statuses`, no matching tag = available; `customer.branchId`). Pages that load but give neither price nor status are counted as `unreadable` in the run summary, and a warning is logged when most pages are unreadable, which means the page format changed. A check that fails outright (timeout, connection error, HTTP 5xx) is logged as a warning with the listing ID and the reason, and the listing is tried again on the next run. The agent read from a live page is stored for listings that lack it, so older listings get their agent without a re-scrape; the run summary counts these as `agents_recorded`.
 
 When the scraper writes a removed snapshot it now *inherits* display fields (price, bedrooms, address, description, coordinates) from the previous good snapshot via `get_latest_snapshot()` and `data['address_id'] = latest['address_id']` — without inheritance the email card rendered "Price not available / Location not available / Unknown type". `insert_property()` short-circuits the address-resolution ladder when a pre-resolved `address_id` is passed.
 
@@ -301,12 +302,29 @@ ntfy (`binwiederhier/ntfy`) and Caddy run beside the worker in production (`dock
 
 Until step 4, every scrape logs `Watchlist pushes are off: NTFY_TOPIC is not set` and sends nothing. Once the topic is set, the first push step sends the changes of the last 7 days that were never pushed.
 
+### Management API
+
+A small FastAPI app (`api/`, started by `run_api.py`) runs as a second container from the worker's image (`api` in `docker-compose.prod.yml`) and calls the same repositories as the CLIs. It publishes no port: Caddy serves it over HTTPS at `https://<NTFY_DOMAIN>/api/`, beside ntfy. Every route but the health check needs the bearer token from `API_TOKEN`, each client address gets 30 requests a minute (then 429 with `Retry-After`), listing IDs must be digits only, and every write is logged with its route and outcome (`logger: api.audit` in Loki). The watchlist routes come next; for now the app has the health check.
+
+1. Make a token: `openssl rand -hex 32`. A token under 32 characters is ignored, and the API then answers every route but the health check with 503.
+2. Add it as the GitHub Actions secret `API_TOKEN` and deploy.
+3. Check it:
+
+   ```bash
+   curl https://ntfy.example.com/api/health                       # {"status":"ok"}, no token needed
+   curl -H "Authorization: Bearer $API_TOKEN" https://ntfy.example.com/api/...
+   ```
+
+`API_DOCS=true` in the container's environment serves the OpenAPI schema and docs at `/api/docs`; they are off by default, because they need no token. An ntfy topic named `api` would be hidden behind the API, so the topic must have another name.
+
 ---
 
 ## Project Structure
 
 ```
 movePaser/
+├── api/                             # management API (phase 9): token, rate limit, write log, /api/health
+├── run_api.py                       # serves the API with uvicorn (the `api` container)
 ├── scraper/
 │   ├── pages/                       # Page Object Model (search + detail)
 │   ├── services/                    # ScraperService, state/scrapes services
@@ -367,6 +385,8 @@ movePaser/
 │                                    # 027 = a database built by migrations
 │                                    # gets production's column types and
 │                                    # rules (no change on production)
+│                                    # 028 = freshness audit batch 250 ->
+│                                    # 1500, 5 requests at a time
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner
@@ -391,8 +411,8 @@ movePaser/
 ├── tests/                           # unit | integration | e2e
 ├── .github/workflows/               # ci.yml + deploy-production.yml
 ├── docker-compose.yml | Dockerfile
-├── docker-compose.prod.yml          # production overrides + ntfy and Caddy
-├── Caddyfile                        # HTTPS for ntfy
+├── docker-compose.prod.yml          # production overrides + ntfy, Caddy and the API
+├── Caddyfile                        # HTTPS for ntfy, and for the API under /api
 └── docs/                            # operational guides (deploy, scheduler, ...)
 ```
 

@@ -43,7 +43,7 @@ jobs:
           # Rules + per-file-ignores live in pyproject.toml. T20 (print)
           # is the new guard - the print-to-logger migration backlog is
           # the per-file-ignores list in pyproject.toml.
-          ruff check scraper/ workers/ db/ utils/
+          ruff check scraper/ workers/ db/ utils/ api/ run_api.py
 
   unit:
     name: Unit Tests

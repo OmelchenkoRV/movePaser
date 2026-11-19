@@ -1,7 +1,15 @@
-# HTTPS for the self-hosted ntfy server (NFR-13), used by the phone app.
-# NTFY_DOMAIN comes from .env.prod, for example ntfy.example.com. Caddy
-# obtains and renews the certificate itself, and passes X-Forwarded-For
-# and WebSocket upgrades through, which ntfy's behind-proxy mode needs.
 {$NTFY_DOMAIN} {
-	reverse_proxy ntfy:80
+	# Management API (phase 9): every route of the app starts with /api,
+	# so the path is passed on as it is. Its requests are small JSON.
+	handle /api/* {
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy api:8000
+	}
+
+	# Everything else is ntfy, as before.
+	handle {
+		reverse_proxy ntfy:80
+	}
 }
