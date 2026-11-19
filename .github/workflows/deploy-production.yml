@@ -127,6 +127,9 @@ jobs:
           NTFY_DOMAIN=${{ secrets.NTFY_DOMAIN }}
           NTFY_TOPIC=${{ secrets.NTFY_TOPIC }}
           NTFY_TOKEN=${{ secrets.NTFY_TOKEN }}
+
+          # Management API (phase 9): the bearer token of every route but /api/health
+          API_TOKEN=${{ secrets.API_TOKEN }}
           ENVEOF
 
             # Secure permissions

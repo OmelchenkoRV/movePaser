@@ -112,9 +112,48 @@ services:
       timeout: 10s
       retries: 3
 
-  # HTTPS in front of ntfy for the phone. Caddy gets and renews a Let's
-  # Encrypt certificate for NTFY_DOMAIN by itself; that needs a DNS A
-  # record pointing at the VPS and ports 80 and 443 open.
+  # Management API (phase 9, FR-10.1, FR-10.3): one more process from the
+  # worker's image, over the same repositories as the CLIs. The build
+  # repeats the worker's, so Docker reuses every layer of it. No port is
+  # published: Caddy sends https://NTFY_DOMAIN/api/* here over the Docker
+  # network. Without an API_TOKEN of 32 characters or more, every route
+  # but /api/health answers 503.
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: rightmove_api
+    restart: always
+    command: python run_api.py
+    environment:
+      DB_HOST: host.docker.internal
+      DB_PORT: ${DB_PORT:-5432}
+      DB_NAME: ${DB_NAME:-rightmove}
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD}
+      API_TOKEN: ${API_TOKEN:-}
+      API_HOST: 0.0.0.0
+      API_PORT: 8000
+      PYTHONUNBUFFERED: 1
+      TZ: ${TZ:-Europe/London}
+      LOG_FORMAT: json
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - rightmove_network
+    # The image has no curl or wget, so Python asks.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  # HTTPS in front of ntfy for the phone, and of the API under /api.
+  # Caddy gets and renews a Let's Encrypt certificate for NTFY_DOMAIN by
+  # itself; that needs a DNS A record pointing at the VPS and ports 80 and
+  # 443 open.
   #
   # The ports are bound to the VPS's public address (PUBLIC_IP) only.
   # tailscaled already listens on 443 on the tailnet address, and Linux
@@ -138,6 +177,7 @@ services:
       - rightmove_network
     depends_on:
       - ntfy
+      - api
 
 volumes:
   minio_data:

@@ -71,6 +71,7 @@ Workers subscribe via `LISTEN <channel>`; producers enqueue tasks and `NOTIFY` t
 | Object storage | MinIO | S3-compatible, self-hosted, free |
 | Geocoding | Postcodes.io | Free, fast (~600 rpm), accurate UK coverage |
 | Email | SMTP + Jinja2 | Plain SMTP works with IONOS / Gmail / Outlook; templates render the badge matrix |
+| Management API | FastAPI + uvicorn | A second container from the same image, over the same repositories as the CLIs |
 | Container | Docker Compose | One file describes the production topology |
 | CI/CD | GitHub Actions → IONOS VPS | Lint+unit+integration on PR; self-gated deploy on merge |
 
@@ -301,12 +302,29 @@ ntfy (`binwiederhier/ntfy`) and Caddy run beside the worker in production (`dock
 
 Until step 4, every scrape logs `Watchlist pushes are off: NTFY_TOPIC is not set` and sends nothing. Once the topic is set, the first push step sends the changes of the last 7 days that were never pushed.
 
+### Management API
+
+A small FastAPI app (`api/`, started by `run_api.py`) runs as a second container from the worker's image (`api` in `docker-compose.prod.yml`) and calls the same repositories as the CLIs. It publishes no port: Caddy serves it over HTTPS at `https://<NTFY_DOMAIN>/api/`, beside ntfy. Every route but the health check needs the bearer token from `API_TOKEN`, each client address gets 30 requests a minute (then 429 with `Retry-After`), listing IDs must be digits only, and every write is logged with its route and outcome (`logger: api.audit` in Loki). The watchlist routes come next; for now the app has the health check.
+
+1. Make a token: `openssl rand -hex 32`. A token under 32 characters is ignored, and the API then answers every route but the health check with 503.
+2. Add it as the GitHub Actions secret `API_TOKEN` and deploy.
+3. Check it:
+
+   ```bash
+   curl https://ntfy.example.com/api/health                       # {"status":"ok"}, no token needed
+   curl -H "Authorization: Bearer $API_TOKEN" https://ntfy.example.com/api/...
+   ```
+
+`API_DOCS=true` in the container's environment serves the OpenAPI schema and docs at `/api/docs`; they are off by default, because they need no token. An ntfy topic named `api` would be hidden behind the API, so the topic must have another name.
+
 ---
 
 ## Project Structure
 
 ```
 movePaser/
+├── api/                             # management API (phase 9): token, rate limit, write log, /api/health
+├── run_api.py                       # serves the API with uvicorn (the `api` container)
 ├── scraper/
 │   ├── pages/                       # Page Object Model (search + detail)
 │   ├── services/                    # ScraperService, state/scrapes services
@@ -393,8 +411,8 @@ movePaser/
 ├── tests/                           # unit | integration | e2e
 ├── .github/workflows/               # ci.yml + deploy-production.yml
 ├── docker-compose.yml | Dockerfile
-├── docker-compose.prod.yml          # production overrides + ntfy and Caddy
-├── Caddyfile                        # HTTPS for ntfy
+├── docker-compose.prod.yml          # production overrides + ntfy, Caddy and the API
+├── Caddyfile                        # HTTPS for ntfy, and for the API under /api
 └── docs/                            # operational guides (deploy, scheduler, ...)
 ```
 
