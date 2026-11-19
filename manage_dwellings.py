@@ -39,6 +39,7 @@ import asyncpg
 from db.config import DB_CONFIG
 from db.repositories.dwellings import ADDRESS_SOURCES, DwellingRepository, HouseNumbersDiffer
 from db.repositories.matches import MatchRepository
+from db.repositories.photos import share_text
 from db.repositories.relations import DUPLICATE_LISTING, POSSIBLE_MATCH, RELISTED, relations_for
 from db.repositories.verdicts import CHANGED, CLEARED, NO_DWELLING, VERDICTS, VerdictRepository
 from db.repositories.watchlist import WatchlistRepository
@@ -108,7 +109,7 @@ async def show(pool, listing_id: str) -> int:
         print("  Matches:")
         for m in matches:
             sign = "=" if m["confidence"] == "MATCH" else "~"
-            photos = f" ({m['photo_matches']} photos)" if m.get("photo_matches") else ""
+            photos = f" ({share_text(m['photo_matches'], m.get('photos_compared'))})" if m.get("photo_matches") else ""
             print(f"    {m['listing_id_a']} {sign} {m['listing_id_b']}   {m['confidence']} by {m['match_basis']}{photos}, "
                   f"{m['status']} since {fmt_time(m['updated_at'])}")
     print()

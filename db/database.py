@@ -222,6 +222,13 @@ class DatabaseConnector:
         from db.matching import match_new_listing
         return await match_new_listing(self.pool, listing_id)
 
+    async def stored_gallery_size(self, listing_id: str) -> Optional[int]:
+        """The gallery size the listing's last image task saw, or None when
+        none has stored anything (FR-7.1)."""
+        from db.repositories.photos import last_gallery_size
+        async with self.pool.acquire() as conn:
+            return await last_gallery_size(conn, listing_id)
+
     async def get_latest_snapshot(self, listing_id: str) -> Optional[Dict]:
         """Get the most recent snapshot for a property, with lookup names resolved."""
         return await self._snapshots.get_latest_snapshot(listing_id)

@@ -128,7 +128,7 @@ def download_property_images(listing_id: str, image_urls: list):
         raise Exception(f"Failed to upload any images for property {listing_id}")
 
     # Update database with MinIO keys, then the photos' fingerprints
-    asyncio.run(_save_images(listing_id, minio_keys, hash_rows))
+    asyncio.run(_save_images(listing_id, minio_keys, hash_rows, attempted=len(image_urls)))
 
     logger.info(
         "Image batch complete",
@@ -164,15 +164,20 @@ def _fingerprint_row(listing_id: str, object_key: str, image_data: bytes):
         return None
 
 
-async def _save_images(listing_id: str, minio_keys: list, hash_rows: list):
-    """Store the keys on the latest snapshot, then replace the listing's
-    photo fingerprints (FR-7.1). Rows of keys not hashed now are removed:
-    keys are positional, so an old row may describe another picture."""
-    await update_property_images_in_db(listing_id, minio_keys)
+async def _save_images(listing_id: str, minio_keys: list, hash_rows: list, attempted: int = None):
+    """Store the keys on the latest snapshot, then the photos' fingerprints
+    (FR-7.1). The rows of keys stored now are replaced, since keys are
+    positional and a key may now hold another picture; a key stored now
+    that could not be fingerprinted loses its old row for that reason.
+    The rows of the listing's other keys are kept: those objects stay in
+    MinIO, from an earlier and larger gallery of the same house."""
+    await update_property_images_in_db(listing_id, minio_keys, attempted)
+    hashed = {row[0] for row in hash_rows}
     conn = None
     try:
         conn = await asyncpg.connect(**DB_CONFIG)
-        stored, removed = await store_hashes(conn, listing_id, hash_rows)
+        stored, removed = await store_hashes(conn, listing_id, hash_rows,
+                                             remove=[k for k in minio_keys if k not in hashed])
         logger.info(
             "Stored photo fingerprints",
             extra={"listing_id": listing_id, "hashes_stored": stored, "hashes_removed": removed},
@@ -188,13 +193,16 @@ async def _save_images(listing_id: str, minio_keys: list, hash_rows: list):
             await conn.close()
 
 
-async def update_property_images_in_db(listing_id: str, minio_keys: list):
+async def update_property_images_in_db(listing_id: str, minio_keys: list, attempted: int = None):
     """
     Update the database with MinIO keys for a property
 
     Args:
         listing_id: The property ID
         minio_keys: List of MinIO object keys
+        attempted: How many photos the gallery had. The scraper fetches
+            the photos again when the gallery it sees is larger (FR-7.1),
+            and a photo that failed to download must not count as growth.
     """
     conn = None
     try:
@@ -202,10 +210,10 @@ async def update_property_images_in_db(listing_id: str, minio_keys: list):
 
         # Prepare JSONB data
         # Convert dict to JSON string - asyncpg will store it in JSONB column
-        images_data = json.dumps({
-            "keys": minio_keys,
-            "count": len(minio_keys)
-        })
+        value = {"keys": minio_keys, "count": len(minio_keys)}
+        if attempted is not None:
+            value["attempted"] = attempted
+        images_data = json.dumps(value)
 
         # Update the most recent snapshot for this property via the
         # v_listing_latest view (Alembic 014). The view encapsulates

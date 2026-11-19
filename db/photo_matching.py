@@ -15,13 +15,17 @@ only, never with every listing:
   EPC charts, brochure pages), whose hashes resemble one another, and any
   hash that appears in more than 5 dwellings (logos, placeholders);
 - two photos match within 8 of 64 bits, each photo in at most one pair,
-  and two listings match on at least 2 pairs (FR-7.4);
-- a photo match is stored as MATCH with basis PHOTO_HASH and the number
-  of pairs, and merges the dwellings (FR-7.6). Two listings with
-  different known house numbers are neighbours whose agent reused a
-  photo, or an error: their photo match is stored as POSSIBLE for review
-  and nothing merges. Two live listings of one agent are never matched
-  (FR-4.4).
+  and two listings match on at least 2 pairs (FR-7.4). The 8 bits were
+  confirmed on the production photos: at 10, 12, 14 and 16 bits 2, 6, 19
+  and 65 pairs of different houses would match, at 8 none;
+- a photo match is stored as MATCH with basis PHOTO_HASH, the number of
+  pairs and the photos compared on the smaller side, so the share can be
+  shown, and merges the dwellings (FR-7.6). Two listings with different
+  known house numbers are neighbours whose agent reused a photo, or an
+  error: their photo match is stored as POSSIBLE for review and nothing
+  merges. Two live listings of one agent never merge either (FR-4.4),
+  but shared photos are evidence of a relist the agent left up, so they
+  are stored as POSSIBLE for review too.
 """
 import logging
 import math
@@ -32,7 +36,7 @@ import asyncpg
 
 from db.matching import blocked
 from db.repositories.dwellings import DwellingRepository, HouseNumbersDiffer
-from db.repositories.matches import MATCH, POSSIBLE, MatchRepository
+from db.repositories.matches import LATITUDE_TOLERANCE, LONGITUDE_TOLERANCE, MATCH, POSSIBLE, MatchRepository
 from db.repositories.photos import (
     FREQUENT_HASH_DWELLINGS, MAX_HASH_DISTANCE, MIN_PHOTO_PAIRS, WHITE_CANVAS_SHARE, WIDE_CANDIDATE_METRES,
     frequent_hashes, hashes_for,
@@ -45,6 +49,11 @@ logger = logging.getLogger(__name__)
 
 PHOTO_HASH = "PHOTO_HASH"
 _METRES_PER_DEGREE = 111_320
+
+# Distance bands of a candidate pair, for manage_photos.py match: within
+# the FR-4.3 box (about 35 m) or the same address, and the wider reach of
+# FR-7.7 on the same street.
+NEAR, WIDE = "near", "wide"
 
 
 @dataclass(frozen=True)
@@ -69,10 +78,15 @@ class PhotoMatch:
     listing_id: str
     other_listing_id: str
     pairs: List[Tuple[str, str, int]]       # (key, other key, distance)
-    confidence: str                         # MATCH, or POSSIBLE for different house numbers
+    confidence: str                         # MATCH, or POSSIBLE when the pair is blocked
+    compared: int = 0                       # usable photos on the smaller side
     stored: bool = False                    # False on a dry run, or for a rejected pair
     dwelling_id: Optional[int] = None       # the surviving dwelling after a merge
-    reason: Optional[str] = None
+    reason: Optional[str] = None            # why it is POSSIBLE: same_agent, different_house_numbers
+
+    @property
+    def share(self) -> float:
+        return len(self.pairs) / self.compared if self.compared else 0.0
 
 
 def usable_photos(hashes: Sequence[Dict], frequent: Set[int], settings: PhotoSettings) -> Usable:
@@ -105,6 +119,34 @@ def photo_pairs(a: Sequence[Dict], b: Sequence[Dict], max_distance: int) -> List
         used_b.add(key_b)
         pairs.append((key_a, key_b, distance))
     return pairs
+
+
+def closest_misses(a: Sequence[Dict], b: Sequence[Dict],
+                   pairs: Sequence[Tuple[str, str, int]]) -> List[Tuple[str, Optional[str], int]]:
+    """For each photo of `a` outside `pairs`: the closest photo of `b` and
+    the bits between them, closest first. Shows how near a photo taken
+    from another angle, or processed, comes to the limit."""
+    paired = {p[0] for p in pairs}
+    result = []
+    for x in a:
+        if x["image_key"] in paired:
+            continue
+        best = min(((hash_distance(x["phash"], y["phash"]), y["image_key"]) for y in b), default=(64, None))
+        result.append((x["image_key"], best[1], best[0]))
+    return sorted(result, key=lambda r: (r[2], r[0]))
+
+
+def distance_band(a: Dict, b: Dict) -> str:
+    """NEAR when the pair shares an address or its pins fall within the
+    FR-4.3 box, else WIDE."""
+    if a.get("address_id") is not None and a["address_id"] == b.get("address_id"):
+        return NEAR
+    coords = (a.get("latitude"), a.get("longitude"), b.get("latitude"), b.get("longitude"))
+    if any(c is None for c in coords):
+        return WIDE
+    lat_a, lon_a, lat_b, lon_b = (float(c) for c in coords)
+    near = abs(lat_a - lat_b) < LATITUDE_TOLERANCE and abs(lon_a - lon_b) < LONGITUDE_TOLERANCE
+    return NEAR if near else WIDE
 
 
 def metres_apart(a: Dict, b: Dict) -> Optional[float]:
@@ -155,16 +197,21 @@ async def match_photos(
 ) -> List[PhotoMatch]:
     """Compare a listing's stored photos with its candidates' and, unless
     apply is False, store the photo matches and merge on MATCH. Returns the
-    photo matches found. stats, when given, counts the candidates and
-    those with usable photos on both sides."""
+    photo matches found. stats, when given, collects each candidate pair
+    once by distance band: stats["candidates"] and stats["with_photos"]
+    map (listing, listing) to NEAR or WIDE, the second only for pairs with
+    usable photos on both sides."""
     stats = stats if stats is not None else {}
+    seen = stats.setdefault("candidates", {})
+    with_photos = stats.setdefault("with_photos", {})
     matches = MatchRepository(pool)
     target = await matches.features(listing_id)
     if target is None:
         return []
     watched = await WatchlistRepository(pool).watched_dwelling_ids()
     candidates = await _candidates(matches, target, watched, settings)
-    stats["candidates"] = stats.get("candidates", 0) + len(candidates)
+    for c in candidates:
+        seen[tuple(sorted((listing_id, c["listing_id"])))] = distance_band(target, c)
     if not candidates:
         return []
 
@@ -181,20 +228,20 @@ async def match_photos(
     for candidate in sorted(candidates, key=lambda c: c["listing_id"]):
         other_id = candidate["listing_id"]
         reason = blocked(target, candidate)
-        if reason == "same_agent":
-            continue
         theirs = usable_photos(hashes.get(other_id, []), frequent, settings)
         if mine.photos and theirs.photos:
-            stats["with_photos"] = stats.get("with_photos", 0) + 1
+            with_photos[tuple(sorted((listing_id, other_id)))] = distance_band(target, candidate)
         pairs = photo_pairs(mine.photos, theirs.photos, settings.max_distance)
         if len(pairs) < settings.min_pairs:
             continue
-        result = PhotoMatch(listing_id, other_id, pairs, POSSIBLE if reason else MATCH, reason=reason)
+        compared = min(len(mine.photos), len(theirs.photos))
+        result = PhotoMatch(listing_id, other_id, pairs, POSSIBLE if reason else MATCH, compared=compared,
+                            reason=reason)
         found.append(result)
         if not apply:
             continue
 
-        stored = await matches.record(listing_id, other_id, result.confidence, PHOTO_HASH, len(pairs))
+        stored = await matches.record(listing_id, other_id, result.confidence, PHOTO_HASH, len(pairs), compared)
         if stored is None:
             logger.info("Photo match left rejected", extra={"listing_id": listing_id, "other_listing_id": other_id})
             continue
@@ -209,7 +256,7 @@ async def match_photos(
             "Photo match stored",
             extra={"listing_id": listing_id, "other_listing_id": other_id, "confidence": stored["confidence"],
                    "match_basis": stored["match_basis"], "photo_matches": len(pairs),
-                   "reason": reason, "dwelling_id": result.dwelling_id},
+                   "photos_compared": compared, "reason": reason, "dwelling_id": result.dwelling_id},
         )
     return found
 
@@ -227,6 +274,12 @@ class Comparison:
     frequent: Tuple[int, int]
     pairs: List[Tuple[str, str, int]]
     would_store: Optional[str]          # MATCH, POSSIBLE, or None
+    usable: Tuple[int, int] = (0, 0)    # photos that take part, per side
+    misses: Tuple[List, List] = ([], [])    # per side: (key, closest other key, bits), see closest_misses
+
+    @property
+    def compared(self) -> int:
+        return min(self.usable)
 
 
 async def compare_listings(pool: asyncpg.Pool, listing_id: str, other_id: str,
@@ -248,10 +301,13 @@ async def compare_listings(pool: asyncpg.Pool, listing_id: str, other_id: str,
     candidate = same_kind and wide_candidate(a, b, settings.wide_metres)
     reason = blocked(a, b)
     would = None
-    if candidate and reason != "same_agent" and len(pairs) >= settings.min_pairs:
+    if candidate and len(pairs) >= settings.min_pairs:
         would = POSSIBLE if reason else MATCH
     return Comparison(
         listing_id, other_id, candidate, reason, metres_apart(a, b),
         (len(hashes.get(listing_id, [])), len(hashes.get(other_id, []))),
         (mine.white_canvas, theirs.white_canvas), (mine.frequent, theirs.frequent), pairs, would,
+        (len(mine.photos), len(theirs.photos)),
+        (closest_misses(mine.photos, theirs.photos, pairs),
+         closest_misses(theirs.photos, mine.photos, [(p[1], p[0], p[2]) for p in pairs])),
     )

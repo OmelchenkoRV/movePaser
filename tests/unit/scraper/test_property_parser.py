@@ -36,6 +36,25 @@ class TestParseAddress:
         result = parse_address("5 Oak Avenue, Bristol, BS1 4DJ")
         assert result["postcode"] == "BS1 4DJ"
 
+    def test_glued_parts_are_split(self):
+        result = parse_address("Briants AvenueCavershamReadingBerkshire")
+        assert result == {"line1": "Briants Avenue", "postcode": None}
+
+    def test_glued_postcode_is_found(self):
+        result = parse_address("12 Briants AvenueReadingRG4 5XX")
+        assert result == {"line1": "12 Briants Avenue", "postcode": "RG4 5XX"}
+
+    def test_line_breaks_separate_parts(self):
+        result = parse_address("14 Tyle Road\nTilehurst\nReading\nRG30 4TF")
+        assert result == {"line1": "14 Tyle Road", "postcode": "RG30 4TF"}
+
+    @pytest.mark.parametrize("address", ["McDonald Road", "MacGregor Close", "Kings Road Reading"])
+    def test_names_with_capitals_inside_stay_whole(self, address):
+        assert parse_address(address)["line1"] == address
+
+    def test_an_address_with_commas_is_not_split_further(self):
+        assert parse_address("Flat 2 KingsCourt, Reading")["line1"] == "Flat 2 KingsCourt"
+
     def test_no_postcode_at_all(self):
         result = parse_address("Some Road, Some Town")
         assert result["postcode"] is None

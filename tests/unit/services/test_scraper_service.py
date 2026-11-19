@@ -649,3 +649,45 @@ class TestRecordListingRunsTheMatcher:
         service.db.record_live_listing.side_effect = RuntimeError("db down")
         await service._record_listing("100", None)
         service.db.match_new_listing.assert_not_awaited()
+
+
+class TestImagesFetchedAgainWhenTheGalleryGrew:
+    """FR-7.1: an unchanged listing whose gallery holds more photos than
+    the last image task saw has its photos fetched again."""
+
+    @pytest.fixture
+    def service(self):
+        from unittest.mock import MagicMock
+        db = MagicMock()
+        db.stored_gallery_size = AsyncMock(return_value=10)
+        service = ScraperService(search_page=MagicMock(), detail_page=MagicMock(), db=db,
+                                 state_service=MagicMock(), scrapes_service=MagicMock())
+        service._queue_images = AsyncMock()
+        return service
+
+    @staticmethod
+    def _data(count):
+        return {"images": {"full": [f"https://media/{i}.jpeg" for i in range(count)]}}
+
+    async def test_a_larger_gallery_is_fetched(self, service):
+        data = self._data(18)
+        await service._queue_images_if_gallery_grew("100", data)
+        service._queue_images.assert_awaited_once_with("100", data)
+
+    @pytest.mark.parametrize("count", [0, 3, 10])
+    async def test_the_same_or_a_smaller_gallery_is_not(self, service, count):
+        await service._queue_images_if_gallery_grew("100", self._data(count))
+        service._queue_images.assert_not_awaited()
+
+    async def test_a_listing_never_fetched_waits_for_its_first_snapshot(self, service):
+        service.db.stored_gallery_size.return_value = None
+        await service._queue_images_if_gallery_grew("100", self._data(5))
+        service._queue_images.assert_not_awaited()
+
+    async def test_a_failed_lookup_is_logged_not_raised(self, service, caplog):
+        import logging
+        service.db.stored_gallery_size.side_effect = RuntimeError("db down")
+        with caplog.at_level(logging.WARNING):
+            await service._queue_images_if_gallery_grew("100", self._data(18))
+        service._queue_images.assert_not_awaited()
+        assert any("stored gallery size" in r.getMessage() for r in caplog.records)
