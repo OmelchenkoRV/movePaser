@@ -65,3 +65,30 @@ async def test_offer_type_change_still_counts_only_when_known():
     repo = _repo(LATEST)
     assert await repo.has_changes("L1", _scraped(offer_type_id=3)) is True
     assert await repo.has_changes("L1", _scraped(offer_type_id=None)) is False
+
+
+# FR-3.8: the auction flag
+
+@pytest.mark.parametrize("stored, scraped", [(False, True), (True, False)])
+async def test_ac40_the_auction_flag_turning_is_a_change(stored, scraped, caplog):
+    with caplog.at_level("INFO", logger="db.repositories.snapshots"):
+        changed = await _repo(dict(LATEST, is_auction=stored)).has_changes("L1", _scraped(is_auction=scraped))
+    assert changed is True
+    record = next(r for r in caplog.records if r.getMessage() == "Property change detected vs. latest snapshot")
+    assert record.changes == {"is_auction": {"from": stored, "to": scraped}}
+
+
+@pytest.mark.parametrize("stored, scraped", [
+    (None, True),       # a snapshot from before the flag: filled in, not a change
+    (None, False),
+    (True, None),       # a page that did not say
+    (True, True),
+    (False, False),
+])
+async def test_an_unknown_or_unchanged_auction_flag_is_no_change(stored, scraped):
+    latest = dict(LATEST, is_auction=stored)
+    assert await _repo(latest).has_changes("L1", _scraped(is_auction=scraped)) is False
+
+
+async def test_a_stored_row_without_the_column_reads_as_unknown():
+    assert await _repo(LATEST).has_changes("L1", _scraped(is_auction=True)) is False

@@ -9,6 +9,7 @@ from datetime import datetime
 
 from scraper.extractors.address import extract_address, parse_address
 from scraper.extractors.agent import extract_agent
+from scraper.extractors.auction import extract_is_auction
 from scraper.extractors.attributes import (
     extract_council_tax_band,
     extract_size,
@@ -59,6 +60,7 @@ async def extract_property_details(page, url):
 
     data.update(await extract_price(page, listing_id))
     data["price_qualifier"] = await extract_price_qualifier(page, listing_id)
+    data["is_auction"] = await extract_is_auction(page, listing_id)
     data.update(await extract_address(page, listing_id))
     data["coordinates"] = await extract_coordinates(page, listing_id)
     data["bedrooms"] = await extract_bedrooms(page, listing_id)

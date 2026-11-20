@@ -15,6 +15,15 @@ other listings, into a title, a message, a priority, tags and a link:
 
 The street is named but never the house number, and the message stays
 under ntfy's 4,096-byte limit.
+
+An auction listing is named as one wherever it appears (FR-3.9): a guide
+price is often well below what the house sells for.
+
+    Watchlist: Foxhays Road, guide £275,000 → £265,000 (-3.6%); auction
+
+    Agent: First for Auctions, Nationwide
+    Status: available
+    Sale: by auction, buyer's fees may apply
 """
 import re
 from dataclasses import dataclass, field
@@ -170,6 +179,14 @@ def describe_change(event: Dict[str, Any]) -> Tuple[str, List[str]]:
             parts.append("description no longer says " + ", ".join(f"“{p}”" for p in gone))
             tags.append("memo")
 
+    # FR-3.8, FR-3.9: the auction flag turned. Unknown before is a snapshot
+    # from before the flag was read, not a turn.
+    is_auction, was_auction = event.get("is_auction"), event.get("previous_is_auction")
+    if is_auction is not None and was_auction is not None and is_auction != was_auction \
+            and status != OFF_THE_MARKET:
+        parts.append("now for sale by auction" if is_auction else "no longer for sale by auction")
+        tags.append("hammer" if is_auction else "information_source")
+
     if not parts:
         return "listing updated", ["memo"]
     return ", ".join(parts), tags
@@ -183,10 +200,19 @@ def _agent(listing: Dict[str, Any]) -> str:
     return listing.get("agent") or "agent not known"
 
 
+AUCTION_LINE = "Sale: by auction, buyer's fees may apply"
+
+
+def _auction(listing: Dict[str, Any]) -> str:
+    """FR-3.9: ', auction' after a listing that is sold by auction."""
+    return ", auction" if listing.get("is_auction") else ""
+
+
 def _listing_line(listing: Dict[str, Any]) -> str:
     if status_key(listing.get("status")) == OFF_THE_MARKET:
         return f"- {_agent(listing)}: off the market"
-    return f"- {_agent(listing)}: {format_price(listing.get('price'))}, {status_label(listing.get('status'))}"
+    return (f"- {_agent(listing)}: {format_price(listing.get('price'))}, "
+            f"{status_label(listing.get('status'))}{_auction(listing)}")
 
 
 def lowest_live(house_listings: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -207,13 +233,16 @@ def build_push(event: Dict[str, Any]) -> PushMessage:
     """The push for one new snapshot of a watched house.
 
     event holds: listing_id, has_previous, price, previous_price, status,
-    previous_status, offer_type, street, display_address, agent, reason,
-    hot, and house_listings (the house's listings from v_dwelling_latest:
-    listing_id, agent, price, status, live).
+    previous_status, offer_type, is_auction, previous_is_auction, street,
+    display_address, agent, reason, hot, and house_listings (the house's
+    listings from v_dwelling_latest: listing_id, agent, price, status,
+    live, is_auction).
     """
     change, tags = describe_change(event)
     house_listings = event.get("house_listings") or []
     agreed = sale_agreed_listing(house_listings)
+    if event.get("is_auction") and "auction" not in change and status_key(event.get("status")) != OFF_THE_MARKET:
+        change = f"{change}; auction"
     if agreed is not None and "under offer" not in change.lower() and status_key(
             event.get("status")) != OFF_THE_MARKET:
         change = f"{change}; house under offer"
@@ -226,6 +255,8 @@ def build_push(event: Dict[str, Any]) -> PushMessage:
         lines.append(f"Status: off the market (before removal: {status_label(event.get('previous_status'))})")
     else:
         lines.append(f"Status: {status_label(event.get('status'))}")
+    if event.get("is_auction") and status != OFF_THE_MARKET:
+        lines.append(AUCTION_LINE)
     if agreed is not None:
         lines.append(
             f"House under offer: {status_label(agreed.get('status'))} with {_agent(agreed)}"
@@ -240,7 +271,7 @@ def build_push(event: Dict[str, Any]) -> PushMessage:
 
     lowest = lowest_live(house_listings)
     if lowest is not None:
-        lines.append(f"Lowest live price: {format_price(lowest['price'])} ({_agent(lowest)})")
+        lines.append(f"Lowest live price: {format_price(lowest['price'])} ({_agent(lowest)}{_auction(lowest)})")
     else:
         lines.append("No live listing")
 
@@ -298,7 +329,7 @@ def build_match_push(event: Dict[str, Any]) -> PushMessage:
     lines = [
         f"{'Possible match' if possible else 'Matched'}: {basis}",
         f"Other listing: {other.get('agent') or 'agent not known'}, {format_price(other.get('price'))}, "
-        f"{status_label(other.get('status'))}",
+        f"{status_label(other.get('status'))}{_auction(other)}",
     ]
     if event.get("reason"):
         lines.append(f"Reason: {event['reason']}")
@@ -310,7 +341,7 @@ def build_match_push(event: Dict[str, Any]) -> PushMessage:
     other_live = {**other, "live": status_key(other.get("status")) != OFF_THE_MARKET}
     lowest = lowest_live([*house, other_live])
     if lowest is not None:
-        lines.append(f"Lowest live price: {format_price(lowest['price'])} ({_agent(lowest)})")
+        lines.append(f"Lowest live price: {format_price(lowest['price'])} ({_agent(lowest)}{_auction(lowest)})")
     if possible:
         a, b = event["listing_id_a"], event["listing_id_b"]
         lines.append(f"Same house? manage_dwellings.py confirm {a} {b}, or reject {a} {b}")

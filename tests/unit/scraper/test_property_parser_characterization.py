@@ -94,6 +94,8 @@ def _make_rich_page():
                     "source": "page_model"}
         if "displayPriceQualifier" in script:
             return "Guide Price"
+        if "auctionOnly" in script:
+            return True
         if "ksc_lozenge" in script:
             # Main-listing lozenges: an unknown label first, then the real
             # status - pins the "walk past NEW HOME" behaviour.
@@ -126,6 +128,7 @@ async def test_full_output_dict_pinned():
         "price": 425000,
         "price_text": "£425,000",
         "price_qualifier": "Guide Price",
+        "is_auction": True,
         "full_address": "12 Test Lane, Springfield, Chelmsford, CM1 2AB",
         "address_parts": {"line1": "12 Test Lane", "postcode": "CM1 2AB"},
         "coordinates": {"latitude": 51.7356, "longitude": 0.4685},
@@ -161,6 +164,7 @@ async def test_output_key_order_pinned():
         "price",
         "price_text",
         "price_qualifier",
+        "is_auction",
         "full_address",
         "address_parts",
         "coordinates",

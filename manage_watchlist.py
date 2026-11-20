@@ -167,7 +167,8 @@ async def list_watches(pool, include_inactive: bool = False) -> int:
         for listing in w["listings"]:
             status = listing.get("status") or ("available" if listing.get("live") else "-")
             agent = listing.get("agent") or "(agent not recorded yet)"
-            print(f"    {listing['listing_id']:<11} {agent:<40.40} {fmt_price(listing.get('price')):>10}  {status}")
+            auction = "  auction" if listing.get("is_auction") else ""
+            print(f"    {listing['listing_id']:<11} {agent:<40.40} {fmt_price(listing.get('price')):>10}  {status}{auction}")
         print()
     active = sum(1 for w in watches if w["active"])
     print(f"Total: {active} active watch(es)" + (f", {len(watches) - active} inactive" if include_inactive else ""))

@@ -570,6 +570,7 @@ class TestHandleRemovedPropertyInheritance:
             'tenure': 'Freehold',
             'status': 'Available',
             'status_id': None,
+            'is_auction': False,
         })
         mock_database.insert_property = AsyncMock(return_value=(True, 'inserted'))
 
@@ -597,6 +598,9 @@ class TestHandleRemovedPropertyInheritance:
         assert data.get('price') == 305000
         assert data.get('bedrooms') == '4'
         assert data.get('description', '').startswith('Offered to the market')
+        # FR-3.8: the auction flag is kept, False included, so the removal
+        # is not taken for a turn.
+        assert data.get('is_auction') is False
         # Status is explicitly forced to 'OFF THE MARKET' regardless of
         # what the previous snapshot had.
         assert data.get('status') == 'OFF THE MARKET'

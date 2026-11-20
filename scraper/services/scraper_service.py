@@ -455,7 +455,7 @@ class ScraperService:
             for key in (
                 'price', 'bedrooms', 'bathrooms', 'description',
                 'added_on', 'reduced_on', 'size', 'council_tax_band',
-                'full_address',
+                'full_address', 'is_auction',
             ):
                 value = latest.get(key)
                 if value is not None:

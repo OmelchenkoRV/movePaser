@@ -44,6 +44,8 @@ class Badge(str, Enum):
     # FR-3.4, FR-3.6: what an 'other' change was, when it was one of these.
     OFFER_TYPE_CHANGE = 'offer_type_change'
     DESCRIPTION_FLAG = 'description_flag'
+    # FR-3.8, FR-3.9: the listing went to auction or came off it.
+    AUCTION_CHANGE = 'auction_change'
     UPDATED = 'updated'
     # Not a change badge: shown beside one on every card of a watched
     # house (FR-5.12), and counted first in the summary (FR-5.14).
@@ -79,6 +81,10 @@ class PropertySnapshot:
     previous_status: Optional[str] = None
     previous_offer_type: Optional[str] = None       # FR-3.4
     previous_description: Optional[str] = None      # FR-3.6
+    # FR-3.8, FR-3.9: Rightmove's auction flag on this snapshot and the
+    # previous one; None when it was not read.
+    is_auction: Optional[bool] = None
+    previous_is_auction: Optional[bool] = None
 
     # Watchlist (FR-5.11 to FR-5.13): set when the listing belongs to a
     # watched house. other_listings are the house's other listings, each
@@ -160,6 +166,15 @@ class PropertySnapshot:
         if self.change_type == ChangeType.NEW or self.previous_description is None:
             return []
         return flags_appeared(self.previous_description, self.description)
+
+    @property
+    def auction_changed(self) -> bool:
+        """FR-3.8: the listing went to auction or came off it. As in
+        has_changes(), only a turn between two known values counts."""
+        return (self.change_type != ChangeType.NEW
+                and self.is_auction is not None
+                and self.previous_is_auction is not None
+                and self.is_auction != self.previous_is_auction)
 
     @property
     def is_sold_stc(self) -> bool:
@@ -283,6 +298,8 @@ class PropertySnapshot:
             return Badge.OFFER_TYPE_CHANGE
         if self.flags_appeared:
             return Badge.DESCRIPTION_FLAG
+        if self.auction_changed:
+            return Badge.AUCTION_CHANGE
         return Badge.UPDATED
 
 
@@ -299,6 +316,7 @@ BADGE_SUMMARY_LABELS = [
     (Badge.STATUS_CHANGE, 'status change'),
     (Badge.OFFER_TYPE_CHANGE, 'offer type changed'),
     (Badge.DESCRIPTION_FLAG, 'description flag'),
+    (Badge.AUCTION_CHANGE, 'auction changed'),
     (Badge.UPDATED, 'other'),
 ]
 

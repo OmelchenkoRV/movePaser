@@ -130,6 +130,8 @@ _SNAPSHOT_EVENTS_SQL = """
            prev_st.name            AS previous_status,
            prev_ot.name            AS previous_offer_type,
            prev.description        AS previous_description,
+           s.is_auction,
+           prev.is_auction         AS previous_is_auction,
            w.dwelling_id,
            w.reason,
            COALESCE(w.hot_until > now(), false) AS hot,
@@ -146,7 +148,7 @@ _SNAPSHOT_EVENTS_SQL = """
     LEFT JOIN agents ag       ON ag.id = l.agent_id
     LEFT JOIN v_dwelling_latest dv ON dv.dwelling_id = w.dwelling_id
     LEFT JOIN LATERAL (
-        SELECT p.id, p.price, p.status_id, p.offer_type_id, p.description
+        SELECT p.id, p.price, p.status_id, p.offer_type_id, p.description, p.is_auction
         FROM listing_snapshots p
         WHERE p.listing_id = s.listing_id
           AND p.created_at < s.created_at
@@ -199,6 +201,7 @@ _MATCH_EVENTS_SQL = """
         SELECT jsonb_build_object(
                    'listing_id', l.listing_id, 'dwelling_id', l.dwelling_id, 'agent', ag.name,
                    'price', v.price, 'status', st.name, 'building', a.building,
+                   'is_auction', v.is_auction,
                    'first_seen', (SELECT min(created_at) FROM listing_snapshots s WHERE s.listing_id = l.listing_id)
                ) AS summary
         FROM listings l
@@ -212,6 +215,7 @@ _MATCH_EVENTS_SQL = """
         SELECT jsonb_build_object(
                    'listing_id', l.listing_id, 'dwelling_id', l.dwelling_id, 'agent', ag.name,
                    'price', v.price, 'status', st.name, 'building', a.building,
+                   'is_auction', v.is_auction,
                    'first_seen', (SELECT min(created_at) FROM listing_snapshots s WHERE s.listing_id = l.listing_id)
                ) AS summary
         FROM listings l

@@ -100,7 +100,8 @@ async def show(pool, listing_id: str) -> int:
     print("  Listings:")
     for m in members:
         status = (m["status"] or "available") if m["live"] else "off the market"
-        tags = ", ".join(_RELATION_LABELS[r] for r in relations.get(m["listing_id"], []))
+        tags = ", ".join((["auction"] if m.get("is_auction") else [])
+                         + [_RELATION_LABELS[r] for r in relations.get(m["listing_id"], [])])
         print(f"    {m['listing_id']:<11} {(m['agent'] or '(agent not recorded)'):<32.32} "
               f"{fmt_price(m['price']):>10}  {status:<14} first seen {fmt_time(m['first_seen'])}"
               + (f"   {tags}" if tags else ""))
