@@ -354,6 +354,7 @@ movePaser/
 │   ├── pages/                       # Page Object Model (search + detail)
 │   ├── services/                    # ScraperService, state/scrapes services
 │   ├── utils_pom/                   # page_signals, hash_utils, url_utils
+│   ├── search_urls.py               # the searches: definitions and the URL builder (FR-10.7)
 │   └── property_parser.py           # detail-page extraction
 │
 ├── db/
