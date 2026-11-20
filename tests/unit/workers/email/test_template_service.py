@@ -438,3 +438,60 @@ class TestBadgeLayout:
         html = self._html(svc)
         assert "@media only screen and (max-width: 600px)" in html
         assert 'class="card-col card-col-left"' in html and 'class="card-col card-col-right"' in html
+
+
+# ---------------------------------------------------------------------------
+# Auction (FR-3.8, FR-3.9, the email side of AC-40)
+# ---------------------------------------------------------------------------
+
+
+class TestAuctionCard:
+    @staticmethod
+    def html(svc, *snapshots):
+        return " ".join(svc.render_property_updates_email("R", list(snapshots)).split())
+
+    def test_an_auction_listing_has_the_badge_and_the_sale_line(self, svc):
+        snapshot = _snapshot(change_type=ChangeType.PRICE_CHANGE, price=265000, previous_price=275000)
+        snapshot.is_auction, snapshot.previous_is_auction = True, True
+        html = self.html(svc, snapshot)
+        assert ">AUCTION<" in html
+        assert "<strong>Sale:</strong> by auction, buyer's fees may apply" in html
+        assert "PRICE REDUCED" in html
+
+    def test_a_listing_going_to_auction(self, svc):
+        snapshot = _snapshot(change_type=ChangeType.OTHER_CHANGE)
+        snapshot.is_auction, snapshot.previous_is_auction = True, False
+        html = self.html(svc, snapshot)
+        assert ">AUCTION (was private sale)<" in html
+        assert ">UPDATED<" not in html
+        assert "1 auction changed" in html
+
+    def test_a_listing_coming_off_auction(self, svc):
+        snapshot = _snapshot(change_type=ChangeType.OTHER_CHANGE)
+        snapshot.is_auction, snapshot.previous_is_auction = False, True
+        html = self.html(svc, snapshot)
+        assert ">NO LONGER AUCTION<" in html
+        assert "<strong>Sale:</strong>" not in html
+
+    @pytest.mark.parametrize("flag", [False, None])
+    def test_a_private_or_unknown_sale_has_none_of_it(self, svc, flag):
+        snapshot = _snapshot()
+        snapshot.is_auction = flag
+        html = self.html(svc, snapshot)
+        assert "AUCTION" not in html and "<strong>Sale:</strong>" not in html
+
+    def test_the_first_flag_read_is_no_change(self, svc):
+        snapshot = _snapshot(change_type=ChangeType.OTHER_CHANGE)
+        snapshot.is_auction, snapshot.previous_is_auction = True, None
+        html = self.html(svc, snapshot)
+        assert "(was private sale)" not in html and ">AUCTION<" in html
+
+    def test_another_listing_of_a_watched_house_at_auction(self, svc):
+        snapshot = _snapshot(change_type=ChangeType.PRICE_CHANGE, price=345000, previous_price=360000)
+        snapshot.watched = True
+        snapshot.other_listings = [
+            {"listing_id": "95372238", "agent": "First for Auctions", "price": 275000, "status": None,
+             "live": True, "is_auction": True},
+        ]
+        html = self.html(svc, snapshot)
+        assert "First for Auctions</a>: £275,000, available, auction" in html

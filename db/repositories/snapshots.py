@@ -50,7 +50,7 @@ class SnapshotRepository:
                     p.latitude, p.longitude,
                     p.offer_type_id, p.reduced_on, p.added_on,
                     p.size, p.council_tax_band, p.tenure_id,
-                    p.address_id,
+                    p.address_id, p.is_auction,
                     a.display_address           AS full_address,
                     s.name                      AS status,
                     pt.name                     AS property_type,
@@ -74,9 +74,9 @@ class SnapshotRepository:
         Returns False if identical to latest (skip insertion).
 
         Tracks changes in critical fields: price, offer_type_id, status_id,
-        reduced_on, and the set of flag phrases in the description
-        (FR-3.5, utils/description_flags.py). Any other description edit
-        is not a change.
+        reduced_on, the set of flag phrases in the description
+        (FR-3.5, utils/description_flags.py) and the auction flag
+        (FR-3.8). Any other description edit is not a change.
 
         Note: Compares against the latest snapshot only, not all historical snapshots.
         This means a property that returns to a previous price/status will still
@@ -90,7 +90,7 @@ class SnapshotRepository:
             # and freshness_audit. The view encodes the DISTINCT ON / ORDER BY
             # shape once - we just SELECT.
             latest = await conn.fetchrow("""
-                SELECT price, status_id, offer_type_id, reduced_on, description
+                SELECT price, status_id, offer_type_id, reduced_on, description, is_auction
                 FROM v_listing_latest
                 WHERE listing_id = $1
             """, listing_id)
@@ -118,10 +118,19 @@ class SnapshotRepository:
         # descriptions are known.
         description_flags_changed = flags_changed(latest['description'], new_data.get('description'))
 
+        # FR-3.8: the auction flag counts only when both values are known.
+        # Unknown on the stored side is a snapshot from before the flag was
+        # read, which fill_auction_flag() completes without a new snapshot;
+        # unknown on the new side is a page that did not say.
+        new_is_auction, stored_is_auction = new_data.get('is_auction'), latest.get('is_auction')
+        auction_changed = (new_is_auction is not None and stored_is_auction is not None
+                           and new_is_auction != stored_is_auction)
+
         if (latest['price'] == new_data.get('price') and
                 not offer_type_changed and
                 not status_changed and
                 not description_flags_changed and
+                not auction_changed and
                 latest['reduced_on'] == new_data.get('reduced_on')):
             # Debug: hot-path no-op, off at INFO so Loki isn't flooded
             # with one record per skipped property in every Phase 2 run.
@@ -146,6 +155,8 @@ class SnapshotRepository:
                 "from": sorted(description_flags(latest['description'])),
                 "to": sorted(description_flags(new_data.get('description'))),
             }
+        if auction_changed:
+            changes["is_auction"] = {"from": stored_is_auction, "to": new_is_auction}
         if latest['reduced_on'] != new_data.get('reduced_on'):
             changes["reduced_on"] = {
                 "from": str(latest['reduced_on']) if latest['reduced_on'] else None,
@@ -199,6 +210,30 @@ class SnapshotRepository:
                 },
             )
 
+    async def fill_auction_flag(self, listing_id: str, is_auction: bool) -> bool:
+        """FR-3.8: write the auction flag into the latest snapshot when it
+        has none yet, the way backfill_coordinates() completes missing
+        coordinates. The first full scrape after the flag was added reads
+        it for every listing, and this keeps that from writing a snapshot,
+        and so a push, for each. Returns whether a row was filled."""
+        async with self.pool.acquire() as conn:
+            updated = await conn.fetchval("""
+                UPDATE listing_snapshots
+                SET is_auction = $1
+                WHERE id = (
+                    SELECT id FROM v_listing_latest
+                    WHERE listing_id = $2
+                      AND is_auction IS NULL
+                )
+                RETURNING id
+            """, is_auction, listing_id)
+        if updated:
+            logger.debug(
+                "Filled the auction flag on the latest snapshot",
+                extra={"listing_id": listing_id, "is_auction": is_auction},
+            )
+        return updated is not None
+
     async def insert_snapshot(
         self,
         data: Dict,
@@ -223,8 +258,9 @@ class SnapshotRepository:
                     address_id, price,
                     latitude, longitude,
                     bedrooms, bathrooms, description,
-                    added_on, reduced_on, size, tenure_id, council_tax_band
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+                    added_on, reduced_on, size, tenure_id, council_tax_band,
+                    is_auction
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
                 """,
                 str(uuid.uuid4()),
                 data.get("listing_id"),
@@ -242,7 +278,8 @@ class SnapshotRepository:
                 data.get("reduced_on"),
                 data.get("size"),
                 tenure_type_id,
-                data.get("council_tax_band")
+                data.get("council_tax_band"),
+                data.get("is_auction"),
             )
 
     async def get_property_latest(self, listing_id: str) -> Optional[Dict]:

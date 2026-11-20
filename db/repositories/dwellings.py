@@ -70,11 +70,11 @@ class DwellingRepository:
         return dict(row) if row else None
 
     async def members(self, dwelling_id: int) -> List[Dict]:
-        """The dwelling's listings with agent, latest price and status, and
-        when each was first and last seen."""
+        """The dwelling's listings with agent, latest price, status and
+        auction flag (FR-3.9), and when each was first and last seen."""
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
-                """SELECT l.listing_id, ag.name AS agent, v.price, st.name AS status,
+                """SELECT l.listing_id, ag.name AS agent, v.price, st.name AS status, v.is_auction,
                           COALESCE(UPPER(st.name) <> 'OFF THE MARKET', true) AS live,
                           first.first_seen, v.created_at AS last_seen
                    FROM listings l

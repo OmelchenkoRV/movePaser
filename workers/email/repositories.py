@@ -71,6 +71,9 @@ class PropertyRepository:
                 -- change changed from
                 prev_ot.name as previous_offer_type,
                 prev.description as previous_description,
+                -- FR-3.8, FR-3.9: the auction flag, and what it was
+                p.is_auction,
+                prev.is_auction as previous_is_auction,
 
                 -- Detect change type
                 CASE
@@ -87,7 +90,7 @@ class PropertyRepository:
 
             -- Get previous snapshot for this property
             LEFT JOIN LATERAL (
-                SELECT id, price, status_id, offer_type_id, description
+                SELECT id, price, status_id, offer_type_id, description, is_auction
                 FROM listing_snapshots
                 WHERE listing_id = p.listing_id
                   AND created_at < p.created_at

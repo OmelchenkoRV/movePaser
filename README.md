@@ -142,6 +142,8 @@ The daily email is unchanged in timing, and still includes pushed changes. Cards
 
 **More change types.** A snapshot is also written when the price qualifier changes ("Guide Price" to "Offers Over") or when the set of flag phrases in the description changes: "sold at auction", "auction", "reserve", "withdrawn" and "no onward chain" (`utils/description_flags.py`). Any other description edit writes nothing. The email card names the change with an OFFER TYPE badge ("OFFER TYPE: Offers Over (was Guide Price)") or a DESCRIPTION badge naming the phrase that appeared ("DESCRIPTION: SOLD AT AUCTION"), and the push says it in its title ("Watchlist: Tyle Road, description now says “sold at auction”").
 
+**Auction listings.** An auction guide price is often well below what the house sells for, so every snapshot stores Rightmove's own auction flag as `is_auction` (`auctionOnly` in the page data, with the auction fees text as the fallback; `scraper/extractors/auction.py`). The push adds "; auction" to its title and a "Sale: by auction, buyer's fees may apply" line, the house's other listings and the lowest live price say "auction" where it applies, the email card has an AUCTION badge, and the watchlist CLI, `manage_dwellings.py show` and the API name it on each listing. A listing that goes to auction, or comes off it, writes a snapshot and is pushed as "now for sale by auction" or "no longer for sale by auction". Snapshots from before the flag keep NULL until the next full scrape of the listing, which writes the value into its latest snapshot rather than a new one, so it pushes nothing (Alembic `029`).
+
 **Matching listings to houses.** A listing is one agent's advert; a dwelling is the house. When a new listing gets its row at its first live scrape, `db/matching.py` compares it with live listings, listings off the market in the last 90 days, and every listing of a watched house:
 
 - **Never matched:** two live listings from the same agent (an agent does not advertise one house twice), or two listings with different known house numbers (neighbours).
@@ -409,6 +411,7 @@ movePaser/
 │                                    # rules (no change on production)
 │                                    # 028 = freshness audit batch 250 ->
 │                                    # 1500, 5 requests at a time
+│                                    # 029 = listing_snapshots.is_auction
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner

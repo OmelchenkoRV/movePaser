@@ -290,3 +290,78 @@ class TestPhotoMatchPush:
             house_listings=[{"listing_id": "1", "agent": "Romans", "price": 360000, "status": None, "live": True}],
             listing_a=side("1", "Romans"), listing_b=side("2", "Romans")))
         assert push.message.startswith("Possible match: 4 of 8 photos match (50%)")
+
+
+class TestAuction:
+    """FR-3.8, FR-3.9, AC-40: an auction listing is named wherever it
+    appears, and a listing that goes to auction or comes off it says so."""
+
+    @staticmethod
+    def auction_event(**kw):
+        base = dict(agent="First for Auctions, Nationwide", street="Foxhays Road", offer_type="Guide Price",
+                    price=265000, previous_price=275000, is_auction=True, previous_is_auction=True)
+        base.update(kw)
+        lot = dict(listing("100", base["agent"], base["price"], base.get("status")), is_auction=True)
+        other = dict(listing("200", "Romans, Reading", 275000), is_auction=False)
+        base.setdefault("house_listings", [lot, other])
+        return event(**base)
+
+    def test_a_change_to_an_auction_listing_says_auction(self):
+        push = build_push(self.auction_event())
+
+        assert push.title == "Watchlist: Foxhays Road, guide £275,000 → £265,000 (-3.6%); auction"
+        assert push.message.splitlines() == [
+            "Agent: First for Auctions, Nationwide",
+            "Status: available",
+            "Sale: by auction, buyer's fees may apply",
+            "Other listings:",
+            "- Romans, Reading: £275,000, available",
+            "Lowest live price: £265,000 (First for Auctions, Nationwide, auction)",
+        ]
+
+    def test_another_listing_at_auction_is_named_in_its_line(self):
+        lot = dict(listing("200", "First for Auctions, Nationwide", 250000), is_auction=True)
+        mine = dict(listing("100", "Romans, Reading", 275000), is_auction=False)
+        push = build_push(event(price=275000, previous_price=280000, is_auction=False, previous_is_auction=False,
+                                house_listings=[mine, lot]))
+
+        assert "auction" not in push.title
+        assert "Sale: by auction, buyer's fees may apply" not in push.message
+        assert "- First for Auctions, Nationwide: £250,000, available, auction" in push.message.splitlines()
+        assert "Lowest live price: £250,000 (First for Auctions, Nationwide, auction)" in push.message
+
+    def test_ac40_a_listing_going_to_auction(self):
+        push = build_push(self.auction_event(price=275000, previous_is_auction=False))
+
+        assert push.title == "Watchlist: Foxhays Road, now for sale by auction"
+        assert "hammer" in push.tags
+
+    def test_a_listing_coming_off_auction(self):
+        push = build_push(self.auction_event(price=275000, is_auction=False, previous_is_auction=True))
+
+        assert push.title == "Watchlist: Foxhays Road, no longer for sale by auction"
+        assert "Sale: by auction" not in push.message
+
+    @pytest.mark.parametrize("previous", [None, True])
+    def test_a_flag_read_for_the_first_time_or_unchanged_is_no_turn(self, previous):
+        change, tags = describe_change(self.auction_event(price=275000, previous_is_auction=previous))
+        assert "for sale by auction" not in change
+        assert "hammer" not in tags
+
+    def test_an_auction_listing_going_off_the_market_is_not_called_an_auction(self):
+        push = build_push(self.auction_event(price=275000, status="OFF THE MARKET", previous_status=None))
+
+        assert push.title == "Watchlist: Foxhays Road, off the market (was available)"
+        assert "Sale: by auction" not in push.message
+
+    def test_a_new_auction_listing(self):
+        push = build_push(self.auction_event(has_previous=False, price=275000, previous_price=None,
+                                             previous_is_auction=None))
+        assert push.title == "Watchlist: Foxhays Road, new listing at £275,000; auction"
+
+    def test_a_match_names_an_auction_listing(self):
+        from workers.push.content import build_match_push
+        match = TestMatchPush.match_event()
+        match["listing_b"]["is_auction"] = True
+        push = build_match_push(match)
+        assert "Other listing: Davis Tate, Reading, £360,000, available, auction" in push.message.splitlines()

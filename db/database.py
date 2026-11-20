@@ -285,6 +285,10 @@ class DatabaseConnector:
                 coordinates = data.get("coordinates", {})
                 if coordinates.get("latitude") is not None:
                     await self._backfill_coordinates(listing_id, coordinates)
+                # FR-3.8: the first auction flag read for a listing goes
+                # into its latest snapshot rather than a new one.
+                if data.get("is_auction") is not None:
+                    await self._snapshots.fill_auction_flag(listing_id, data["is_auction"])
                 # Debug: same chatty no-op as the has_changes debug
                 # event - off at INFO so a stable day doesn't flood
                 # Loki with one record per skipped property.

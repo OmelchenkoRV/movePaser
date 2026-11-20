@@ -83,6 +83,13 @@ BADGE_STYLES = {
         'color': 'black',
         'text': 'DESCRIPTION'
     },
+    'auction': {
+        # FR-3.9: sold by auction, so the guide price may be well below
+        # what the house sells for.
+        'background': '#5c940d',
+        'color': 'white',
+        'text': 'AUCTION'
+    },
     'updated': {
         'background': '#6c757d',
         'color': 'white',
