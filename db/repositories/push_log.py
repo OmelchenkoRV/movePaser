@@ -26,6 +26,11 @@ import asyncpg
 
 logger = logging.getLogger(__name__)
 
+# The push look-back (FR-5.7): events older than this are not pushed,
+# and a pending row older than this becomes failed. A setting
+# (push.look_back_days, db/app_settings.py); this is its default.
+EVENT_WINDOW_DAYS = 7
+
 SNAPSHOT_PREFIX = "snapshot:"
 MATCH_PREFIX = "match:"
 CHECK_FAILING_PREFIX = "check_failing:"

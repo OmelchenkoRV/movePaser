@@ -18,6 +18,11 @@ days, and every listing of a watched house (FR-4.2). For each candidate:
 
 A MATCH merges the two dwellings; a POSSIBLE only stores the evidence.
 A pair rejected by hand is never matched again by the matcher.
+
+The two position tolerances are settings (location.latitude_tolerance
+and location.longitude_tolerance, db/app_settings.py, FR-10.4): the
+scrape reads them when it connects and passes them in, and a call without
+them reads the table.
 """
 import logging
 import re
@@ -27,6 +32,8 @@ from typing import Any, Dict, List, Optional
 
 import asyncpg
 
+from db.app_settings import AppSettings
+from db.repositories.app_settings import load_app_settings
 from db.repositories.dwellings import DwellingRepository, HouseNumbersDiffer
 from db.repositories.matches import (
     LATITUDE_TOLERANCE, LONGITUDE_TOLERANCE, MATCH, POSSIBLE, MatchRepository,
@@ -78,7 +85,9 @@ def address_match(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
                 and code == postcode(b))
 
 
-def location_match(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+def location_match(a: Dict[str, Any], b: Dict[str, Any],
+                   latitude_tolerance: float = LATITUDE_TOLERANCE,
+                   longitude_tolerance: float = LONGITUDE_TOLERANCE) -> bool:
     """FR-4.3: same bedrooms, type and street, close positions, similar
     size."""
     if not a.get("bedrooms") or str(a["bedrooms"]).strip() != str(b.get("bedrooms") or "").strip():
@@ -95,9 +104,9 @@ def location_match(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
             return False
         # Decimal, as stored (numeric), so the tolerance edge is exact.
         lat_a, lon_a, lat_b, lon_b = (Decimal(str(c)) for c in coords)
-        if abs(lat_a - lat_b) >= Decimal(str(LATITUDE_TOLERANCE)):
+        if abs(lat_a - lat_b) >= Decimal(str(latitude_tolerance)):
             return False
-        if abs(lon_a - lon_b) >= Decimal(str(LONGITUDE_TOLERANCE)):
+        if abs(lon_a - lon_b) >= Decimal(str(longitude_tolerance)):
             return False
     size_a, size_b = a.get("size"), b.get("size")
     if size_a and size_b and abs(size_a - size_b) > SIZE_TOLERANCE * max(size_a, size_b):
@@ -105,13 +114,13 @@ def location_match(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     return True
 
 
-def judge(a: Dict[str, Any], b: Dict[str, Any]) -> Optional[tuple]:
+def judge(a: Dict[str, Any], b: Dict[str, Any], settings: AppSettings = AppSettings()) -> Optional[tuple]:
     """(confidence, basis) for a pair, or None when they do not match."""
     if blocked(a, b):
         return None
     if address_match(a, b):
         return MATCH, ADDRESS
-    if location_match(a, b):
+    if location_match(a, b, settings.latitude_tolerance, settings.longitude_tolerance):
         return POSSIBLE, LOCATION
     return None
 
@@ -126,16 +135,20 @@ class MatchResult:
     dwelling_id: Optional[int] = None       # the surviving dwelling after a merge
 
 
-async def match_new_listing(pool: asyncpg.Pool, listing_id: str) -> List[MatchResult]:
+async def match_new_listing(pool: asyncpg.Pool, listing_id: str,
+                            settings: Optional[AppSettings] = None) -> List[MatchResult]:
     """Compare a new listing with its candidates, store the matches and
-    merge on MATCH. Returns what was stored."""
+    merge on MATCH. Returns what was stored. Without settings, the
+    table's apply."""
     matches = MatchRepository(pool)
     target = await matches.features(listing_id)
     if target is None:
         return []
+    settings = settings if settings is not None else await load_app_settings(pool)
     watched = await WatchlistRepository(pool).watched_dwelling_ids()
 
-    candidates = {c["listing_id"]: c for c in await matches.location_candidates(target, watched)}
+    candidates = {c["listing_id"]: c for c in await matches.location_candidates(
+        target, watched, settings.latitude_tolerance, settings.longitude_tolerance)}
     number, code = house_number(target), postcode(target)
     if number and code:
         regex = r"^\s*" + re.escape(number) + r"\M"
@@ -151,7 +164,7 @@ async def match_new_listing(pool: asyncpg.Pool, listing_id: str) -> List[MatchRe
             logger.debug("Listings not matched", extra={"listing_id": listing_id,
                                                         "other_listing_id": other_id, "reason": reason})
             continue
-        verdict = judge(target, candidate)
+        verdict = judge(target, candidate, settings)
         if verdict is None:
             continue
         confidence, basis = verdict

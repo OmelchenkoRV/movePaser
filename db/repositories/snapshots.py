@@ -14,7 +14,7 @@ from typing import Dict, Optional
 
 import asyncpg
 
-from utils.description_flags import description_flags, flags_changed
+from utils.description_flags import DEFAULT_FLAGS, FlagPhrases
 
 logger = logging.getLogger(__name__)
 
@@ -22,8 +22,9 @@ logger = logging.getLogger(__name__)
 class SnapshotRepository:
     """Reads and writes for the properties snapshot table."""
 
-    def __init__(self, pool: asyncpg.Pool):
+    def __init__(self, pool: asyncpg.Pool, flags: FlagPhrases = DEFAULT_FLAGS):
         self.pool = pool
+        self.flags = flags          # the run's flag phrases (FR-3.5, FR-10.4)
 
     async def get_latest_snapshot(self, listing_id: str) -> Optional[Dict]:
         """Get the most recent snapshot for a property.
@@ -116,7 +117,7 @@ class SnapshotRepository:
 
         # FR-3.5: only the flag phrases count, and only when both
         # descriptions are known.
-        description_flags_changed = flags_changed(latest['description'], new_data.get('description'))
+        description_flags_changed = self.flags.changed(latest['description'], new_data.get('description'))
 
         # FR-3.8: the auction flag counts only when both values are known.
         # Unknown on the stored side is a snapshot from before the flag was
@@ -152,8 +153,8 @@ class SnapshotRepository:
             changes["status_id"] = {"from": latest['status_id'], "to": new_status_id}
         if description_flags_changed:
             changes["description_flags"] = {
-                "from": sorted(description_flags(latest['description'])),
-                "to": sorted(description_flags(new_data.get('description'))),
+                "from": sorted(self.flags.of(latest['description'])),
+                "to": sorted(self.flags.of(new_data.get('description'))),
             }
         if auction_changed:
             changes["is_auction"] = {"from": stored_is_auction, "to": new_is_auction}

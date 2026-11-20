@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 
 import pytest
 
+from utils.description_flags import FlagPhrases
+
 from workers.push.content import (
     MAX_MESSAGE_BYTES,
     PRIORITY_DEFAULT,
@@ -233,6 +235,12 @@ class TestOfferTypeAndFlags:
     def test_other_description_edits_say_updated(self):
         change, _ = describe_change(event(description="A big house.", previous_description="A house."))
         assert change == "listing updated"
+
+    def test_the_run_s_phrases_apply(self):
+        """FR-10.4: build_push() names the phrases the push step read from app_settings."""
+        flags = FlagPhrases.parse(["chain-free"])
+        changed = event(description="A chain-free house. Sold at auction.", previous_description="A house.")
+        assert build_push(changed, flags).title == "Watchlist: Tyle Road, description now says “chain-free”"
 
 
 # ---------------------------------------------------------------------------

@@ -122,9 +122,9 @@ await enqueue_task('scraper', {'listing_ids': ['123456789']})
 
 An error changes no listing state: the listing stays due and is checked on the next run. Errors in a row are counted per listing (`listings.check_errors`), and from the fifth one a "checks failing" push is sent, once per listing and day; any other result sets the count back to zero. HTTP 403 or 429 is not counted against the listing: it stops the run, starts no targeted scrape, pauses every run for 6 hours and sends one "Watchlist paused" push. The daily scrape is not affected. A Grafana alert fires when no run summary has been logged for 12 active hours; the rule is in `docs/GRAFANA_LOKI_LOGGING_GUIDE.md`.
 
-The interval schedule is not enqueued again while its previous run is pending or claimed. The settings (hours, margins, pause, cap, run length, back-off, error threshold, full-scrape age) can be overridden in the schedule row's `task_payload`; see `CheckSettings.from_payload()`. Grafana shows one `Watchlist check complete` or `Watchlist check skipped` line per run, with the counters or the reason.
+The interval schedule is not enqueued again while its previous run is pending or claimed. The settings (hours, margins, pause, cap, run length, back-off, error threshold, full-scrape age) can be overridden in the schedule row's `task_payload`, through the settings routes of the API (`watchlist_check.*`) or by hand; see `PAYLOAD_KEYS` in `workers/watchlist.py`. Grafana shows one `Watchlist check complete` or `Watchlist check skipped` line per run, with the counters or the reason.
 
-**Watchlist pushes.** `workers/push/` runs at the end of every scraper task, targeted or daily. It finds the snapshots of watched houses written since the house was added and within the last 7 days that are not yet in `push_log`, records each as pending, and posts it as JSON to ntfy:
+**Watchlist pushes.** `workers/push/` runs at the end of every scraper task, targeted or daily. It finds the snapshots of watched houses written since the house was added and within the look-back (7 days by default, the setting `push.look_back_days`) that are not yet in `push_log`, records each as pending, and posts it as JSON to ntfy:
 
 ```
 Watchlist: Heron Way, £360,000 → £345,000 (-4.2%)
@@ -140,7 +140,7 @@ Priority is 4 in a hot window and 3 otherwise. A removal names the status before
 
 The daily email is unchanged in timing, and still includes pushed changes. Cards of watched houses come first, grouped by house, with a WATCHLIST badge beside the change badge, the watch reason, the agent and the house's other listings; the subject counts them first ("Property Updates - 2 watchlist, 3 new, 1 Sold STC"). Relists and duplicate listings found that day among the other houses follow in their own section, and a line names any watched listing whose checks keep failing.
 
-**More change types.** A snapshot is also written when the price qualifier changes ("Guide Price" to "Offers Over") or when the set of flag phrases in the description changes: "sold at auction", "auction", "reserve", "withdrawn" and "no onward chain" (`utils/description_flags.py`). Any other description edit writes nothing. The email card names the change with an OFFER TYPE badge ("OFFER TYPE: Offers Over (was Guide Price)") or a DESCRIPTION badge naming the phrase that appeared ("DESCRIPTION: SOLD AT AUCTION"), and the push says it in its title ("Watchlist: Tyle Road, description now says “sold at auction”").
+**More change types.** A snapshot is also written when the price qualifier changes ("Guide Price" to "Offers Over") or when the set of flag phrases in the description changes: "sold at auction", "auction", "reserve", "withdrawn" and "no onward chain" (`utils/description_flags.py`; the setting `flags.phrases` changes them). Any other description edit writes nothing. The email card names the change with an OFFER TYPE badge ("OFFER TYPE: Offers Over (was Guide Price)") or a DESCRIPTION badge naming the phrase that appeared ("DESCRIPTION: SOLD AT AUCTION"), and the push says it in its title ("Watchlist: Tyle Road, description now says “sold at auction”").
 
 **Auction listings.** An auction guide price is often well below what the house sells for, so every snapshot stores Rightmove's own auction flag as `is_auction` (`auctionOnly` in the page data, with the auction fees text as the fallback; `scraper/extractors/auction.py`). The push adds "; auction" to its title and a "Sale: by auction, buyer's fees may apply" line, the house's other listings and the lowest live price say "auction" where it applies, the email card has an AUCTION badge, and the watchlist CLI, `manage_dwellings.py show` and the API name it on each listing. A listing that goes to auction, or comes off it, writes a snapshot and is pushed as "now for sale by auction" or "no longer for sale by auction". Snapshots from before the flag keep NULL until the next full scrape of the listing, which writes the value into its latest snapshot rather than a new one, so it pushes nothing (Alembic `029`).
 
@@ -152,7 +152,7 @@ The daily email is unchanged in timing, and still includes pushed changes. Cards
 
 Every pair is one row in `listing_matches`. Confirming a pair stores a MANUAL match and merges; rejecting it marks the pair rejected, so it is never matched again, and splits a dwelling that holds both back into houses rebuilt from the remaining matches. The house number stays with the older dwelling and the watch with the listing it was added through. A house number at the start of an address is stored as the dwelling's PAON with source `LISTING`; numbers found later (a viewing, the photos, an EPC) are set by hand with their source. Fields follow Land Registry naming (PAON, SAON) for later lookups.
 
-**Matching by photos.** Agents describe one house differently, but they often reuse its photos. When the image task stores a photo it also stores a 64-bit perceptual hash (pHash) and the share of near-white pixels (`listing_image_hashes`). Photos of an earlier, larger gallery stay in MinIO and keep their hashes, and an unchanged listing whose gallery has grown has its photos fetched again. After the image task, `db/photo_matching.py` compares the listing's photos with those of its candidates only: the same bedrooms and type, and the same address or the same street with pins up to 200 m apart. Two photos match within 8 of 64 bits, each photo in one pair at most, and two listings match on 2 pairs; the share of the smaller gallery's photos that match is stored with the match and shown in the push and in `manage_dwellings.py show`. Measured on the production photos, 8 bits matched no pair of different houses, where 10, 12, 14 and 16 bits would have matched 2, 6, 19 and 65. White-canvas images (map screenshots, broadband and local area cards, floorplans, from a white share of 0.50) and hashes found in more than 5 houses (logos, placeholders) are left out. No share separates them cleanly from bright photos: of the 400 whitest stored images, 0.50 leaves out 302 maps, cards and drawings and 25 bright rooms, and lets in 26 maps and drawings between 0.38 and 0.49. A photo match is stored as MATCH by PHOTO_HASH and merges the two houses; with different known house numbers, or between two live listings of one agent (FR-4.4), it is stored as POSSIBLE for review instead. A match with a watched house is pushed at once, as one push: the new listing's own "new listing" push is folded into it. The thresholds are in `db/repositories/photos.py`, with the switch `PHOTO_MATCHING_ON`, on since the white-canvas share was checked against the whitest stored images (`manage_photos.py whitest`). `manage_photos.py compare` and `match` work by hand as well.
+**Matching by photos.** Agents describe one house differently, but they often reuse its photos. When the image task stores a photo it also stores a 64-bit perceptual hash (pHash) and the share of near-white pixels (`listing_image_hashes`). Photos of an earlier, larger gallery stay in MinIO and keep their hashes, and an unchanged listing whose gallery has grown has its photos fetched again. After the image task, `db/photo_matching.py` compares the listing's photos with those of its candidates only: the same bedrooms and type, and the same address or the same street with pins up to 200 m apart. Two photos match within 8 of 64 bits, each photo in one pair at most, and two listings match on 2 pairs; the share of the smaller gallery's photos that match is stored with the match and shown in the push and in `manage_dwellings.py show`. Measured on the production photos, 8 bits matched no pair of different houses, where 10, 12, 14 and 16 bits would have matched 2, 6, 19 and 65. White-canvas images (map screenshots, broadband and local area cards, floorplans, from a white share of 0.50) and hashes found in more than 5 houses (logos, placeholders) are left out. No share separates them cleanly from bright photos: of the 400 whitest stored images, 0.50 leaves out 302 maps, cards and drawings and 25 bright rooms, and lets in 26 maps and drawings between 0.38 and 0.49. A photo match is stored as MATCH by PHOTO_HASH and merges the two houses; with different known house numbers, or between two live listings of one agent (FR-4.4), it is stored as POSSIBLE for review instead. A match with a watched house is pushed at once, as one push: the new listing's own "new listing" push is folded into it. The thresholds are settings (`photo.*`, see the settings routes below) with their defaults in `db/repositories/photos.py`, beside the switch `PHOTO_MATCHING_ON`, on since the white-canvas share was checked against the whitest stored images (`manage_photos.py whitest`). `manage_photos.py compare` and `match` work by hand as well.
 
 Relist, duplicate listing and possible match are derived from the dwelling and shown as badges on the email card of a new listing. A house that comes back after a completed sale (Sold STC, Under Offer or Reserved, then off the market at least 45 days later) is not called a relist. A match that involves a watched house, possible or confirmed, is pushed once, with the confirm and reject commands in the message.
 
@@ -345,9 +345,33 @@ The searches of the daily scrape are rows of `search_areas` (Alembic `030`, seed
 
 `area` is the name in Rightmove's search URL (`displayLocationIdentifier` without `.html`), and the region ID is copied from that URL: `locationIdentifier=REGION%5E1114` is 1114. A value Rightmove would not take is refused with 422 and the table's checks hold the same rules.
 
+The tunables are settings, changed without a deploy. The ones no single task owns are rows of `app_settings` (Alembic `031`): the photo-match thresholds, the white-canvas share, the frequency limit, the location tolerances, the flag phrases and the push look-back. Their defaults stay in the code (`db/app_settings.py`), a missing row means the default, and a stored value is checked when it is read: one the rules refuse is ignored with a warning (`Setting in app_settings ignored` in Loki), so a bad row cannot stop a run. The watchlist check's own settings stay in its schedule's `task_payload`, and secrets stay in the environment. The settings routes show and change both:
+
+| Route | Body | Does |
+|---|---|---|
+| `GET /api/settings` | | every setting: its default, the value the next run uses, the stored value, and why a stored value is not used |
+| `GET /api/settings/{key}` | | one setting |
+| `PUT /api/settings/{key}` | `{"value": 0.6}` | change it; 422 with the rule when the rule refuses the value, and nothing changes |
+| `DELETE /api/settings/{key}` | | back to the default |
+
+| Key | Default | Rule |
+|---|---|---|
+| `photo.max_hash_distance` | 8 | whole number, 0 to 16 |
+| `photo.min_pairs` | 2 | whole number, 1 to 10 |
+| `photo.frequent_hash_dwellings` | 5 | whole number, 2 to 100 |
+| `photo.white_canvas_share` | 0.5 | more than 0, at most 1 |
+| `photo.wide_candidate_metres` | 200 | more than 0, at most 1000 |
+| `location.latitude_tolerance` | 0.0003 | more than 0, at most 0.005 |
+| `location.longitude_tolerance` | 0.0005 | more than 0, at most 0.01 |
+| `flags.phrases` | the five phrases above | up to 20 phrases of words, stored in lower case; `[]` turns them off |
+| `push.look_back_days` | 7 | whole number, 1 to 30 |
+| `watchlist_check.*` | see `PAYLOAD_KEYS` | the check's own rules, and `active_from` before `active_until` |
+
+A change applies at the next run, with no restart: the scrape reads the settings when it connects, each image task when it matches photos, each push step and each email when they start, and the scheduler copies the schedule's payload into each check it enqueues (a check already queued keeps its payload). Every change is logged as `Setting updated` or `Setting reset` with the value before and after.
+
 Every answer is built from a declared model (`api/schemas.py`), so FastAPI checks it before it is sent and `/api/docs` shows each route's answers with their fields. Times are London time with their offset (a zero offset is written `Z`), and a listing's `is_auction` is `null` until it has been read. A field can be added without a new API version; renaming or removing one breaks clients, and `tests/unit/api/test_contract.py` fails when that happens.
 
-Every route is also in a [Bruno](https://www.usebruno.com) collection in `bruno/`. Open the folder in Bruno, copy `bruno/.env.sample` to `bruno/.env` (git ignores it) and fill in the base URL and the token, then choose the Production environment and set `listingId` there. The requests inherit the token from the collection; Health sends none.
+Every route is also in a [Bruno](https://www.usebruno.com) collection in `bruno/`. Open the folder in Bruno, copy `bruno/.env.sample` to `bruno/.env` (git ignores it) and fill in the base URL and the token, then choose the Production environment and set `listingId` there. The settings requests use `settingKey`, `photo.white_canvas_share` unless you set another. The requests inherit the token from the collection; Health sends none.
 
 `API_DOCS=true` in the container's environment serves the OpenAPI schema and docs at `/api/docs`; they are off by default, because they need no token. An ntfy topic named `api` would be hidden behind the API, so the topic must have another name.
 
@@ -357,7 +381,8 @@ Every route is also in a [Bruno](https://www.usebruno.com) collection in `bruno/
 
 ```
 movePaser/
-├── api/                             # management API (phase 9): token, rate limit, write log, health, watchlist routes
+├── api/                             # management API (phase 9): token, rate limit, write log, health, watchlist,
+│                                    # search area and settings routes
 ├── run_api.py                       # serves the API with uvicorn (the `api` container)
 ├── bruno/                           # Bruno collection of the API routes (token in bruno/.env, git-ignored)
 ├── scraper/
@@ -375,6 +400,7 @@ movePaser/
 │   ├── seed_test_data.sql           # fixtures for email integration tests
 │   ├── matching.py                  # matcher: new listing vs candidates, merge on MATCH
 │   ├── photo_matching.py            # photo matching after the image task (pHash, tier 1)
+│   ├── app_settings.py              # the cross-cutting settings: keys, rules, code defaults (FR-10.4)
 │   ├── watchlist_commands.py        # watchlist add/rm/hot/interval, shared by the CLI and the API
 │   ├── repositories/                # agents, listings, dwellings (merge/split), matches,
 │   │                                # relations (relist/duplicate), verdicts, watchlist, push_log
@@ -426,6 +452,7 @@ movePaser/
 │                                    # 1500, 5 requests at a time
 │                                    # 029 = listing_snapshots.is_auction
 │                                    # 030 = search_areas, seeded with the six searches
+│                                    # 031 = app_settings, the cross-cutting tunables
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner

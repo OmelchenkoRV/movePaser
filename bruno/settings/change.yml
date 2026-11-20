@@ -1,0 +1,28 @@
+info:
+  name: Change a setting
+  type: http
+  seq: 3
+
+http:
+  method: PUT
+  url: "{{baseUrl}}/settings/{{settingKey}}"
+  body:
+    type: json
+    data: |-
+      {
+        "value": 0.5
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: |-
+  Change the setting named by `settingKey`. The value is a number, a text ("07:00" for
+  watchlist_check.active_from) or a list of texts (flags.phrases), checked against the setting's
+  rule first: 200 `updated`, or 422 `invalid` with the rule, and nothing changes. The example is
+  the white-canvas default; edit the value before you send it.

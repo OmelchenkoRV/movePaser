@@ -299,3 +299,17 @@ async def test_nfr6_cleanup_purges_push_log_rows_older_than_90_days(pool):
             assert kept == ["snapshot:itest-new"]
         finally:
             await tx.rollback()
+
+
+async def test_the_look_back_is_a_setting(pool):
+    """FR-10.4: push.look_back_days, read when the step starts."""
+    await _house(pool, (IDS[0], None), added_ago=timedelta(days=20))
+    await _snapshot(pool, IDS[0], 290000, ago=timedelta(days=8))
+    async with pool.acquire() as conn:
+        await conn.execute("INSERT INTO app_settings (key, value, description) VALUES ('push.look_back_days', '9', '')")
+    try:
+        stats = await run_push_step(SETTINGS, FakeNtfy())
+    finally:
+        async with pool.acquire() as conn:
+            await conn.execute("DELETE FROM app_settings WHERE key = 'push.look_back_days'")
+    assert stats["new"] == 1

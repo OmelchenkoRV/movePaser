@@ -1,0 +1,19 @@
+info:
+  name: Settings
+  type: folder
+  seq: 4
+
+request:
+  auth: inherit
+
+docs:
+  content: |-
+    The cross-cutting settings of app_settings (photo.*, location.*, flags.phrases,
+    push.look_back_days; FR-10.4) and the watchlist schedule's task payload (watchlist_check.*;
+    FR-10.5), in one list (FR-10.6). Each shows its default, the value the next run uses, and the
+    stored value, null when the default applies. A change takes effect at the next run, with no
+    restart.
+
+    404 `setting_not_found`; 422 `invalid`, a value the setting's rule refuses: nothing changes.
+    Every answer to a change carries an `outcome`.
+  type: text/markdown

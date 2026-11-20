@@ -1,0 +1,20 @@
+info:
+  name: Reset a setting
+  type: http
+  seq: 4
+
+http:
+  method: DELETE
+  url: "{{baseUrl}}/settings/{{settingKey}}"
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: |-
+  Back to the default: deletes the app_settings row, or removes the key from the watchlist
+  schedule's payload. 200 `reset`, also when the default applied already.

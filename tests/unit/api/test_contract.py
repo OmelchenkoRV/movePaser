@@ -36,6 +36,9 @@ PROMISED = {
                          "created_at", "updated_at"},
     schemas.SearchAreas: {"areas", "enabled"},
     schemas.SearchAreaChanged: {"outcome", "area"},
+    schemas.Setting: {"key", "stored_in", "description", "default", "value", "stored", "problem", "updated_at"},
+    schemas.Settings: {"settings"},
+    schemas.SettingChanged: {"outcome", "setting"},
 }
 
 # Fields that may be null: a client has to handle it.
@@ -44,6 +47,7 @@ NULLABLE = {
     schemas.House: {"address", "postcode", "reason", "hot_until", "deactivated_at"},
     schemas.Changed: {"house", "first_sight"},
     schemas.SearchArea: set(),
+    schemas.Setting: {"stored", "problem", "updated_at"},
 }
 
 
@@ -65,7 +69,8 @@ def test_the_outcomes_are_the_commands_outcomes():
     assert set(get_args(schemas.RefusalOutcome)) == {
         NOT_WATCHED, LIMIT_REACHED, commands.LISTING_NOT_FOUND, commands.LISTING_REMOVED,
         commands.NO_AGENT, commands.FETCH_FAILED, "invalid",
-        "area_exists", "area_not_found"}                     # the search area routes
+        "area_exists", "area_not_found",                     # the search area routes
+        "setting_not_found"}                                 # the settings routes
 
 
 def _answers():
@@ -102,6 +107,11 @@ DECLARED = {
                                **GUARDED},
     "PATCH /api/search-areas/{area}": {"200": "SearchAreaChanged", "404": "Refused", "422": REFUSED_OR_MALFORMED,
                                        **GUARDED},
+    "GET /api/settings": {"200": "Settings", **GUARDED},
+    "GET /api/settings/{key}": {"200": "Setting", "404": "Refused", "422": "Malformed", **GUARDED},
+    "PUT /api/settings/{key}": {"200": "SettingChanged", "404": "Refused", "422": REFUSED_OR_MALFORMED, **GUARDED},
+    "DELETE /api/settings/{key}": {"200": "SettingChanged", "404": "Refused", "422": REFUSED_OR_MALFORMED,
+                                   **GUARDED},
 }
 
 
@@ -124,3 +134,24 @@ def test_times_are_london_time_with_their_offset(moment, text):
         "listings": [],
     })
     assert house.model_dump(mode="json")["added_at"] == text
+
+
+def test_search_area_times_are_london_time():
+    from api.search_areas import area_of
+    summer = datetime(2026, 7, 19, 9, 0, tzinfo=timezone.utc)
+    area = area_of({"area": "Reading", "region_id": 1114, "max_price": 400000, "min_bedrooms": 3,
+                    "property_types": ["terraced"], "enabled": True, "created_at": summer, "updated_at": summer})
+    assert area.model_dump(mode="json")["created_at"] == "2026-07-19T10:00:00+01:00"
+
+
+@pytest.mark.parametrize("value", [8, 0.6, "07:00", ["auction", "no onward chain"]])
+def test_a_setting_value_keeps_its_type(value):
+    setting = schemas.Setting(key="a.b", stored_in="app_settings", description="", default=value, value=value)
+    assert setting.model_dump(mode="json")["value"] == value
+    assert type(setting.value) is type(value)
+
+
+@pytest.mark.parametrize("value", [True, None, {"a": 1}])
+def test_a_setting_request_takes_no_other_type(value):
+    with pytest.raises(ValueError):
+        schemas.SettingIn(value=value)

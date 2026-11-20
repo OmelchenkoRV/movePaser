@@ -13,6 +13,7 @@ proxy that serves ntfy, under /api.
     types.py      the listing ID type: digits only
     watchlist.py  the watchlist routes (FR-10.2)
     search_areas.py  the search area routes (FR-10.8)
+    app_settings.py  the settings routes (FR-10.6)
     schemas.py    the request and response bodies: the contract
     app.py        create_app(): the app, its database pool and /api/health
 """

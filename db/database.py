@@ -17,6 +17,7 @@ import logging
 
 import asyncpg
 from typing import Dict, Optional
+from db.app_settings import AppSettings
 from db.config import DB_CONFIG
 from db.places import PlaceRepository
 from db.repositories import (
@@ -26,6 +27,7 @@ from db.repositories import (
     LookupRepository,
     SnapshotRepository,
 )
+from db.repositories.app_settings import load_app_settings
 
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,9 @@ logger = logging.getLogger(__name__)
 class DatabaseConnector:
     def __init__(self):
         self.pool: Optional[asyncpg.Pool] = None
+        # The run's cross-cutting settings (FR-10.4): read once in
+        # connect(), so the whole scrape uses one set; the defaults until then.
+        self.settings: AppSettings = AppSettings()
 
     # Repository accessors build on demand because self.pool is None
     # until connect() - same pattern the pre-C1 code already used for
@@ -49,7 +54,7 @@ class DatabaseConnector:
 
     @property
     def _snapshots(self) -> SnapshotRepository:
-        return SnapshotRepository(self.pool)
+        return SnapshotRepository(self.pool, self.settings.flag_phrases)
 
     @property
     def _places(self) -> PlaceRepository:
@@ -87,6 +92,7 @@ class DatabaseConnector:
         }
 
         self.pool = await asyncpg.create_pool(**conn_params)
+        self.settings = await load_app_settings(self.pool)
         logger.info(
             "Connected to PostgreSQL",
             extra={
@@ -220,7 +226,7 @@ class DatabaseConnector:
         store matches with its candidates and merge on MATCH. Returns the
         stored matches (db.matching.MatchResult)."""
         from db.matching import match_new_listing
-        return await match_new_listing(self.pool, listing_id)
+        return await match_new_listing(self.pool, listing_id, self.settings)
 
     async def stored_gallery_size(self, listing_id: str) -> Optional[int]:
         """The gallery size the listing's last image task saw, or None when
