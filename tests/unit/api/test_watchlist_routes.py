@@ -21,13 +21,13 @@ from tests.unit.api.helpers import AUTH, audit_records, client, running
 pytestmark = [pytest.mark.unit]
 
 LISTING = "123456789"
-LONDON_ADDED = "2026-11-19T09:00:00+00:00"
+LONDON_ADDED = "2026-11-19T09:00:00Z"            # London time; a zero offset is written Z
 
 WATCH = dict(
     dwelling_id=7, added_via_listing_id=LISTING, reason="Auction", check_every=timedelta(hours=8),
     hot_until=None, active=True, added_at=datetime(2026, 11, 19, 9, 0, tzinfo=timezone.utc), deactivated_at=None,
     paon="14", saon=None, street="Test Road", postcode="ZZ1 1ZZ", live_listings=1,
-    listings=[{"listing_id": LISTING, "agent": "Test Agents", "branch_id": 1, "status": None,
+    listings=[{"listing_id": LISTING, "agent": "Test Agents", "branch_id": "1", "status": None,
                "price": 300000, "live": True}],
 )
 
@@ -83,7 +83,7 @@ HOUSE = {
     "dwelling_id": 7, "address": "14, Test Road, ZZ1 1ZZ", "postcode": "ZZ1 1ZZ", "active": True,
     "reason": "Auction", "check_every": "8h", "hot_until": None, "hot": False,
     "added_via_listing_id": LISTING, "added_at": LONDON_ADDED, "deactivated_at": None,
-    "live_listings": 1, "listings": WATCH["listings"],
+    "live_listings": 1, "listings": [dict(WATCH["listings"][0], is_auction=None)],
 }
 
 
@@ -102,7 +102,7 @@ async def test_add_watches_a_house_with_the_cli_rules(api, fake):
 
 async def test_add_without_a_reason_or_interval_passes_none(api, fake):
     r = await api.post("/api/watchlist", json={"listing_id": LISTING}, headers=AUTH)
-    assert r.status_code == 201 and "first_sight" not in r.json()
+    assert r.status_code == 201 and r.json()["first_sight"] is None
     assert fake.calls == [("add", LISTING, None, None, commands.light_fetch)]
 
 
@@ -221,7 +221,7 @@ async def test_delete_stops_watching(api, fake):
     r = await api.delete(f"/api/watchlist/{LISTING}", headers=AUTH)
     assert (r.status_code, r.json()["outcome"]) == (200, "deactivated")
     assert r.json()["house"]["active"] is False
-    assert r.json()["house"]["deactivated_at"] == "2026-11-20T12:00:00+00:00"
+    assert r.json()["house"]["deactivated_at"] == "2026-11-20T12:00:00Z"
     assert fake.calls == [("remove", LISTING)]
 
 

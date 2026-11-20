@@ -22,11 +22,11 @@ from contextlib import asynccontextmanager
 from typing import Awaitable, Callable, Iterable, Optional
 
 import asyncpg
-from fastapi import APIRouter, Depends, FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends, FastAPI, Request, Response
 
 from api import watchlist
 from api.audit import AuditLogMiddleware
+from api.schemas import GUARD_RESPONSES, TOKEN_RESPONSES, Health
 from api.security import RateLimitMiddleware, require_token
 from api.settings import RATE_LIMIT, ApiSettings
 
@@ -47,16 +47,18 @@ async def create_pool() -> asyncpg.Pool:
 health_router = APIRouter(tags=["health"])
 
 
-@health_router.get("/health")
-async def health(request: Request):
+@health_router.get("/health", response_model=Health, responses={
+    **GUARD_RESPONSES, 503: {"model": Health, "description": "The database does not answer"}})
+async def health(request: Request, response: Response) -> Health:
     """Whether the API and its database answer. Needs no token."""
     try:
         async with request.app.state.pool.acquire(timeout=HEALTH_TIMEOUT_SECONDS) as conn:
             await conn.fetchval("SELECT 1", timeout=HEALTH_TIMEOUT_SECONDS)
     except Exception as e:      # any failure means unhealthy, never a 500
         logger.warning("API health check: the database does not answer", extra={"error": type(e).__name__})
-        return JSONResponse({"status": "unavailable"}, status_code=503)
-    return {"status": "ok"}
+        response.status_code = 503
+        return Health(status="unavailable")
+    return Health(status="ok")
 
 
 def create_app(
@@ -93,7 +95,8 @@ def create_app(
     app.state.settings = settings
     app.include_router(health_router, prefix=PREFIX)
     for router in (PROTECTED_ROUTERS if routers is None else routers):
-        app.include_router(router, prefix=PREFIX, dependencies=[Depends(require_token)])
+        app.include_router(router, prefix=PREFIX, dependencies=[Depends(require_token)],
+                           responses=TOKEN_RESPONSES)
 
     # The last added runs first: the write log sees every answer, the
     # rate limit's 429s included, and the rate limit runs before routing

@@ -1,0 +1,140 @@
+"""
+The API's request and response bodies: its contract, as the OpenAPI
+schema at /api/docs shows it (with API_DOCS=true).
+
+Every answer is built from one of these models, so FastAPI checks it
+against the model before it is sent, and tests/unit/api/test_contract.py
+fails when a field the contract promises is renamed or dropped. A field
+may be added without a new API version; renaming or removing one, or
+changing its type or meaning, breaks clients.
+
+Times are London time with their offset (ISO 8601; a zero offset is
+written "Z"). check_every is the CLI's form ("8h", "2d"). is_auction is
+null until a full scrape has read Rightmove's auction flag for the
+listing (FR-3.8).
+"""
+from datetime import datetime
+from typing import List, Literal, Optional, Union
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from api.types import ListingId
+
+# The outcomes of the watchlist commands (db/watchlist_commands.py).
+SuccessOutcome = Literal["added", "reactivated", "updated", "deactivated", "hot_set", "hot_cleared", "interval_set"]
+RefusalOutcome = Literal["not_watched", "limit_reached", "listing_not_found", "listing_removed", "no_agent",
+                         "fetch_failed", "invalid"]
+
+
+# Requests
+
+class _Body(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class WatchIn(_Body):
+    listing_id: ListingId
+    reason: Optional[str] = Field(None, max_length=2000, description="At most 500 characters once trimmed")
+    every: Optional[str] = Field(None, max_length=40, examples=["8h"],
+                                 description="Check interval, at least 1h; 8h when not given")
+
+
+class IntervalIn(_Body):
+    every: str = Field(max_length=40, examples=["4h"], description="Check interval, at least 1h")
+
+
+class HotIn(_Body):
+    until: str = Field(max_length=40, examples=["2026-12-03", "2026-12-02T18:00", "48h"],
+                       description="A date (the start of that day, London time), a date and time, "
+                                   "a duration from now, or off")
+
+
+# Responses
+
+class Health(BaseModel):
+    status: Literal["ok", "unavailable"]
+
+
+class Listing(BaseModel):
+    """One agent's listing of a house, as v_dwelling_latest lists it."""
+    listing_id: str
+    agent: Optional[str] = None
+    branch_id: Optional[str] = Field(None, description="Rightmove branch ID of the agent")
+    status: Optional[str] = Field(None, description="Rightmove's sale status; null when available")
+    price: Optional[int] = None
+    live: bool = Field(description="False once the listing is off the market")
+    is_auction: Optional[bool] = Field(None, description="Sold by auction; null until read (FR-3.8)")
+
+
+class House(BaseModel):
+    """A watched house and its listings (FR-1.8)."""
+    dwelling_id: int
+    address: Optional[str] = None
+    postcode: Optional[str] = None
+    active: bool
+    reason: Optional[str] = None
+    check_every: str = Field(examples=["8h"])
+    hot_until: Optional[datetime] = None
+    hot: bool = Field(description="Checked hourly now: active, with hot_until in the future")
+    added_via_listing_id: str
+    added_at: datetime
+    deactivated_at: Optional[datetime] = None
+    live_listings: int
+    listings: List[Listing]
+
+
+class Watchlist(BaseModel):
+    houses: List[House]
+    active: int = Field(description="Houses watched now")
+
+
+class FirstSight(BaseModel):
+    """FR-1.5: what the light fetch of a never-scraped listing found."""
+    agent: str
+    queued: bool = Field(description="False when it was already queued for its first full scrape")
+
+
+class Changed(BaseModel):
+    """The answer to a write that went through."""
+    outcome: SuccessOutcome
+    listing_id: str
+    house: Optional[House] = None
+    first_sight: Optional[FirstSight] = None
+
+
+class Refused(BaseModel):
+    """The answer to a write the rules refused. FastAPI's own 422 for a
+    malformed request has its own shape (detail is a list)."""
+    outcome: RefusalOutcome
+    detail: str
+
+
+class ValidationIssue(BaseModel):
+    loc: List[Union[str, int]]
+    msg: str
+    type: str
+
+
+class Malformed(BaseModel):
+    """FastAPI's own 422, for a request whose body or path does not fit
+    the models: a missing field, a wrong type, a listing ID that is not
+    digits only."""
+    detail: List[ValidationIssue]
+
+
+class Message(BaseModel):
+    """The answer of the token check and the rate limit: 401 without a
+    valid token, 429 over 30 requests a minute (with Retry-After), 503
+    when the deployment has no API_TOKEN."""
+    detail: str
+
+
+# Answers any route may give before it runs (security.py).
+GUARD_RESPONSES = {
+    429: {"model": Message, "description": "Over 30 requests a minute from this address; see Retry-After"},
+}
+TOKEN_RESPONSES = {
+    401: {"model": Message, "description": "No valid bearer token"},
+    **GUARD_RESPONSES,
+    503: {"model": Message, "description": "The deployment has no API_TOKEN"},
+}
