@@ -25,6 +25,7 @@ from workers.watchlist import (
     DAILY_CAP_REACHED,
     MAX_RUN_REACHED,
     OUTSIDE_ACTIVE_HOURS,
+    PAYLOAD_KEYS,
     QUIET_WINDOW,
     SCRAPER_RUNNING,
     TARGETED_SCRAPE_PRIORITY,
@@ -231,6 +232,28 @@ class TestCheckSettings:
             timedelta(hours=2), 3, timedelta(hours=12))
         assert (CheckSettings().backoff, CheckSettings().check_failing_after,
                 CheckSettings().full_scrape_every) == (timedelta(hours=6), 5, timedelta(hours=24))
+
+    def test_the_payload_keys_and_their_defaults(self):
+        """FR-10.6: the settings routes list these keys with these defaults."""
+        defaults = {key: entry.default for key, entry in PAYLOAD_KEYS.items()}
+        assert defaults == {
+            "active_from": "07:00", "active_until": "21:00", "quiet_before_minutes": 30,
+            "quiet_after_minutes": 30, "max_delay_seconds": 120, "daily_request_cap": 300,
+            "max_run_minutes": 60, "backoff_hours": 6, "check_failing_after": 5, "full_scrape_hours": 24,
+        }
+        assert CheckSettings.from_payload(defaults) == CheckSettings()
+        assert {e.field for e in PAYLOAD_KEYS.values()} == set(CheckSettings.__dataclass_fields__)
+
+    @pytest.mark.parametrize("key, value, stored", [
+        ("active_from", "08:30:00", "08:30"),
+        ("quiet_before_minutes", 7.5, 7.5),
+        ("backoff_hours", 1.5, 1.5),
+        ("max_delay_seconds", 30.0, 30),
+        ("daily_request_cap", 150.0, 150),
+    ])
+    def test_a_payload_value_is_written_as_the_check_reads_it(self, key, value, stored):
+        entry = PAYLOAD_KEYS[key]
+        assert entry.dump(entry.parse(value)) == stored
 
     def test_check_failing_after_must_be_positive(self):
         with pytest.raises(ValueError, match="check_failing_after"):

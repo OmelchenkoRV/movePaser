@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 from db.repositories.photos import share_text
-from utils.description_flags import flags_appeared, flags_gone
+from utils.description_flags import DEFAULT_FLAGS, FlagPhrases
 
 PRIORITY_HOT = 4        # FR-5.6, inside a hot window
 PRIORITY_DEFAULT = 3
@@ -125,8 +125,9 @@ def _percent(old: int, new: int) -> str:
     return f"{change:+.1f}%"
 
 
-def describe_change(event: Dict[str, Any]) -> Tuple[str, List[str]]:
-    """The change in a few words for the title, and its ntfy tags."""
+def describe_change(event: Dict[str, Any], flags: FlagPhrases = DEFAULT_FLAGS) -> Tuple[str, List[str]]:
+    """The change in a few words for the title, and its ntfy tags. flags
+    are the run's flag phrases (FR-10.4)."""
     status = status_key(event.get("status"))
     price, previous_price = event.get("price"), event.get("previous_price")
 
@@ -170,8 +171,8 @@ def describe_change(event: Dict[str, Any]) -> Tuple[str, List[str]]:
 
     # FR-3.5, FR-3.6: a flag phrase in the description.
     if event.get("previous_description") is not None and event.get("description") is not None:
-        appeared = flags_appeared(event["previous_description"], event["description"])
-        gone = flags_gone(event["previous_description"], event["description"])
+        appeared = flags.appeared(event["previous_description"], event["description"])
+        gone = flags.gone(event["previous_description"], event["description"])
         if appeared:
             parts.append("description now says " + ", ".join(f"“{p}”" for p in appeared))
             tags.append("loudspeaker")
@@ -229,7 +230,7 @@ def sale_agreed_listing(house_listings: Sequence[Dict[str, Any]]) -> Optional[Di
     return None
 
 
-def build_push(event: Dict[str, Any]) -> PushMessage:
+def build_push(event: Dict[str, Any], flags: FlagPhrases = DEFAULT_FLAGS) -> PushMessage:
     """The push for one new snapshot of a watched house.
 
     event holds: listing_id, has_previous, price, previous_price, status,
@@ -238,7 +239,7 @@ def build_push(event: Dict[str, Any]) -> PushMessage:
     listings from v_dwelling_latest: listing_id, agent, price, status,
     live, is_auction).
     """
-    change, tags = describe_change(event)
+    change, tags = describe_change(event, flags)
     house_listings = event.get("house_listings") or []
     agreed = sale_agreed_listing(house_listings)
     if event.get("is_auction") and "auction" not in change and status_key(event.get("status")) != OFF_THE_MARKET:

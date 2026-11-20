@@ -5,7 +5,7 @@ the phrase a badge or push names (FR-3.6).
 import pytest
 
 from utils.description_flags import (
-    FLAG_PHRASES, description_flags, flags_appeared, flags_changed, flags_gone,
+    DEFAULT_FLAGS, FLAG_PHRASES, FlagPhrases, description_flags, flags_appeared, flags_changed, flags_gone,
 )
 
 pytestmark = pytest.mark.unit
@@ -49,3 +49,30 @@ class TestChanges:
     @pytest.mark.parametrize("previous, current", [(None, "Auction."), ("Auction.", None), (None, None)])
     def test_unknown_on_either_side_is_no_change(self, previous, current):
         assert not flags_changed(previous, current)
+
+
+class TestOtherPhrases:
+    """FR-10.4: the phrases are a setting; a run passes its own."""
+    FLAGS = FlagPhrases.parse(["Chain-Free", "buyer's premium", "auction"])
+
+    def test_the_phrases_are_normalised_in_order(self):
+        assert self.FLAGS.phrases == ("chain-free", "buyer's premium", "auction")
+
+    def test_they_replace_the_default_ones(self):
+        text = "A chain-free sale. Buyer's  Premium applies. No onward chain."
+        assert description_flags(text, self.FLAGS) == {"chain-free", "buyer's premium"}
+        assert flags_appeared("A house.", text, self.FLAGS) == ["chain-free", "buyer's premium"]
+        assert flags_gone(text, "A house.", self.FLAGS) == ["chain-free", "buyer's premium"]
+
+    def test_a_phrase_left_out_is_no_change(self):
+        assert flags_changed("A house.", "A house. No onward chain.")
+        assert not flags_changed("A house.", "A house. No onward chain.", self.FLAGS)
+
+    def test_no_phrases_turn_them_off(self):
+        off = FlagPhrases.parse([])
+        assert not flags_changed("A house.", "Sold at auction.", off)
+        assert flags_appeared("A house.", "Sold at auction.", off) == []
+
+    def test_equal_by_their_phrases(self):
+        assert FlagPhrases.parse(list(FLAG_PHRASES)) == DEFAULT_FLAGS
+        assert self.FLAGS != DEFAULT_FLAGS

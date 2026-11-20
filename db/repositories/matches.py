@@ -15,6 +15,7 @@ snapshot: bedrooms, property type, coordinates, size, and the street
 text and postcode of its address.
 """
 import logging
+from decimal import Decimal
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import asyncpg
@@ -29,7 +30,9 @@ POSSIBLE = "POSSIBLE"
 OFF_MARKET_CANDIDATE_DAYS = 90
 
 # Position tolerance for a location match (FR-4.3), in degrees: about
-# 33 m north-south and 35 m east-west at Reading's latitude.
+# 33 m north-south and 35 m east-west at Reading's latitude. Settings
+# (location.latitude_tolerance and location.longitude_tolerance,
+# db/app_settings.py); these are their defaults.
 LATITUDE_TOLERANCE = 0.0003
 LONGITUDE_TOLERANCE = 0.0005
 
@@ -71,15 +74,16 @@ LISTING_FEATURES_SQL = _FEATURES_SQL + " WHERE l.listing_id = $1"
 
 # Same bedrooms and type, and the same address or a close position.
 # $1 listing, $2 its dwelling, $3 bedrooms, $4 type, $5 address,
-# $6 latitude, $7 longitude, $8 days, $9 watched dwellings.
+# $6 latitude, $7 longitude, $8 days, $9 watched dwellings, $10 and $11
+# the latitude and longitude tolerances in degrees.
 LOCATION_CANDIDATES_SQL = _FEATURES_SQL + """
     WHERE l.listing_id <> $1
       AND l.dwelling_id <> $2
       AND v.bedrooms = $3
       AND v.property_type_id = $4
       AND (v.address_id = $5
-           OR (abs(v.latitude - $6::numeric) < {lat} AND abs(v.longitude - $7::numeric) < {lon}))
-""".format(lat=LATITUDE_TOLERANCE, lon=LONGITUDE_TOLERANCE) + _CANDIDATE_FILTER.format(days="$8", watched="$9")
+           OR (abs(v.latitude - $6::numeric) < $10::numeric AND abs(v.longitude - $7::numeric) < $11::numeric))
+""" + _CANDIDATE_FILTER.format(days="$8", watched="$9")
 
 # Same postcode, and the same house number on the dwelling or at the start
 # of the street text. $1 listing, $2 its dwelling, $3 postcode (no
@@ -179,7 +183,9 @@ class MatchRepository:
             row = await conn.fetchrow(LISTING_FEATURES_SQL, listing_id)
         return dict(row) if row else None
 
-    async def location_candidates(self, target: Dict, watched: Sequence[int]) -> List[Dict]:
+    async def location_candidates(self, target: Dict, watched: Sequence[int],
+                                  latitude_tolerance: float = LATITUDE_TOLERANCE,
+                                  longitude_tolerance: float = LONGITUDE_TOLERANCE) -> List[Dict]:
         if target["bedrooms"] is None or target["property_type_id"] is None:
             return []
         async with self.pool.acquire() as conn:
@@ -189,6 +195,7 @@ class MatchRepository:
                 target["property_type_id"], target["address_id"],
                 target["latitude"], target["longitude"],
                 OFF_MARKET_CANDIDATE_DAYS, list(watched),
+                Decimal(str(latitude_tolerance)), Decimal(str(longitude_tolerance)),
             )
         return [dict(r) for r in rows]
 

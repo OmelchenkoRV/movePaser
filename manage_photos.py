@@ -18,7 +18,10 @@ backfill  fingerprint the photos already in MinIO: a perceptual hash and
 whitest   the images with the highest white share, and how many images
           reach each share. With --save, copies them to DIR to look at:
           floorplans and sketches should be among them, and the share they
-          start from sets WHITE_CANVAS_SHARE (db/repositories/photos.py).
+          start from sets the setting photo.white_canvas_share
+          (db/app_settings.py; the default is WHITE_CANVAS_SHARE in
+          db/repositories/photos.py). compare, report and match use the
+          settings the next image task would.
 compare   two listings' photos side by side: the matching pairs, the share
           of photos they make up, how close the other photos come, what
           was left out, and what photo matching would store for the pair.
@@ -45,7 +48,9 @@ from typing import Dict, List, Optional, Tuple
 import asyncpg
 
 from db.config import DB_CONFIG
-from db.photo_matching import NEAR, WIDE, PhotoSettings, compare_listings, match_photos, photo_pairs, usable_photos
+from db.photo_matching import (
+    NEAR, WIDE, compare_listings, match_photos, photo_pairs, photo_settings, usable_photos,
+)
 from db.repositories.photos import PhotoRepository, frequent_hashes, hashes_for, share_text
 from manage_watchlist import UsageError, parse_listing_id
 
@@ -181,7 +186,7 @@ async def compare(pool, listing_a: str, listing_b: str) -> int:
     for side, listing_id in enumerate((listing_a, listing_b)):
         print(f"  {listing_id}: {c.photos[side]} hashed, {c.white_canvas[side]} white canvas, "
               f"{c.frequent[side]} frequent (left out)")
-    print(f"  Matching pairs (at most {PhotoSettings().max_distance} bits apart): {len(c.pairs)}"
+    print(f"  Matching pairs (at most {c.settings.max_distance} bits apart): {len(c.pairs)}"
           + (f"; {share_text(len(c.pairs), c.compared)} on the smaller side" if c.compared else ""))
     for key_a, key_b, bits in c.pairs:
         print(f"    {Path(key_a).name:<8} = {Path(key_b).name:<8} {bits} bit(s)")
@@ -204,7 +209,7 @@ async def compare(pool, listing_a: str, listing_b: str) -> int:
 async def report(pool) -> int:
     """Phase 7 measurement: of the matched pairs, how many have at least
     the minimum of matching photo pairs."""
-    settings = PhotoSettings()
+    settings = await photo_settings(pool)
     repo = PhotoRepository(pool)
     linked = await repo.linked_pairs()
     if not linked:
@@ -238,9 +243,10 @@ async def report(pool) -> int:
 async def match(pool, listing_ids: Optional[List[str]], apply: bool) -> int:
     repo = PhotoRepository(pool)
     targets = listing_ids or await repo.hashed_listings()
+    settings = await photo_settings(pool)
     stats, seen, found = {}, {}, Counter()
     for listing_id in targets:
-        for m in await match_photos(pool, listing_id, apply=apply, stats=stats):
+        for m in await match_photos(pool, listing_id, settings, apply=apply, stats=stats):
             pair = tuple(sorted((m.listing_id, m.other_listing_id)))
             if pair in seen:
                 continue
@@ -254,7 +260,7 @@ async def match(pool, listing_ids: Optional[List[str]], apply: bool) -> int:
     print(f"\n{len(targets)} listing(s) compared: {len(candidates)} candidate pair(s), "
           f"{len(with_photos)} with photos on both sides.")
     print(f"  {'':<26} {'candidates':>10} {'with photos':>12} {'MATCH':>6} {'POSSIBLE':>9}")
-    for band, label in ((NEAR, "same address or ~35 m"), (WIDE, "35 to 200 m, same street")):
+    for band, label in ((NEAR, "same address or ~35 m"), (WIDE, f"35 to {settings.wide_metres:g} m, same street")):
         in_band = [m for pair, m in seen.items() if candidates.get(pair) == band]
         print(f"  {label:<26} {sum(1 for b in candidates.values() if b == band):>10} "
               f"{sum(1 for b in with_photos.values() if b == band):>12} "

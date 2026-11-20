@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
 
-from utils.description_flags import flags_appeared
+from utils.description_flags import DEFAULT_FLAGS, FlagPhrases
 
 # A first snapshot only gets PRICE REDUCED if Rightmove's 'Reduced on'
 # date is this recent; older reductions are stale news and stay NEW.
@@ -107,6 +107,9 @@ class PropertySnapshot:
     # is left out of the email, so only other verdicts reach a card.
     verdict: Optional[str] = None
 
+    # FR-10.4: the email run's flag phrases, from app_settings.
+    flags: FlagPhrases = field(default=DEFAULT_FLAGS, repr=False, compare=False)
+
     @property
     def is_new(self) -> bool:
         """Check if this is a new property"""
@@ -165,7 +168,7 @@ class PropertySnapshot:
         'auction'). Empty for a new listing."""
         if self.change_type == ChangeType.NEW or self.previous_description is None:
             return []
-        return flags_appeared(self.previous_description, self.description)
+        return self.flags.appeared(self.previous_description, self.description)
 
     @property
     def auction_changed(self) -> bool:

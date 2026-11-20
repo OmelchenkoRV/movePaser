@@ -23,6 +23,7 @@ from api.schemas import (
     Malformed, Refused, SearchArea, SearchAreaChanged, SearchAreaIn, SearchAreaPatch, SearchAreas,
 )
 from db.repositories.search_areas import SearchAreaRepository, definition
+from db.watchlist_commands import LONDON
 from scraper.search_urls import SearchDefinition, build_url
 
 router = APIRouter(prefix="/search-areas", tags=["search areas"])
@@ -37,7 +38,8 @@ def area_of(row: Dict) -> SearchArea:
     return SearchArea(
         area=row["area"], region_id=row["region_id"], max_price=row["max_price"],
         min_bedrooms=row["min_bedrooms"], property_types=list(row["property_types"]), enabled=row["enabled"],
-        url=build_url(definition(row)), created_at=row["created_at"], updated_at=row["updated_at"],
+        url=build_url(definition(row)), created_at=row["created_at"].astimezone(LONDON),
+        updated_at=row["updated_at"].astimezone(LONDON),
     )
 
 

@@ -26,6 +26,11 @@ only, never with every listing:
   merges. Two live listings of one agent never merge either (FR-4.4),
   but shared photos are evidence of a relist the agent left up, so they
   are stored as POSSIBLE for review too.
+
+The numbers above are the defaults. They are settings (photo.* and
+location.* in db/app_settings.py, FR-10.4): match_photos() and
+compare_listings() read the table each time they are called without
+settings, so a change takes effect at the next image task.
 """
 import logging
 import math
@@ -35,6 +40,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 import asyncpg
 
 from db.matching import blocked
+from db.repositories.app_settings import load_app_settings
 from db.repositories.dwellings import DwellingRepository, HouseNumbersDiffer
 from db.repositories.matches import LATITUDE_TOLERANCE, LONGITUDE_TOLERANCE, MATCH, POSSIBLE, MatchRepository
 from db.repositories.photos import (
@@ -63,6 +69,23 @@ class PhotoSettings:
     frequent_after: int = FREQUENT_HASH_DWELLINGS
     white_canvas: float = WHITE_CANVAS_SHARE
     wide_metres: float = WIDE_CANDIDATE_METRES
+    latitude_tolerance: float = LATITUDE_TOLERANCE      # the NEAR band, as in FR-4.3
+    longitude_tolerance: float = LONGITUDE_TOLERANCE
+
+    @classmethod
+    def from_app(cls, values) -> "PhotoSettings":
+        """From db/app_settings.AppSettings."""
+        return cls(
+            max_distance=values.max_hash_distance, min_pairs=values.min_photo_pairs,
+            frequent_after=values.frequent_hash_dwellings, white_canvas=values.white_canvas_share,
+            wide_metres=values.wide_candidate_metres, latitude_tolerance=values.latitude_tolerance,
+            longitude_tolerance=values.longitude_tolerance,
+        )
+
+
+async def photo_settings(pool: asyncpg.Pool) -> PhotoSettings:
+    """The settings the next match uses: the table's, or the defaults."""
+    return PhotoSettings.from_app(await load_app_settings(pool))
 
 
 @dataclass
@@ -136,7 +159,7 @@ def closest_misses(a: Sequence[Dict], b: Sequence[Dict],
     return sorted(result, key=lambda r: (r[2], r[0]))
 
 
-def distance_band(a: Dict, b: Dict) -> str:
+def distance_band(a: Dict, b: Dict, settings: PhotoSettings = PhotoSettings()) -> str:
     """NEAR when the pair shares an address or its pins fall within the
     FR-4.3 box, else WIDE."""
     if a.get("address_id") is not None and a["address_id"] == b.get("address_id"):
@@ -145,7 +168,7 @@ def distance_band(a: Dict, b: Dict) -> str:
     if any(c is None for c in coords):
         return WIDE
     lat_a, lon_a, lat_b, lon_b = (float(c) for c in coords)
-    near = abs(lat_a - lat_b) < LATITUDE_TOLERANCE and abs(lon_a - lon_b) < LONGITUDE_TOLERANCE
+    near = abs(lat_a - lat_b) < settings.latitude_tolerance and abs(lon_a - lon_b) < settings.longitude_tolerance
     return NEAR if near else WIDE
 
 
@@ -191,16 +214,18 @@ async def _candidates(matches: MatchRepository, target: Dict, watched: Sequence[
 async def match_photos(
     pool: asyncpg.Pool,
     listing_id: str,
-    settings: PhotoSettings = PhotoSettings(),
+    settings: Optional[PhotoSettings] = None,
     apply: bool = True,
     stats: Optional[Dict[str, int]] = None,
 ) -> List[PhotoMatch]:
     """Compare a listing's stored photos with its candidates' and, unless
     apply is False, store the photo matches and merge on MATCH. Returns the
-    photo matches found. stats, when given, collects each candidate pair
+    photo matches found. Without settings, the table's apply
+    (photo_settings()). stats, when given, collects each candidate pair
     once by distance band: stats["candidates"] and stats["with_photos"]
     map (listing, listing) to NEAR or WIDE, the second only for pairs with
     usable photos on both sides."""
+    settings = settings if settings is not None else await photo_settings(pool)
     stats = stats if stats is not None else {}
     seen = stats.setdefault("candidates", {})
     with_photos = stats.setdefault("with_photos", {})
@@ -211,7 +236,7 @@ async def match_photos(
     watched = await WatchlistRepository(pool).watched_dwelling_ids()
     candidates = await _candidates(matches, target, watched, settings)
     for c in candidates:
-        seen[tuple(sorted((listing_id, c["listing_id"])))] = distance_band(target, c)
+        seen[tuple(sorted((listing_id, c["listing_id"])))] = distance_band(target, c, settings)
     if not candidates:
         return []
 
@@ -230,7 +255,7 @@ async def match_photos(
         reason = blocked(target, candidate)
         theirs = usable_photos(hashes.get(other_id, []), frequent, settings)
         if mine.photos and theirs.photos:
-            with_photos[tuple(sorted((listing_id, other_id)))] = distance_band(target, candidate)
+            with_photos[tuple(sorted((listing_id, other_id)))] = distance_band(target, candidate, settings)
         pairs = photo_pairs(mine.photos, theirs.photos, settings.max_distance)
         if len(pairs) < settings.min_pairs:
             continue
@@ -276,6 +301,7 @@ class Comparison:
     would_store: Optional[str]          # MATCH, POSSIBLE, or None
     usable: Tuple[int, int] = (0, 0)    # photos that take part, per side
     misses: Tuple[List, List] = ([], [])    # per side: (key, closest other key, bits), see closest_misses
+    settings: PhotoSettings = PhotoSettings()   # the settings it was compared with
 
     @property
     def compared(self) -> int:
@@ -283,9 +309,11 @@ class Comparison:
 
 
 async def compare_listings(pool: asyncpg.Pool, listing_id: str, other_id: str,
-                           settings: PhotoSettings = PhotoSettings()) -> Optional[Comparison]:
+                           settings: Optional[PhotoSettings] = None) -> Optional[Comparison]:
     """Compare two listings' photos whatever their candidate status, and say
-    what match_photos() would do with the pair. Stores nothing."""
+    what match_photos() would do with the pair. Stores nothing. Without
+    settings, the table's apply."""
+    settings = settings if settings is not None else await photo_settings(pool)
     matches = MatchRepository(pool)
     a, b = await matches.features(listing_id), await matches.features(other_id)
     if a is None or b is None:
@@ -310,4 +338,5 @@ async def compare_listings(pool: asyncpg.Pool, listing_id: str, other_id: str,
         (len(mine.photos), len(theirs.photos)),
         (closest_misses(mine.photos, theirs.photos, pairs),
          closest_misses(theirs.photos, mine.photos, [(p[1], p[0], p[2]) for p in pairs])),
+        settings,
     )

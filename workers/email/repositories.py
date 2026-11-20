@@ -11,6 +11,7 @@ import asyncpg
 from typing import Dict, List
 from datetime import datetime, timedelta
 
+from db.repositories.app_settings import load_app_settings
 from db.repositories.relations import POSSIBLE_MATCH, relations_for
 from db.repositories.verdicts import REJECT, rejected_possible_matches, verdicts_for
 from db.repositories.watchlist import CHECK_FAILING_AFTER, FAILING_CHECKS_SQL, WATCHED_LISTINGS_SQL
@@ -128,13 +129,15 @@ class PropertyRepository:
             ORDER BY p.created_at DESC
         """, user_id, cutoff_time)
 
-        # Convert rows to PropertySnapshot objects
+        # Convert rows to PropertySnapshot objects, with the flag phrases
+        # as they stand now (FR-10.4).
+        flags = (await load_app_settings(self.conn)).flag_phrases
         snapshots = []
         for row in rows:
             row_dict = dict(row)
             # Convert change_type string to enum
             row_dict['change_type'] = ChangeType(row_dict['change_type'])
-            snapshots.append(PropertySnapshot(**row_dict))
+            snapshots.append(PropertySnapshot(**row_dict, flags=flags))
 
         snapshots = await self._apply_verdicts(snapshots)
         await self._mark_watched(snapshots)

@@ -121,7 +121,10 @@ def _utcnow() -> datetime:
 @dataclass(frozen=True)
 class CheckSettings:
     """The run's tunables (NFR-8). Each can be set in the schedule row's
-    task_payload, under the key from_payload() names."""
+    task_payload, under its key in PAYLOAD_KEYS, and the settings routes
+    show and change them (api/app_settings.py, FR-10.6). The scheduler
+    copies the payload into each task it enqueues, so a change applies
+    from the next run."""
     active_from: dtime = dtime(7, 0)
     active_until: dtime = dtime(21, 0)
     quiet_before: timedelta = timedelta(minutes=30)
@@ -144,28 +147,16 @@ class CheckSettings:
          "max_run_minutes": 60, "backoff_hours": 6,
          "check_failing_after": 5, "full_scrape_hours": 24}. Missing
         keys keep their defaults; an unknown key or a bad value raises
-        ValueError."""
+        ValueError. The keys are PAYLOAD_KEYS."""
         payload = dict(payload or {})
-        parsers = {
-            "active_from": ("active_from", _parse_clock),
-            "active_until": ("active_until", _parse_clock),
-            "quiet_before_minutes": ("quiet_before", _parse_minutes),
-            "quiet_after_minutes": ("quiet_after", _parse_minutes),
-            "max_delay_seconds": ("max_delay_seconds", _parse_non_negative),
-            "daily_request_cap": ("daily_request_cap", _parse_count),
-            "max_run_minutes": ("max_run", _parse_minutes),
-            "backoff_hours": ("backoff", _parse_hours),
-            "check_failing_after": ("check_failing_after", _parse_positive_count),
-            "full_scrape_hours": ("full_scrape_every", _parse_hours),
-        }
-        unknown = sorted(set(payload) - set(parsers))
+        unknown = sorted(set(payload) - set(PAYLOAD_KEYS))
         if unknown:
             raise ValueError(f"Unknown watchlist_check settings: {', '.join(unknown)}")
         values = {}
         for key, value in payload.items():
-            field_name, parse = parsers[key]
+            entry = PAYLOAD_KEYS[key]
             try:
-                values[field_name] = parse(value)
+                values[entry.field] = entry.parse(value)
             except (TypeError, ValueError) as e:
                 raise ValueError(f"Bad watchlist_check setting {key}={value!r}: {e}") from None
         settings = cls(**values)
@@ -208,6 +199,71 @@ def _parse_count(value: Any) -> int:
     if value < 0:
         raise ValueError("must not be negative")
     return int(value)
+
+
+def _dump_number(value: float) -> Any:
+    return int(value) if float(value).is_integer() else value
+
+
+def _dump_clock(value: dtime) -> str:
+    return value.isoformat(timespec="minutes" if not value.second else "seconds")
+
+
+def _dump_minutes(value: timedelta) -> Any:
+    return _dump_number(value.total_seconds() / 60)
+
+
+def _dump_hours(value: timedelta) -> Any:
+    return _dump_number(value.total_seconds() / 3600)
+
+
+@dataclass(frozen=True)
+class PayloadKey:
+    """One key of the schedule's task_payload: the CheckSettings field it
+    sets, how it is read and written, and what it does (FR-10.5, FR-10.6)."""
+    field: str
+    parse: Callable[[Any], Any]
+    dump: Callable[[Any], Any]
+    description: str
+
+    @property
+    def default(self) -> Any:
+        return self.dump(getattr(CheckSettings(), self.field))
+
+
+PAYLOAD_KEYS: Dict[str, PayloadKey] = {
+    "active_from": PayloadKey(
+        "active_from", _parse_clock, _dump_clock,
+        "London time from which the check runs, as HH:MM."),
+    "active_until": PayloadKey(
+        "active_until", _parse_clock, _dump_clock,
+        "London time until which the check runs, as HH:MM; later than active_from."),
+    "quiet_before_minutes": PayloadKey(
+        "quiet_before", _parse_minutes, _dump_minutes,
+        "Minutes before the daily scrape is due in which the check does nothing."),
+    "quiet_after_minutes": PayloadKey(
+        "quiet_after", _parse_minutes, _dump_minutes,
+        "Minutes after the daily scrape is due, and after it started, in which the check does nothing."),
+    "max_delay_seconds": PayloadKey(
+        "max_delay_seconds", _parse_non_negative, _dump_number,
+        "Longest random pause between two requests, in seconds."),
+    "daily_request_cap": PayloadKey(
+        "daily_request_cap", _parse_count, int,
+        "Requests the check may make to Rightmove in a London day."),
+    "max_run_minutes": PayloadKey(
+        "max_run", _parse_minutes, _dump_minutes,
+        "Minutes after which a run stops; the listings it did not reach stay due."),
+    "backoff_hours": PayloadKey(
+        "backoff", _parse_hours, _dump_hours,
+        "Hours every run is skipped after Rightmove refused a check with 403 or 429 (NFR-2)."),
+    "check_failing_after": PayloadKey(
+        "check_failing_after", _parse_positive_count, int,
+        "Errors in a row after which a listing's check is failing and one alert a day is sent (FR-2.13)."),
+    "full_scrape_hours": PayloadKey(
+        "full_scrape_every", _parse_hours, _dump_hours,
+        "Hours after which a live listing gets a full scrape, so a new phrase in its description is "
+        "seen (FR-2.14)."),
+}
 
 
 # ---------------------------------------------------------------------------

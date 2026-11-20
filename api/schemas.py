@@ -16,7 +16,7 @@ listing (FR-3.8).
 from datetime import datetime
 from typing import List, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictFloat, StrictInt, StrictStr
 
 from api.types import ListingId
 from scraper.search_urls import HOUSE_TYPES
@@ -24,7 +24,7 @@ from scraper.search_urls import HOUSE_TYPES
 # The outcomes of the watchlist commands (db/watchlist_commands.py).
 SuccessOutcome = Literal["added", "reactivated", "updated", "deactivated", "hot_set", "hot_cleared", "interval_set"]
 RefusalOutcome = Literal["not_watched", "limit_reached", "listing_not_found", "listing_removed", "no_agent",
-                         "fetch_failed", "invalid", "area_exists", "area_not_found"]
+                         "fetch_failed", "invalid", "area_exists", "area_not_found", "setting_not_found"]
 
 
 # Requests
@@ -161,6 +161,40 @@ class SearchAreas(BaseModel):
 class SearchAreaChanged(BaseModel):
     outcome: Literal["added", "updated"]
     area: SearchArea
+
+
+# Settings (FR-10.4 to FR-10.6)
+
+# A setting's value: a number, a text such as "07:00", or a list of
+# texts. Strict, so true is not read as 1.
+SettingValue = Union[StrictInt, StrictFloat, StrictStr, List[StrictStr]]
+
+
+class SettingIn(_Body):
+    value: SettingValue = Field(examples=[0.6], description="Checked against the setting's rule before it is stored")
+
+
+class Setting(BaseModel):
+    key: str = Field(examples=["photo.white_canvas_share", "watchlist_check.daily_request_cap"])
+    stored_in: Literal["app_settings", "task_payload"] = Field(
+        description="app_settings for a cross-cutting setting, task_payload for one of the watchlist "
+                    "schedule's (keys watchlist_check.*)")
+    description: str
+    default: SettingValue = Field(description="The value in the code")
+    value: SettingValue = Field(description="The value the next run uses")
+    stored: Optional[JsonValue] = Field(None, description="The value stored; null when none is and the default applies")
+    problem: Optional[str] = Field(None, description="Why the stored value is not used; null when it is")
+    updated_at: Optional[datetime] = Field(
+        None, description="When the app_settings row was written; null without one, and for task_payload")
+
+
+class Settings(BaseModel):
+    settings: List[Setting] = Field(description="The app_settings ones first, then the watchlist schedule's")
+
+
+class SettingChanged(BaseModel):
+    outcome: Literal["updated", "reset"]
+    setting: Setting
 
 
 class Message(BaseModel):

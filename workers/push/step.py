@@ -3,7 +3,8 @@ The push step (FR-5.1, FR-5.7, FR-5.9, FR-5.10): runs at the end of every
 scraper task, targeted or daily.
 
 1. Find the new snapshots of watched houses: written after the house was
-   added to the watchlist, within the last 7 days, and not yet in
+   added to the watchlist, within the look-back (7 days by default, the
+   setting push.look_back_days, FR-10.4), and not yet in
    push_log. Nothing is filtered by change type. Find the new matches
    that involve a watched house the same way (FR-5.8).
 2. Record each as a pending push_log row, so it is sent once even if
@@ -19,7 +20,8 @@ scraper task, targeted or daily.
    unreachable or refuses our token, the rest wait too.
 
 Configuration comes from the environment and is read only here (NFR-15):
-NTFY_URL, NTFY_TOPIC and NTFY_TOKEN. Without a topic the step logs a
+NTFY_URL, NTFY_TOPIC and NTFY_TOKEN. The look-back and the flag phrases
+come from app_settings, read when the step starts (db/app_settings.py). Without a topic the step logs a
 warning and does nothing. The step never raises into the scrape: its
 caller logs any exception and carries on.
 """
@@ -31,6 +33,7 @@ from typing import Any, Dict, Optional
 import asyncpg
 
 from db.config import DB_CONFIG
+from db.repositories.app_settings import load_app_settings
 from db.repositories.push_log import (
     BACKOFF_PREFIX, CHECK_FAILING_PREFIX, MATCH_PREFIX, SNAPSHOT_PREFIX, PushLogRepository,
     check_failing_listing, parse_backoff_key, snapshot_key,
@@ -42,8 +45,6 @@ from workers.push.content import (
 from workers.push.ntfy import NtfyClient
 
 logger = logging.getLogger(__name__)
-
-EVENT_WINDOW_DAYS = 7
 
 # HTTP statuses that mean every message would fail the same way: the
 # token is missing, wrong or lacks write access to the topic.
@@ -95,20 +96,22 @@ async def run_push_step(
 async def _push(pool: asyncpg.Pool, topic: str, client: NtfyClient) -> Dict[str, Any]:
     stats = _new_stats()
     watchlist = WatchlistRepository(pool)
+    settings = await load_app_settings(pool)
+    look_back, flags = settings.push_look_back_days, settings.flag_phrases
 
     messages: Dict[str, PushMessage] = {}
     events: Dict[str, Dict[str, Any]] = {}
-    for event in await watchlist.new_snapshot_events(EVENT_WINDOW_DAYS):
+    for event in await watchlist.new_snapshot_events(look_back):
         key = snapshot_key(event["snapshot_id"])
         events[key] = event
-        messages[key] = build_push(event)
-    for event in await watchlist.new_match_events(EVENT_WINDOW_DAYS):
+        messages[key] = build_push(event, flags)
+    for event in await watchlist.new_match_events(look_back):
         events[event["event_key"]] = event
         messages[event["event_key"]] = build_match_push(event)
 
     async with pool.acquire() as conn:
         log = PushLogRepository(conn)
-        stats["expired"] = await log.expire(EVENT_WINDOW_DAYS)
+        stats["expired"] = await log.expire(look_back)
         new_keys = await log.record([(key, msg.title) for key, msg in messages.items()])
     stats["new"] = len(new_keys)
 
@@ -123,7 +126,7 @@ async def _push(pool: asyncpg.Pool, topic: str, client: NtfyClient) -> Dict[str,
             for event in await watchlist.snapshot_events(snapshot_ids):
                 key = snapshot_key(event["snapshot_id"])
                 events[key] = event
-                messages[key] = build_push(event)
+                messages[key] = build_push(event, flags)
             for event in await watchlist.match_events([k for k in missing if k.startswith(MATCH_PREFIX)]):
                 events[event["event_key"]] = event
                 messages[event["event_key"]] = build_match_push(event)
