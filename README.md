@@ -335,6 +335,8 @@ curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application
 
 A listing that is not part of a watched house gets 404, the house limits 409, invalid input 422, and a new listing whose page cannot be read 502 (or 422 when Rightmove has no page for the ID, the agent removed it, or it names no agent). Every answer carries an `outcome` (`added`, `updated`, `not_watched`, `limit_reached` ...), which the write log records as `result`.
 
+Every answer is built from a declared model (`api/schemas.py`), so FastAPI checks it before it is sent and `/api/docs` shows each route's answers with their fields. Times are London time with their offset (a zero offset is written `Z`), and a listing's `is_auction` is `null` until it has been read. A field can be added without a new API version; renaming or removing one breaks clients, and `tests/unit/api/test_contract.py` fails when that happens.
+
 Every route is also in a [Bruno](https://www.usebruno.com) collection in `bruno/`. Open the folder in Bruno, copy `bruno/.env.sample` to `bruno/.env` (git ignores it) and fill in the base URL and the token, then choose the Production environment and set `listingId` there. The requests inherit the token from the collection; Health sends none.
 
 `API_DOCS=true` in the container's environment serves the OpenAPI schema and docs at `/api/docs`; they are off by default, because they need no token. An ntfy topic named `api` would be hidden behind the API, so the topic must have another name.

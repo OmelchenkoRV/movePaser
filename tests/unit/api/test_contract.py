@@ -1,0 +1,115 @@
+"""
+The API's contract (api/schemas.py): the fields each answer promises, the
+outcomes it can carry, and the answers each route declares in its OpenAPI
+schema.
+
+A field may be added without a new API version, so these tests check
+that the promised fields are still there, not that no others are. When
+one of them fails, a field was renamed or dropped or a route lost an
+answer: that breaks clients, so either keep the old name or say so in
+the PR and update the Bruno collection with it.
+"""
+from datetime import datetime, timezone
+from typing import get_args
+
+import pytest
+
+from api import schemas
+from api.app import create_app
+from api.settings import ApiSettings
+from db import watchlist_commands as commands
+from db.repositories.watchlist import LIMIT_REACHED, NOT_WATCHED
+
+pytestmark = [pytest.mark.unit]
+
+PROMISED = {
+    schemas.Health: {"status"},
+    schemas.Listing: {"listing_id", "agent", "branch_id", "status", "price", "live", "is_auction"},
+    schemas.House: {"dwelling_id", "address", "postcode", "active", "reason", "check_every", "hot_until",
+                    "hot", "added_via_listing_id", "added_at", "deactivated_at", "live_listings", "listings"},
+    schemas.Watchlist: {"houses", "active"},
+    schemas.FirstSight: {"agent", "queued"},
+    schemas.Changed: {"outcome", "listing_id", "house", "first_sight"},
+    schemas.Refused: {"outcome", "detail"},
+    schemas.Message: {"detail"},
+}
+
+# Fields that may be null: a client has to handle it.
+NULLABLE = {
+    schemas.Listing: {"agent", "branch_id", "status", "price", "is_auction"},
+    schemas.House: {"address", "postcode", "reason", "hot_until", "deactivated_at"},
+    schemas.Changed: {"house", "first_sight"},
+}
+
+
+@pytest.mark.parametrize("model", PROMISED, ids=lambda m: m.__name__)
+def test_every_promised_field_is_there(model):
+    assert PROMISED[model] <= set(model.model_fields)
+
+
+@pytest.mark.parametrize("model", NULLABLE, ids=lambda m: m.__name__)
+def test_the_nullable_fields_are_the_ones_a_client_expects(model):
+    schema = model.model_json_schema()["properties"]
+    nullable = {name for name, field in schema.items()
+                if any(option.get("type") == "null" for option in field.get("anyOf", []))}
+    assert nullable == NULLABLE[model]
+
+
+def test_the_outcomes_are_the_commands_outcomes():
+    assert set(get_args(schemas.SuccessOutcome)) == set(commands.SUCCEEDED)
+    assert set(get_args(schemas.RefusalOutcome)) == {
+        NOT_WATCHED, LIMIT_REACHED, commands.LISTING_NOT_FOUND, commands.LISTING_REMOVED,
+        commands.NO_AGENT, commands.FETCH_FAILED, "invalid"}
+
+
+def _answers():
+    spec = create_app(ApiSettings(token="k" * 64, docs=True)).openapi()
+
+    def name(schema):
+        if "$ref" in schema:
+            return schema["$ref"].rsplit("/", 1)[-1]
+        return "|".join(sorted(name(s) for s in schema["anyOf"]))
+
+    return {f"{method.upper()} {path}": {status: name(answer["content"]["application/json"]["schema"])
+                                         for status, answer in operation["responses"].items()}
+            for path, operations in spec["paths"].items() for method, operation in operations.items()}
+
+
+GUARDED = {"401": "Message", "429": "Message", "503": "Message"}
+REFUSED_OR_MALFORMED = "Malformed|Refused"
+
+DECLARED = {
+    "GET /api/health": {"200": "Health", "429": "Message", "503": "Health"},
+    "GET /api/watchlist": {"200": "Watchlist", **GUARDED},
+    "POST /api/watchlist": {"201": "Changed", "200": "Changed", "409": "Refused", "422": REFUSED_OR_MALFORMED,
+                            "502": "Refused", **GUARDED},
+    "PATCH /api/watchlist/{listing_id}": {"200": "Changed", "404": "Refused", "422": REFUSED_OR_MALFORMED,
+                                          **GUARDED},
+    "PUT /api/watchlist/{listing_id}/hot": {"200": "Changed", "404": "Refused", "409": "Refused",
+                                            "422": REFUSED_OR_MALFORMED, **GUARDED},
+    "DELETE /api/watchlist/{listing_id}/hot": {"200": "Changed", "404": "Refused", "422": REFUSED_OR_MALFORMED,
+                                               **GUARDED},
+    "DELETE /api/watchlist/{listing_id}": {"200": "Changed", "404": "Refused", "422": REFUSED_OR_MALFORMED,
+                                           **GUARDED},
+}
+
+
+def test_every_route_declares_its_answers():
+    answers = _answers()
+    assert set(answers) == set(DECLARED)
+    for route, declared in DECLARED.items():
+        assert declared.items() <= answers[route].items(), route
+
+
+@pytest.mark.parametrize("moment, text", [
+    (datetime(2026, 11, 19, 9, 0, tzinfo=timezone.utc), "2026-11-19T09:00:00Z"),           # GMT
+    (datetime(2026, 7, 19, 9, 0, tzinfo=timezone.utc), "2026-07-19T10:00:00+01:00"),       # BST
+])
+def test_times_are_london_time_with_their_offset(moment, text):
+    from api.watchlist import house_of
+    house = house_of({
+        "dwelling_id": 1, "active": True, "reason": None, "check_every": commands.MIN_CHECK_EVERY,
+        "hot_until": None, "added_via_listing_id": "1", "added_at": moment, "deactivated_at": None,
+        "listings": [],
+    })
+    assert house.model_dump(mode="json")["added_at"] == text
