@@ -1,5 +1,5 @@
 """
-The Rightmove searches of the daily scrape (FR-10.7).
+The Rightmove searches of the daily scrape (FR-10.7, FR-10.8).
 
 A search is a definition, not a URL: the area, Rightmove's region ID, the
 price cap, the minimum bedrooms and the property types. build_url() turns
@@ -8,11 +8,15 @@ once in SHARED_FILTERS, and urllib.parse.urlencode doing the escaping.
 The URL keeps displayLocationIdentifier ("Reading.html"), because
 scraper/utils_pom/url_utils.py reads the town from it.
 
+The definitions are the rows of search_areas (Alembic 030, seeded with
+the six searches of 20 Nov 2026), which the daily scrape reads when it
+starts (db/repositories/search_areas.py) and the API lists and changes
+(/api/search-areas). SearchDefinition holds the rules a row must follow;
+the table's checks are the same.
+
 A region ID follows no rule from the town name. Copy it once from a
 Rightmove search URL: locationIdentifier=REGION%5E1114 is region 1114.
-
-To add a search, add a SearchDefinition to SEARCHES; to pause one, give it
-enabled=False. The search results page adds the page index itself
+The search results page adds the page index itself
 (scraper/pages/search_results_page.py), so a built URL has none.
 """
 import re
@@ -59,7 +63,8 @@ class SearchDefinition:
     enabled: bool = True
 
     def __post_init__(self):
-        if not _AREA.match(self.area):
+        object.__setattr__(self, "property_types", tuple(self.property_types))
+        if not isinstance(self.area, str) or not _AREA.match(self.area):
             raise ValueError(f"Not an area name Rightmove uses in its URLs: {self.area!r}")
         for name in ("region_id", "max_price"):
             value = getattr(self, name)
@@ -103,26 +108,11 @@ def build_url(search: SearchDefinition) -> str:
     return f"{SEARCH_BASE_URL}?{urlencode(params)}"
 
 
-SEARCHES: List[SearchDefinition] = [
-    SearchDefinition("Stevenage", region_id=1263, max_price=400_000),
-    SearchDefinition("Woking", region_id=1474, max_price=400_000),
-    SearchDefinition("Reading", region_id=1114, max_price=400_000),
-    SearchDefinition("Epsom", region_id=488, max_price=450_000),
-    SearchDefinition("Guildford", region_id=580, max_price=400_000),
-    SearchDefinition("Chelmsford", region_id=307, max_price=400_000),
-]
-
-
-def get_enabled_urls(searches: List[SearchDefinition] = None) -> List[Dict]:
+def get_enabled_urls(searches: List[SearchDefinition]) -> List[Dict]:
     """The enabled searches as the scraper reads them: url, enabled and
     description, plus the area."""
     return [
         {"url": build_url(s), "enabled": True, "description": s.description, "area": s.area}
-        for s in (SEARCHES if searches is None else searches)
+        for s in searches
         if s.enabled
     ]
-
-
-def get_url_count() -> int:
-    """Number of enabled searches."""
-    return len(get_enabled_urls())

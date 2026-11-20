@@ -335,6 +335,16 @@ curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application
 
 A listing that is not part of a watched house gets 404, the house limits 409, invalid input 422, and a new listing whose page cannot be read 502 (or 422 when Rightmove has no page for the ID, the agent removed it, or it names no agent). Every answer carries an `outcome` (`added`, `updated`, `not_watched`, `limit_reached` ...), which the write log records as `result`.
 
+The searches of the daily scrape are rows of `search_areas` (Alembic `030`, seeded with the six searches that used to be written into `scraper/search_urls.py`). The scrape reads the enabled rows when it starts and builds each URL with `build_url()`, so a change through the API applies from the next daily scrape:
+
+| Route | Body | Does |
+|---|---|---|
+| `GET /api/search-areas` | | every search with its region, cap, bedrooms, types, whether it runs, and its URL |
+| `POST /api/search-areas` | `{"area": "Reading", "region_id": 1114, "max_price": 400000}` (+ `min_bedrooms`, `property_types`, `enabled`) | add a search (201), 409 if the area has one |
+| `PATCH /api/search-areas/{area}` | `{"enabled": false}`, `{"max_price": 425000}` or both | pause or resume a search, change its cap |
+
+`area` is the name in Rightmove's search URL (`displayLocationIdentifier` without `.html`), and the region ID is copied from that URL: `locationIdentifier=REGION%5E1114` is 1114. A value Rightmove would not take is refused with 422 and the table's checks hold the same rules.
+
 Every answer is built from a declared model (`api/schemas.py`), so FastAPI checks it before it is sent and `/api/docs` shows each route's answers with their fields. Times are London time with their offset (a zero offset is written `Z`), and a listing's `is_auction` is `null` until it has been read. A field can be added without a new API version; renaming or removing one breaks clients, and `tests/unit/api/test_contract.py` fails when that happens.
 
 Every route is also in a [Bruno](https://www.usebruno.com) collection in `bruno/`. Open the folder in Bruno, copy `bruno/.env.sample` to `bruno/.env` (git ignores it) and fill in the base URL and the token, then choose the Production environment and set `listingId` there. The requests inherit the token from the collection; Health sends none.
@@ -354,7 +364,7 @@ movePaser/
 │   ├── pages/                       # Page Object Model (search + detail)
 │   ├── services/                    # ScraperService, state/scrapes services
 │   ├── utils_pom/                   # page_signals, hash_utils, url_utils
-│   ├── search_urls.py               # the searches: definitions and the URL builder (FR-10.7)
+│   ├── search_urls.py               # search definitions and the URL builder (FR-10.7); rows in search_areas
 │   └── property_parser.py           # detail-page extraction
 │
 ├── db/
@@ -415,6 +425,7 @@ movePaser/
 │                                    # 028 = freshness audit batch 250 ->
 │                                    # 1500, 5 requests at a time
 │                                    # 029 = listing_snapshots.is_auction
+│                                    # 030 = search_areas, seeded with the six searches
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner

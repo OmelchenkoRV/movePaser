@@ -32,6 +32,10 @@ PROMISED = {
     schemas.Changed: {"outcome", "listing_id", "house", "first_sight"},
     schemas.Refused: {"outcome", "detail"},
     schemas.Message: {"detail"},
+    schemas.SearchArea: {"area", "region_id", "max_price", "min_bedrooms", "property_types", "enabled", "url",
+                         "created_at", "updated_at"},
+    schemas.SearchAreas: {"areas", "enabled"},
+    schemas.SearchAreaChanged: {"outcome", "area"},
 }
 
 # Fields that may be null: a client has to handle it.
@@ -39,6 +43,7 @@ NULLABLE = {
     schemas.Listing: {"agent", "branch_id", "status", "price", "is_auction"},
     schemas.House: {"address", "postcode", "reason", "hot_until", "deactivated_at"},
     schemas.Changed: {"house", "first_sight"},
+    schemas.SearchArea: set(),
 }
 
 
@@ -59,7 +64,8 @@ def test_the_outcomes_are_the_commands_outcomes():
     assert set(get_args(schemas.SuccessOutcome)) == set(commands.SUCCEEDED)
     assert set(get_args(schemas.RefusalOutcome)) == {
         NOT_WATCHED, LIMIT_REACHED, commands.LISTING_NOT_FOUND, commands.LISTING_REMOVED,
-        commands.NO_AGENT, commands.FETCH_FAILED, "invalid"}
+        commands.NO_AGENT, commands.FETCH_FAILED, "invalid",
+        "area_exists", "area_not_found"}                     # the search area routes
 
 
 def _answers():
@@ -91,6 +97,11 @@ DECLARED = {
                                                **GUARDED},
     "DELETE /api/watchlist/{listing_id}": {"200": "Changed", "404": "Refused", "422": REFUSED_OR_MALFORMED,
                                            **GUARDED},
+    "GET /api/search-areas": {"200": "SearchAreas", **GUARDED},
+    "POST /api/search-areas": {"201": "SearchAreaChanged", "409": "Refused", "422": REFUSED_OR_MALFORMED,
+                               **GUARDED},
+    "PATCH /api/search-areas/{area}": {"200": "SearchAreaChanged", "404": "Refused", "422": REFUSED_OR_MALFORMED,
+                                       **GUARDED},
 }
 
 

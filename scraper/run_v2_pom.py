@@ -16,6 +16,7 @@ from scraper.services.property_state_service import PropertyStateService
 from scraper.services.property_scrapes_service import PropertyScrapesService
 from scraper.search_urls import get_enabled_urls
 from db.database import DatabaseConnector
+from db.repositories.search_areas import SearchAreaRepository
 from db.config import DB_CONFIG
 import asyncpg
 
@@ -82,25 +83,6 @@ async def main(max_properties: int = None, listing_ids=None):
         from utils.logging_config import setup_logging
         setup_logging()
 
-    # Get enabled search URLs (a targeted scrape does not use them)
-    search_configs = get_enabled_urls() if listing_ids is None else []
-    if listing_ids is None and not search_configs:
-        logger.error("No enabled search URLs found")
-        return
-
-    logger.info(
-        "Starting Rightmove scraper v2 (POM)",
-        extra={"search_url_count": len(search_configs)},
-    )
-    for i, config in enumerate(search_configs, 1):
-        logger.info(
-            "Configured search URL",
-            extra={
-                "search_index": i,
-                "search_description": config.get('description', 'No description'),
-            },
-        )
-
     # Initialize database. Schema is owned by Alembic now (consolidated
     # baseline in alembic/versions/012); the worker just connects and
     # trusts the schema is already up-to-date. CI/CD runs
@@ -118,6 +100,29 @@ async def main(max_properties: int = None, listing_ids=None):
     state_service = PropertyStateService(pool)
     scrapes_service = PropertyScrapesService(pool)
     logger.info("Services initialized")
+
+    # FR-10.8: the enabled rows of search_areas, read once per run (a
+    # targeted scrape does not use them).
+    search_configs = [] if listing_ids is not None else get_enabled_urls(
+        await SearchAreaRepository(pool).enabled())
+    if listing_ids is None and not search_configs:
+        logger.error("No enabled searches in search_areas")
+        await pool.close()
+        await db.disconnect()
+        return
+
+    logger.info(
+        "Starting Rightmove scraper v2 (POM)",
+        extra={"search_url_count": len(search_configs)},
+    )
+    for i, config in enumerate(search_configs, 1):
+        logger.info(
+            "Configured search URL",
+            extra={
+                "search_index": i,
+                "search_description": config.get('description', 'No description'),
+            },
+        )
 
     # Initialize browser and page objects
     BROWSER_ARGS = [

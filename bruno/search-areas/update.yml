@@ -1,0 +1,27 @@
+info:
+  name: Pause or re-cap a search
+  type: http
+  seq: 3
+
+http:
+  method: PATCH
+  url: "{{baseUrl}}/search-areas/{{searchArea}}"
+  body:
+    type: json
+    data: |-
+      {
+        "enabled": true,
+        "max_price": 425000
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: |-
+  Switch a search on or off, or change its price cap; send either or both. The area comes from
+  the environment's `searchArea`, in any case. 200 `updated`, 404 `area_not_found`.
