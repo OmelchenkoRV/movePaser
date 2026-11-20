@@ -1,0 +1,36 @@
+info:
+  name: Add a search
+  type: http
+  seq: 2
+
+http:
+  method: POST
+  url: "{{baseUrl}}/search-areas"
+  body:
+    type: json
+    data: |-
+      {
+        "area": "Example",
+        "region_id": 0,
+        "max_price": 400000,
+        "min_bedrooms": 3,
+        "property_types": ["detached", "semi-detached", "terraced", "bungalow", "park-home"],
+        "enabled": true
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: |-
+  Add a search: 201 `added`, 409 `area_exists`.
+
+  `area` is the name in Rightmove's search URL (displayLocationIdentifier without .html).
+  `region_id` comes from that URL too: locationIdentifier=REGION%5E1114 is 1114. Fill in both
+  from a Rightmove search for the area: as written, region 0 is refused with 422.
+  `min_bedrooms` (default 3), `property_types` (default houses) and `enabled` (default true)
+  are optional.

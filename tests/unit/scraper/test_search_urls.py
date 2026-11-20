@@ -1,14 +1,17 @@
 """
 Unit tests for the search definitions and the URL builder (FR-10.7,
 AC-39). TODAY holds the six search URLs as they were written by hand
-before the builder, copied from scraper/search_urls.py.
+before the builder, copied from scraper/search_urls.py. The definitions
+are now the seed of search_areas (Alembic 030, FR-10.8).
 """
+import importlib.util
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 
 from scraper.search_urls import (
-    HOUSE_TYPES, SEARCHES, SHARED_FILTERS, SearchDefinition, build_url, get_enabled_urls, get_url_count,
+    HOUSE_TYPES, KNOWN_PROPERTY_TYPES, SHARED_FILTERS, SearchDefinition, build_url, get_enabled_urls,
 )
 from scraper.utils_pom.url_utils import extract_town_from_url
 
@@ -59,6 +62,17 @@ TODAY = {
     ),
 }
 
+def _revision_030():
+    path = Path(__file__).resolve().parents[3] / "alembic" / "versions" / "030_add_search_areas.py"
+    spec = importlib.util.spec_from_file_location("revision_030", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+REVISION_030 = _revision_030()
+SEARCHES = [SearchDefinition(area, region_id=region, max_price=cap) for area, region, cap in REVISION_030.SEED]
+
 # AC-39 leaves these aside: the page index, which the search results page
 # adds itself, and the search box's label, which only Reading's URL had.
 SET_ASIDE = {"index", "searchLocation"}
@@ -72,6 +86,11 @@ def _query(url):
 
 def test_ac39_there_is_a_definition_for_each_search_of_today():
     assert [s.area for s in SEARCHES] == list(TODAY)
+
+
+def test_the_table_s_rules_are_the_definition_s():
+    assert set(REVISION_030.PROPERTY_TYPES) == KNOWN_PROPERTY_TYPES
+    assert tuple(REVISION_030.HOUSE_TYPES) == HOUSE_TYPES
 
 
 @pytest.mark.parametrize("search", SEARCHES, ids=lambda s: s.area)
@@ -110,7 +129,13 @@ def test_the_scraper_gets_the_enabled_searches():
         "url": build_url(searches[0]), "enabled": True, "area": "Woking",
         "description": "Woking - houses, 3+ beds, max £400,000",
     }]
-    assert get_url_count() == len(SEARCHES)
+    assert get_enabled_urls([]) == []
+
+
+def test_property_types_from_the_database_are_a_list():
+    search = SearchDefinition("Reading", region_id=1114, max_price=400_000, property_types=["flat", "terraced"])
+    assert search.property_types == ("flat", "terraced")
+    assert "propertyTypes=flat%2Cterraced" in build_url(search)
 
 
 @pytest.mark.parametrize("changes, problem", [

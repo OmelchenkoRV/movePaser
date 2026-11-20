@@ -22,6 +22,8 @@ request:
   variables:
     - name: baseUrl
       value: https://vps.tailb9daa1.ts.net/api
+    - name: searchArea
+      value: Epsom
 
 docs:
   content: |-
@@ -29,6 +31,7 @@ docs:
 
     Every route but Health needs the bearer token, set once here and inherited by the requests.
     A house is named by any of its listing IDs, digits only: set `listingId` in the environment.
+    A search is named by its area: set `searchArea` (Epsom by default) for the search-area requests.
 
     The base URL and the token come from `.env` in this folder, which git ignores
     (copy `.env.sample`). Limits: 30 requests a minute per client address.

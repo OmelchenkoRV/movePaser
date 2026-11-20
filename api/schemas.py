@@ -19,11 +19,12 @@ from typing import List, Literal, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field
 
 from api.types import ListingId
+from scraper.search_urls import HOUSE_TYPES
 
 # The outcomes of the watchlist commands (db/watchlist_commands.py).
 SuccessOutcome = Literal["added", "reactivated", "updated", "deactivated", "hot_set", "hot_cleared", "interval_set"]
 RefusalOutcome = Literal["not_watched", "limit_reached", "listing_not_found", "listing_removed", "no_agent",
-                         "fetch_failed", "invalid"]
+                         "fetch_failed", "invalid", "area_exists", "area_not_found"]
 
 
 # Requests
@@ -120,6 +121,46 @@ class Malformed(BaseModel):
     the models: a missing field, a wrong type, a listing ID that is not
     digits only."""
     detail: List[ValidationIssue]
+
+
+# Search areas (FR-10.8)
+
+class SearchAreaIn(_Body):
+    area: str = Field(max_length=60, examples=["Reading"],
+                      description="As in displayLocationIdentifier, without .html: letters and hyphens")
+    region_id: int = Field(examples=[1114], description="From a Rightmove search URL: REGION%5E1114 is 1114")
+    max_price: int = Field(examples=[400000])
+    min_bedrooms: int = 3
+    property_types: List[str] = Field(default_factory=lambda: list(HOUSE_TYPES),
+                                      description="Rightmove's propertyTypes values")
+    enabled: bool = True
+
+
+class SearchAreaPatch(_Body):
+    enabled: Optional[bool] = Field(None, description="false pauses the search from the next daily scrape")
+    max_price: Optional[int] = Field(None, examples=[425000])
+
+
+class SearchArea(BaseModel):
+    area: str
+    region_id: int
+    max_price: int
+    min_bedrooms: int
+    property_types: List[str]
+    enabled: bool
+    url: str = Field(description="The search URL the daily scrape opens")
+    created_at: datetime
+    updated_at: datetime
+
+
+class SearchAreas(BaseModel):
+    areas: List[SearchArea]
+    enabled: int = Field(description="Searches the next daily scrape runs")
+
+
+class SearchAreaChanged(BaseModel):
+    outcome: Literal["added", "updated"]
+    area: SearchArea
 
 
 class Message(BaseModel):
