@@ -24,7 +24,7 @@ import os
 import sys
 from workers.postgres_worker import PostgresWorker, run_worker_with_shutdown
 from workers.task_handlers import TASK_HANDLERS
-from workers.scheduler import TaskScheduler
+from workers.scheduler import TaskScheduler, run_scheduler_until
 
 
 logger = logging.getLogger(__name__)
@@ -75,10 +75,11 @@ async def main():
     # Run worker with graceful shutdown support
     try:
         if enable_scheduler:
-            # Run both worker and scheduler in parallel
+            # Run both worker and scheduler in parallel; the worker's
+            # shutdown stops the scheduler too, so the process exits.
             await asyncio.gather(
                 run_worker_with_shutdown(worker),
-                scheduler.start()
+                run_scheduler_until(scheduler, worker.shutdown_event),
             )
         else:
             # Run worker only

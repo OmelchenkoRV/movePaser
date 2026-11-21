@@ -90,15 +90,20 @@ class TestPostgresWorkerInit:
 class TestOnNotification:
     async def test_extracts_task_type_from_channel(self):
         w = _worker()
-        conn_mock = MagicMock()
-        created_tasks = []
+        with patch.object(w, "_claim_and_process_task", new_callable=AsyncMock) as mock_claim:
+            await w._on_notification(MagicMock(), 1234, "task_scraper", "99")
+            [task] = w._in_flight           # kept, so stop() can wait for it
+            await task
+        mock_claim.assert_awaited_once_with("scraper")
+        assert w._in_flight == set()
 
-        with patch("asyncio.create_task", side_effect=lambda coro: created_tasks.append(coro)):
-            with patch.object(w, "_claim_and_process_task", new_callable=AsyncMock) as mock_claim:
-                # Simulate notification
-                await w._on_notification(conn_mock, 1234, "task_scraper", "99")
-                # create_task was called with the coroutine
-                assert len(created_tasks) == 1
+    async def test_ignored_once_stopping(self):
+        w = _worker()
+        w.stopping = True
+        with patch.object(w, "_claim_and_process_task", new_callable=AsyncMock) as mock_claim:
+            await w._on_notification(MagicMock(), 1234, "task_scraper", "99")
+        assert w._in_flight == set()
+        mock_claim.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -335,3 +340,98 @@ class TestRunWorkerWithShutdown:
                     await run_worker_with_shutdown(w)
 
         mock_stop.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# Shutdown: claim nothing more, let running tasks end, then close
+# ---------------------------------------------------------------------------
+
+def _task_row(task_id=7):
+    return {"id": task_id, "task_type": "scraper", "task_payload": "{}", "retry_count": 0, "max_retries": 3}
+
+
+class TestShutdown:
+    async def test_nothing_is_claimed_once_stopping(self):
+        w = _worker()
+        w.pool = _make_pool(_make_pool_conn(_task_row()))
+        w.stopping = True
+        await w._claim_and_process_task("scraper")
+        await w._recover_stuck_claimed_tasks()
+        w.pool.acquire.assert_not_called()
+
+    async def test_the_poll_stops_at_the_task_type_it_reached(self):
+        """The production error: the poll went on to the next task type
+        after stop() had closed the pool ("pool is closing")."""
+        w = PostgresWorker("w1", {"a": AsyncMock(), "b": AsyncMock()})
+
+        async def first(task_type):
+            w.stopping = True               # shutdown starts while "a" runs
+        with patch.object(w, "_claim_and_process_task", side_effect=first) as claim:
+            await w._poll_all_pending_tasks()
+        assert [c.args[0] for c in claim.call_args_list] == ["a"]
+
+    async def test_the_poll_loop_wakes_at_once(self):
+        w = _worker()
+        w.shutdown_event.set()
+        assert await asyncio.wait_for(w._shutdown_within(60), timeout=1) is True
+
+    async def test_a_running_task_ends_before_the_pool_closes(self):
+        order = []
+
+        async def handler(payload, task_id=None):
+            await asyncio.sleep(0.05)
+            order.append("task done")
+        w = _worker({"scraper": handler})
+        conn = _make_pool_conn(_task_row())
+        w.pool = _make_pool(conn)
+        w.pool.close = AsyncMock(side_effect=lambda: order.append("pool closed"))
+        w.listener_conn = _make_listener_conn()
+
+        running = asyncio.create_task(w._claim_and_process_task("scraper"))
+        await asyncio.sleep(0)
+        await w.stop(running)
+        assert order == ["task done", "pool closed"]
+        assert any("completed" in str(c) for c in conn.execute.call_args_list)
+
+    async def test_a_task_still_running_after_the_grace_goes_back_to_pending(self):
+        async def handler(payload, task_id=None):
+            await asyncio.sleep(3600)
+        w = _worker({"scraper": handler})
+        conn = _make_pool_conn(_task_row(42))
+        w.pool = _make_pool(conn)
+        w.listener_conn = _make_listener_conn()
+
+        running = asyncio.create_task(w._claim_and_process_task("scraper"))
+        await asyncio.sleep(0)
+        with patch("workers.postgres_worker.SHUTDOWN_GRACE_SECONDS", 0.05):
+            await w.stop(running)
+        assert running.cancelled()
+        sql, task_id = conn.execute.call_args.args
+        assert "status = 'pending'" in sql and "claimed_by = NULL" in sql and task_id == 42
+        assert "retry_count" not in sql             # it did not fail
+        w.pool.close.assert_awaited_once()
+
+    async def test_a_worker_that_cannot_start_ends_the_process(self):
+        """The database down at boot: start() fails, so the process must
+        exit and Docker restart it, not stay up with no worker."""
+        w = _worker()
+        with patch.object(w, "setup_signal_handlers"), \
+                patch.object(w, "start", AsyncMock(side_effect=OSError("connection refused"))), \
+                patch.object(w, "stop", new_callable=AsyncMock) as stop:
+            with pytest.raises(OSError, match="connection refused"):
+                await asyncio.wait_for(run_worker_with_shutdown(w), timeout=1)
+        stop.assert_awaited_once()
+
+    async def test_sigterm_wakes_the_loop(self):
+        """Through the event loop, so docker stop is acted on at once."""
+        import os
+        import signal
+        w = _worker()
+        loop = asyncio.get_running_loop()
+        w.setup_signal_handlers()
+        try:
+            loop.call_soon(os.kill, os.getpid(), signal.SIGTERM)
+            await asyncio.wait_for(w.shutdown_event.wait(), timeout=1)
+        finally:
+            loop.remove_signal_handler(signal.SIGTERM)
+            loop.remove_signal_handler(signal.SIGINT)

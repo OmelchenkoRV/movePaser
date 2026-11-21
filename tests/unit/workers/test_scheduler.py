@@ -8,7 +8,7 @@ import json
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from workers.scheduler import TaskScheduler, handle_task_completion
+from workers.scheduler import TaskScheduler, handle_task_completion, run_scheduler_until
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 
@@ -427,3 +427,37 @@ class TestIntervalScheduleDeduplication:
 
         assert "INSERT INTO task_queue" in str(conn.fetchval.call_args_list[0])
         assert conn.fetchval.await_count == 2
+
+
+# ---------------------------------------------------------------------------
+# Stopping with the worker
+# ---------------------------------------------------------------------------
+
+class TestStopWithTheWorker:
+    async def test_stop_ends_the_wait_between_checks(self):
+        s = TaskScheduler(check_interval=3600)
+        conn = _make_conn(fetchval=True, fetch=[])
+        with _patch_create_pool(_make_pool(conn)):
+            run = asyncio.create_task(s.start())
+            await asyncio.sleep(0.05)
+            await s.stop()
+            await asyncio.wait_for(run, timeout=1)
+
+    async def test_the_worker_s_shutdown_stops_it(self):
+        s = TaskScheduler(check_interval=3600)
+        stop_event = asyncio.Event()
+        conn = _make_conn(fetchval=True, fetch=[])
+        pool = _make_pool(conn)
+        with _patch_create_pool(pool):
+            run = asyncio.create_task(run_scheduler_until(s, stop_event))
+            await asyncio.sleep(0.05)
+            stop_event.set()
+            await asyncio.wait_for(run, timeout=1)
+        assert s.running is False
+        pool.close.assert_awaited_once()
+
+    async def test_a_crash_is_raised(self):
+        s = TaskScheduler()
+        with patch("workers.scheduler.asyncpg.create_pool", AsyncMock(side_effect=OSError("refused"))):
+            with pytest.raises(OSError):
+                await asyncio.wait_for(run_scheduler_until(s, asyncio.Event()), timeout=1)

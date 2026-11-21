@@ -37,6 +37,7 @@ class TaskScheduler:
         self.check_interval = check_interval
         self.pool: Optional[asyncpg.Pool] = None
         self.running = False
+        self._stopped = asyncio.Event()     # set by stop(): ends the wait between checks
 
     async def start(self):
         """Start the scheduler"""
@@ -69,8 +70,11 @@ class TaskScheduler:
             except Exception as e:
                 logger.error(f"Scheduler error: {e}", exc_info=True)
 
-            # Wait before next check
-            await asyncio.sleep(self.check_interval)
+            # Wait before next check; stop() ends the wait at once
+            try:
+                await asyncio.wait_for(self._stopped.wait(), self.check_interval)
+            except asyncio.TimeoutError:
+                pass
 
     async def _check_and_enqueue_tasks(self):
         """Check for tasks due to run and enqueue them"""
@@ -183,14 +187,37 @@ class TaskScheduler:
         logger.info(f"[SCHEDULER] Next run for '{schedule_name}': {next_run}")
 
     async def stop(self):
-        """Stop the scheduler"""
+        """Stop the scheduler. A check in progress ends first: the pool
+        closes once its connection is released, and the loop then ends."""
         logger.info("Stopping scheduler...")
         self.running = False
+        self._stopped.set()
 
         if self.pool:
             await self.pool.close()
 
         logger.info("Scheduler stopped")
+
+
+async def run_scheduler_until(scheduler: TaskScheduler, stop_event: asyncio.Event):
+    """Run the scheduler until stop_event is set (the worker's shutdown),
+    then stop it, so the process can exit when the worker has stopped.
+
+    A crash of the scheduler is raised, which ends the process as before.
+    A scheduler that returns on its own (no scheduled_tasks table) leaves
+    the worker running."""
+    run = asyncio.create_task(scheduler.start())
+    stopping = asyncio.create_task(stop_event.wait())
+    done, _ = await asyncio.wait({run, stopping}, return_when=asyncio.FIRST_COMPLETED)
+    if run in done:
+        stopping.cancel()
+        run.result()
+        return
+    await scheduler.stop()
+    try:
+        await asyncio.wait_for(run, timeout=10)
+    except asyncio.TimeoutError:
+        logger.warning("Scheduler did not stop within 10 s; cancelled")
 
 
 async def handle_task_completion(task_id: int):
