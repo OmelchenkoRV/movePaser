@@ -79,6 +79,10 @@ services:
     networks:
       - rightmove_network
     restart: unless-stopped
+    # On SIGTERM the worker lets its running task end for up to 20 s
+    # (SHUTDOWN_GRACE_SECONDS in workers/postgres_worker.py), then puts it
+    # back to pending; Docker's default of 10 s would kill it first.
+    stop_grace_period: 30s
     command: python run_postgres_worker.py
 
   # MinIO Client - One-time setup to create bucket

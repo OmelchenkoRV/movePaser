@@ -93,6 +93,8 @@ RETURNING *;
 
 A successful `RETURNING *` is the lock. `LISTEN`/`NOTIFY` wakes idle workers immediately, so latency stays low without polling. Crash recovery is a single periodic UPDATE that resets `pending` rows older than 30 minutes back to `failed` with `retry_count + 1`. The deploy can be killed mid-batch and re-pick up cleanly on the next start.
 
+A deploy stops the worker with SIGTERM. The worker then claims nothing more, gives the tasks it is running up to 20 seconds to end, cancels any still running and puts them back to `pending` (`Shutdown: task #… put back to pending` in Loki), so the new worker runs them as soon as it starts, and only then closes its connections and stops the scheduler. The container's `stop_grace_period` of 30 seconds lets this finish before Docker kills the process.
+
 ### 2. Two-phase hash-based scraping
 
 `scraper/services/scraper_service.py`.
