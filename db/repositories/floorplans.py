@@ -1,8 +1,10 @@
 """
-Stored floorplans (FR-7.15): listing_floorplans, one row per plan the
-floorplan task stored in MinIO, with the URL it came from.
+Stored floorplans (FR-7.15, FR-7.16): listing_floorplans, one row per plan
+the floorplan task stored in MinIO, with the URL it came from and the map
+of its wall lines (utils/floorplan_walls.py; NULL until made, and for a
+file that is not an image).
 """
-from typing import List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import asyncpg
 
@@ -39,18 +41,55 @@ async def new_urls(conn: asyncpg.Connection, listing_id: str, urls: Sequence[str
     return [u for u in urls if u not in stored]
 
 
-async def record(conn: asyncpg.Connection, listing_id: str, rows: Sequence[Tuple[str, str]]) -> int:
-    """Store (image_key, source_url) rows; a key stored before keeps its
-    row. Returns the rows added."""
+async def record(conn: asyncpg.Connection, listing_id: str,
+                 rows: Sequence[Tuple[str, str, Optional[bytes]]]) -> int:
+    """Store (image_key, source_url, walls) rows; a key stored before
+    keeps its row. Returns the rows added."""
     added = 0
-    for key, url in rows:
+    for key, url, walls in rows:
         result = await conn.execute(
-            """INSERT INTO listing_floorplans (listing_id, image_key, source_url) VALUES ($1, $2, $3)
+            """INSERT INTO listing_floorplans (listing_id, image_key, source_url, walls) VALUES ($1, $2, $3, $4)
                ON CONFLICT (listing_id, image_key) DO NOTHING""",
-            listing_id, key, url,
+            listing_id, key, url, walls,
         )
         added += result.endswith(" 1")
     return added
+
+
+async def walls_for(conn: asyncpg.Connection, listing_ids: Sequence[str]) -> Dict[str, List[Tuple[str, bytes]]]:
+    """{listing_id: [(image_key, walls), ...]} for the plans of these
+    listings that have a wall map, in key order."""
+    rows = await conn.fetch(
+        """SELECT listing_id, image_key, walls FROM listing_floorplans
+           WHERE listing_id = ANY($1::text[]) AND walls IS NOT NULL
+           ORDER BY listing_id, image_key""",
+        list(listing_ids),
+    )
+    result: Dict[str, List[Tuple[str, bytes]]] = {}
+    for r in rows:
+        result.setdefault(r["listing_id"], []).append((r["image_key"], bytes(r["walls"])))
+    return result
+
+
+async def to_map(conn: asyncpg.Connection, everything: bool = False,
+                 limit: Optional[int] = None) -> List[Tuple[str, str]]:
+    """(listing_id, image_key) of the plans without a wall map, or of
+    every plan."""
+    rows = await conn.fetch(
+        """SELECT listing_id, image_key FROM listing_floorplans
+           WHERE $1 OR walls IS NULL
+           ORDER BY listing_id, image_key
+           LIMIT $2""",
+        everything, limit,
+    )
+    return [(r["listing_id"], r["image_key"]) for r in rows]
+
+
+async def set_walls(conn: asyncpg.Connection, listing_id: str, image_key: str, walls: Optional[bytes]) -> None:
+    await conn.execute(
+        "UPDATE listing_floorplans SET walls = $3 WHERE listing_id = $1 AND image_key = $2",
+        listing_id, image_key, walls,
+    )
 
 
 async def to_backfill(conn: asyncpg.Connection, limit: Optional[int] = None) -> List[str]:
