@@ -31,19 +31,29 @@ KNOWN_STATUSES = frozenset({"SOLDSTC", "UNDEROFFER", "RESERVED"})
 
 # The size: "Ask agent" on three pages, which give an empty sizings list
 # (FR-4.14); 928 sq ft over 86 sq m for three bedrooms, and 1,101 sq ft
-# over 102 sq m for four.
+# over 102 sq m for four. Each page lists one floorplan (FR-7.15).
+FLOORPLANS = {
+    "sold_stc": "https://media.rightmove.co.uk/property-floorplan/8da16c016/94556889/8da16c016c439871b59dc39d567b6fd3.jpeg",
+    "under_offer": "https://media.rightmove.co.uk/property-floorplan/8d21d9ead/94510578/8d21d9ead14dc8755d6badb2b748d280.jpeg",
+    "reserved": "https://media.rightmove.co.uk/property-floorplan/817308281/173702435/81730828121650d3e6b93c3ab25edb83.jpeg",
+    "available": "https://media.rightmove.co.uk/property-floorplan/4531146e0/94253073/4531146e075107103dee6af661076398.png",
+    "removed": "https://media.rightmove.co.uk/property-floorplan/a16be90a9/93801438/a16be90a9a63c7fb26e752a2d36e2408.jpeg",
+}
 EXPECTED_PAGES = {
-    "sold_stc": ListingPage(350000, ["SOLD_STC"], 6443, "Parkers, Woodley", None, True),
-    "under_offer": ListingPage(300000, ["UNDER_OFFER"], 119512, "Winkworth, Reading", None, True),
+    "sold_stc": ListingPage(350000, ["SOLD_STC"], 6443, "Parkers, Woodley", None, True,
+                            [FLOORPLANS["sold_stc"]]),
+    "under_offer": ListingPage(300000, ["UNDER_OFFER"], 119512, "Winkworth, Reading", None, True,
+                               [FLOORPLANS["under_offer"]]),
     "reserved": ListingPage(
         400000, ["RESERVED"], 146192, "Savills New Homes, Thames Valley & West New Homes", 1101, True,
+        [FLOORPLANS["reserved"]],
     ),
-    "available": ListingPage(360000, [], 12227, "Romans, Reading", 928, True),
+    "available": ListingPage(360000, [], 12227, "Romans, Reading", 928, True, [FLOORPLANS["available"]]),
     # Removed by the agent. Rightmove served it with HTTP 410, which the
     # audit treats as removed without reading the body; the body still
     # carries the last data and the banner, which covers removed pages
     # served with 200.
-    "removed": ListingPage(350000, [], 245048, "Colubrid, Chelmsford", None, True),
+    "removed": ListingPage(350000, [], 245048, "Colubrid, Chelmsford", None, True, [FLOORPLANS["removed"]]),
 }
 
 EXPECTED_STATUS = {
@@ -116,6 +126,7 @@ async def test_check_property_reads_saved_page(name):
     assert signal.branch_id == expected.branch_id
     assert signal.branch_name == expected.branch_name
     assert (signal.size, signal.size_read) == (expected.size, expected.size_read)
+    assert signal.floorplans == expected.floorplans
     assert signal.removed is (name == "removed")
 
 

@@ -404,6 +404,49 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
         raise
 
 
+async def floorplans_handler(payload: Dict[str, Any], task_id: Optional[int] = None) -> Dict[str, Any]:
+    """FR-7.15: store a listing's floorplans in MinIO and record them in
+    listing_floorplans. Payload: listing_id and floorplan_urls. URLs whose
+    plan is stored already are skipped, so a task queued twice stores each
+    plan once. Raises when none of the new plans could be stored, so the
+    task is retried."""
+    from db.repositories.floorplans import new_urls, record
+    from workers.floorplan_tasks import download_floorplans
+
+    listing_id = payload.get('listing_id')
+    urls = payload.get('floorplan_urls') or []
+    conn = await asyncpg.connect(**DB_CONFIG)
+    try:
+        todo = await new_urls(conn, listing_id, urls)
+        rows, failed, added = [], 0, 0
+        if todo:
+            loop = asyncio.get_event_loop()
+            rows, failed = await loop.run_in_executor(None, lambda: download_floorplans(listing_id, todo))
+            added = await record(conn, listing_id, rows)
+    finally:
+        await conn.close()
+
+    logger.info(
+        "Floorplans stored",
+        extra={"task_id": task_id, "listing_id": listing_id, "floorplans_stored": added,
+               "floorplans_failed": failed, "already_stored": len(urls) - len(todo)},
+    )
+    if todo and not rows:
+        raise RuntimeError(f"Could not store any of the {len(todo)} floorplans of listing {listing_id}")
+
+    if task_id:
+        from workers.scheduler import handle_task_completion
+        await handle_task_completion(task_id)
+
+    return {
+        'status': 'success',
+        'listing_id': listing_id,
+        'floorplans_stored': added,
+        'floorplans_failed': failed,
+        'already_stored': len(urls) - len(todo),
+    }
+
+
 # ═══════════════════════════════════════════════════════════════
 # Cleanup handler
 # ═══════════════════════════════════════════════════════════════
@@ -611,7 +654,7 @@ async def freshness_audit_handler(
     Returns:
         Dict with keys: status, checked, re_queued_removed,
         re_queued_drift, unchanged, errors, unreadable, agents_recorded,
-        sizes_corrected.
+        sizes_corrected, floorplans_queued.
     """
     batch_size = payload.get('batch_size', 250)
     concurrency = payload.get('concurrency', 10)
@@ -642,6 +685,7 @@ async def freshness_audit_handler(
                 "unreadable": stats.get('unreadable', 0),
                 "agents_recorded": stats.get('agents_recorded', 0),
                 "sizes_corrected": stats.get('sizes_corrected', 0),
+                "floorplans_queued": stats.get('floorplans_queued', 0),
             },
         )
 
@@ -708,6 +752,7 @@ TASK_HANDLERS = {
     'geocoding': geocoding_handler,
     'email': email_handler,
     'image': image_handler,
+    'floorplans': floorplans_handler,
     'cleanup': cleanup_handler,
     'freshness_audit': freshness_audit_handler,
     'watchlist_check': watchlist_check_handler,

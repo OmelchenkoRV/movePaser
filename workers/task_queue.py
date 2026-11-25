@@ -404,6 +404,16 @@ async def trigger_email(minutes: int = 1440, priority: int = 5) -> int:
     return await enqueue_task('email', {'minutes': minutes}, priority=priority)
 
 
+async def trigger_floorplan_download(listing_id: str, floorplan_urls: List[str], priority: int = 0) -> Optional[int]:
+    """FR-7.15: queue a floorplan task for these floorplan URLs of the
+    listing. None when the same task is already waiting."""
+    return await enqueue_task(
+        'floorplans',
+        {'listing_id': listing_id, 'floorplan_urls': list(floorplan_urls)},
+        priority=priority
+    )
+
+
 async def trigger_image_download(listing_id: str, image_urls: List[str], priority: int = 0) -> int:
     """
     Trigger image download task

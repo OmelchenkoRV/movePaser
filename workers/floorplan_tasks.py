@@ -1,0 +1,61 @@
+"""
+Floorplan download and storage (FR-7.15).
+
+The floorplan task gets a listing's floorplan URLs from the scraper or a
+light check, skips those already stored, downloads the rest and puts each
+in MinIO under floorplans/<listing_id>/<file name> (utils/floorplans.py);
+the handler in workers/task_handlers.py records them in
+listing_floorplans. A download that fails, or answers with something
+other than an image, is skipped and tried again by the next scrape or
+light check that sees the plan.
+"""
+import io
+import logging
+from typing import List, Tuple
+
+import httpx
+
+from utils.floorplans import content_type, object_key
+from workers.minio_config import MINIO_BUCKET, ensure_bucket_exists, get_minio_client
+
+logger = logging.getLogger(__name__)
+
+
+def download_floorplans(listing_id: str, urls: List[str]) -> Tuple[List[Tuple[str, str]], int]:
+    """Download the floorplans and put them in MinIO. Returns the
+    (image_key, source_url) of each one stored, and how many failed."""
+    ensure_bucket_exists()
+    minio = get_minio_client()
+    stored: List[Tuple[str, str]] = []
+    failed = 0
+    with httpx.Client(timeout=30.0, follow_redirects=True) as http:
+        for index, url in enumerate(urls):
+            key = object_key(listing_id, url, index)
+            try:
+                response = http.get(url)
+                response.raise_for_status()
+                served = response.headers.get("content-type", "")
+                if served and not served.startswith("image/"):
+                    logger.warning(
+                        "Floorplan is not an image; skipped",
+                        extra={"listing_id": listing_id, "url": url, "content_type": served},
+                    )
+                    failed += 1
+                    continue
+                body = response.content
+                minio.put_object(MINIO_BUCKET, key, io.BytesIO(body), length=len(body),
+                                 content_type=content_type(key))
+            except Exception:
+                logger.warning(
+                    "Could not store a floorplan; the next scrape or light check tries again",
+                    extra={"listing_id": listing_id, "url": url},
+                    exc_info=True,
+                )
+                failed += 1
+                continue
+            stored.append((key, url))
+            logger.info(
+                "Stored floorplan",
+                extra={"listing_id": listing_id, "object_key": key, "bytes": len(body)},
+            )
+    return stored, failed

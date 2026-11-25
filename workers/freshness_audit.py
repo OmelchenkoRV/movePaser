@@ -33,7 +33,9 @@ live listings get their agent without a re-scrape or an extra request.
 It gives the size too, with its unit, which is written into the latest
 snapshot when it differs (FR-4.14, record_size()): a size stored before
 the scraper read the unit is put right the next time the listing is
-audited.
+audited. And it gives the floorplans: a floorplan task is queued for any
+not stored yet (FR-7.15, record_floorplans()), so every live listing gets
+its floorplans within a rotation of the audit.
 
 If either signal fires, the property is reset to 'idle' so the next
 Phase 2 run re-scrapes it with the full Playwright pipeline (which then
@@ -58,7 +60,9 @@ import asyncpg
 
 from db.config import DB_CONFIG
 from db.repositories.listings import AGENT_SET, ListingRepository
+from db.repositories.floorplans import new_urls
 from db.repositories.snapshots import SnapshotRepository
+from utils.floorplans import floorplan_urls
 from utils.sizes import size_from_sizings, trusted_size
 
 
@@ -127,6 +131,8 @@ class FreshnessSignal:
     # FR-4.14: see ListingPage.
     size: Optional[int] = None
     size_read: bool = False
+    # FR-7.15: see ListingPage.
+    floorplans: Optional[List[str]] = None
 
 
 @dataclass
@@ -137,7 +143,8 @@ class ListingPage:
     has one with no tags in it. size is in square feet and only when it
     is plausible for the page's bedrooms; size_read says whether the page
     has a sizings list at all, so a page without one leaves the stored
-    size alone while an empty list ("Ask agent") clears it.
+    size alone while an empty list ("Ask agent") clears it. floorplans are
+    the URLs of the page's floorplan images, None without a floorplan list.
     """
     price: Optional[int]
     tags: Optional[List[str]]
@@ -145,6 +152,7 @@ class ListingPage:
     branch_name: Optional[str]
     size: Optional[int] = None
     size_read: bool = False
+    floorplans: Optional[List[str]] = None
 
 
 def detect_removal(html: str) -> bool:
@@ -228,7 +236,7 @@ def read_listing_page(html: str) -> Optional[ListingPage]:
 
     Follows entry 0 -> propertyData -> prices.primaryPrice, tags,
     customer.branchId / branchDisplayName, sizings and bedrooms (FR-4.14,
-    utils/sizes.py). propertyData.status is not
+    utils/sizes.py) and floorplans (FR-7.15). propertyData.status is not
     read: it only says whether the listing is published or archived.
     Returns None when the page has no readable page model or no
     propertyData. Fields the page lacks come back as None, so the caller
@@ -268,8 +276,17 @@ def read_listing_page(html: str) -> Optional[ListingPage]:
         size = trusted_size(size, _field(packed, property_data, "bedrooms"))
         size_read = True
 
+    floorplans = None
+    plans = _field(packed, property_data, "floorplans")
+    if isinstance(plans, list):
+        entries = [_deref(packed, item) for item in plans]
+        floorplans = floorplan_urls([
+            {key: _field(packed, entry, key) for key in ("url", "type")}
+            for entry in entries if isinstance(entry, dict)
+        ])
+
     return ListingPage(price=price, tags=tags, branch_id=branch_id, branch_name=branch_name,
-                       size=size, size_read=size_read)
+                       size=size, size_read=size_read, floorplans=floorplans)
 
 
 def resolve_status(
@@ -378,6 +395,7 @@ async def check_property(
         branch_name=page.branch_name,
         size=page.size,
         size_read=page.size_read,
+        floorplans=page.floorplans,
     )
 
 
@@ -522,6 +540,29 @@ async def record_size(pool: asyncpg.Pool, signal: FreshnessSignal) -> bool:
         return False
 
 
+async def record_floorplans(pool: asyncpg.Pool, signal: FreshnessSignal) -> bool:
+    """FR-7.15: queue a floorplan task for the floorplans a light check
+    read that are not stored yet. Uses the page check_property() already
+    fetched; only live pages count. Returns True when a task was queued. A
+    failure is logged and swallowed, so the floorplans never fail the
+    check that read them."""
+    if signal.error is not None or signal.removed or not signal.floorplans:
+        return False
+    try:
+        async with pool.acquire() as conn:
+            new = await new_urls(conn, signal.listing_id, signal.floorplans)
+        if not new:
+            return False
+        from workers.task_queue import trigger_floorplan_download
+        return await trigger_floorplan_download(signal.listing_id, new) is not None
+    except Exception as e:
+        logger.warning(
+            "Could not queue the floorplans read by a light check",
+            extra={"listing_id": signal.listing_id, "error": f"{type(e).__name__}: {e}"},
+        )
+        return False
+
+
 async def decide_and_apply(
     conn: asyncpg.Connection,
     candidate: Dict[str, Any],
@@ -620,10 +661,11 @@ async def run_freshness_audit(
     in `unchanged`, so the buckets still add up to `checked`. Neither is
     `agents_recorded`, the number of listings whose agent was stored from
     the same pages (FR-9.6), nor `sizes_corrected`, the number whose
-    latest snapshot took the size read from them (FR-4.14).
+    latest snapshot took the size read from them (FR-4.14), nor
+    `floorplans_queued`, the number given a floorplan task (FR-7.15).
     """
-    # A pool of two: one connection for the run, one for record_agent()
-    # and record_size().
+    # A pool of two: one connection for the run, one for record_agent(),
+    # record_size() and record_floorplans().
     pool = await asyncpg.create_pool(**DB_CONFIG, min_size=1, max_size=2)
     try:
         async with pool.acquire() as conn:
@@ -638,7 +680,8 @@ async def _audit(
     batch_size: int,
     concurrency: int,
 ) -> Dict[str, Any]:
-    """One audit run on `conn`; `pool` serves record_agent() and record_size()."""
+    """One audit run on `conn`; `pool` serves record_agent(), record_size()
+    and record_floorplans()."""
     candidates = await fetch_candidates(conn, batch_size)
     if not candidates:
         logger.info("No completed properties to audit")
@@ -682,6 +725,7 @@ async def _audit(
         "unreadable": 0,
         "agents_recorded": 0,
         "sizes_corrected": 0,
+        "floorplans_queued": 0,
     }
     pages_read = 0
     for candidate, signal in zip(candidates, signals):
@@ -694,6 +738,8 @@ async def _audit(
             stats["agents_recorded"] += 1
         if await record_size(pool, signal):
             stats["sizes_corrected"] += 1
+        if await record_floorplans(pool, signal):
+            stats["floorplans_queued"] += 1
         if outcome not in stats:
             # Regression guard: a new/renamed outcome from
             # decide_and_apply that doesn't match a pre-declared
@@ -726,7 +772,8 @@ async def _audit(
                 "bucket_total": bucket_total,
                 "buckets": {
                     k: v for k, v in stats.items()
-                    if k not in ("checked", "unreadable", "agents_recorded", "sizes_corrected")
+                    if k not in ("checked", "unreadable", "agents_recorded", "sizes_corrected",
+                                 "floorplans_queued")
                 },
             },
         )
@@ -750,6 +797,7 @@ async def _audit(
             "unreadable": stats["unreadable"],
             "agents_recorded": stats["agents_recorded"],
             "sizes_corrected": stats["sizes_corrected"],
+            "floorplans_queued": stats["floorplans_queued"],
         },
     )
     return stats

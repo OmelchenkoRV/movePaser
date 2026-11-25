@@ -27,6 +27,7 @@ URL = "https://www.rightmove.co.uk/properties/987654/#/?channel=RES_BUY"
 IMG_1 = "https://media.rightmove.co.uk/property-photo/img1.jpg"
 IMG_2 = "https://media.rightmove.co.uk/58k/57607/987654/img2.png"
 IMG_REJECTED = "https://other-cdn.example.com/img3.jpg"
+PLAN = "https://media.rightmove.co.uk/property-floorplan/1/987654/plan.png"
 
 DESCRIPTION = (
     "A spacious detached family home set in a quiet cul-de-sac with "
@@ -90,6 +91,8 @@ def _make_rich_page():
     page.query_selector_all = AsyncMock(side_effect=query_selector_all)
 
     async def evaluate(script, *args):
+        if "floorplans" in script:
+            return [{"url": PLAN, "type": "IMAGE"}, {"url": "https://x/plan.pdf", "type": "PDF"}]
         if "branchDisplayName" in script:
             return {"branch_id": "6443", "branch_name": "Example Estates, Springfield",
                     "source": "page_model"}
@@ -143,6 +146,7 @@ async def test_full_output_dict_pinned():
         "tenure": "Freehold",
         "council_tax_band": "C",
         "images": {"count": 2, "full": [IMG_1, IMG_2]},
+        "floorplans": [PLAN],
         "agent": {"branch_id": "6443", "branch_name": "Example Estates, Springfield"},
     }
 
@@ -179,5 +183,6 @@ async def test_output_key_order_pinned():
         "tenure",
         "council_tax_band",
         "images",
+        "floorplans",
         "agent",
     ]

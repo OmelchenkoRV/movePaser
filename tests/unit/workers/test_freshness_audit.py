@@ -239,6 +239,13 @@ class TestReadListingPage:
         page = read_listing_page(pack_page(listing_root(bedrooms=3, sizings=sizings)))
         assert (page.size, page.size_read) == (None, True)
 
+    def test_reads_the_floorplan_images(self):
+        plans = [{"url": "https://media/p.png", "caption": "Floorplan", "type": "IMAGE"},
+                 {"url": "https://media/p.pdf", "type": "PDF"}]
+        assert read_listing_page(pack_page(listing_root(floorplans=plans))).floorplans == ["https://media/p.png"]
+        assert read_listing_page(pack_page(listing_root(floorplans=[]))).floorplans == []
+        assert read_listing_page(pack_page(listing_root())).floorplans is None
+
     def test_page_without_sizings_says_nothing_about_the_size(self):
         page = read_listing_page(pack_page(listing_root(bedrooms=3)))
         assert (page.size, page.size_read) == (None, False)
@@ -866,6 +873,7 @@ class TestRunFreshnessAuditSummary:
             "unreadable": 1,
             "agents_recorded": 0,
             "sizes_corrected": 0,
+            "floorplans_queued": 0,
         }
         buckets = (
             stats["re_queued_removed"] + stats["re_queued_drift"]
@@ -1042,3 +1050,51 @@ class TestRecordSize:
         assert stats["sizes_corrected"] == 1
         assert stats["unchanged"] == 2
         assert written.await_count == 2
+
+
+# ---------------------------------------------------------------------------
+# record_floorplans — FR-7.15, the floorplans from the page the check read
+# ---------------------------------------------------------------------------
+
+
+class TestRecordFloorplans:
+    PLANS = ["https://media/a.png", "https://media/b.jpeg"]
+
+    @pytest.fixture
+    def queued(self, monkeypatch):
+        import workers.task_queue as task_queue
+        monkeypatch.setattr(freshness_audit, "new_urls", AsyncMock(side_effect=lambda conn, lid, urls: urls[1:]))
+        trigger = AsyncMock(return_value=11)
+        monkeypatch.setattr(task_queue, "trigger_floorplan_download", trigger)
+        return trigger
+
+    @staticmethod
+    def pool():
+        conn = MagicMock()
+        return _pool(conn)
+
+    @pytest.mark.parametrize("signal", [
+        _signal(floorplans=None),
+        _signal(floorplans=[]),
+        _signal(removed=True, floorplans=["https://media/a.png"]),
+        _signal(error="HTTP 503", http_status=503, floorplans=["https://media/a.png"]),
+    ])
+    async def test_nothing_queued_without_live_floorplans(self, queued, signal):
+        assert await freshness_audit.record_floorplans(self.pool(), signal) is False
+        queued.assert_not_awaited()
+
+    async def test_new_floorplans_are_queued(self, queued):
+        signal = _signal(listing_id="94253073", floorplans=self.PLANS)
+        assert await freshness_audit.record_floorplans(self.pool(), signal) is True
+        queued.assert_awaited_once_with("94253073", self.PLANS[1:])
+
+    async def test_all_stored_or_already_waiting_counts_as_none(self, queued, monkeypatch):
+        assert await freshness_audit.record_floorplans(self.pool(), _signal(floorplans=self.PLANS[:1])) is False
+        queued.return_value = None                       # the same task is waiting
+        assert await freshness_audit.record_floorplans(self.pool(), _signal(floorplans=self.PLANS)) is False
+
+    async def test_a_failure_is_logged_not_raised(self, queued, monkeypatch, caplog):
+        monkeypatch.setattr(freshness_audit, "new_urls", AsyncMock(side_effect=RuntimeError("db down")))
+        with caplog.at_level(logging.WARNING, logger="workers.freshness_audit"):
+            assert await freshness_audit.record_floorplans(self.pool(), _signal(floorplans=self.PLANS)) is False
+        assert any("Could not queue the floorplans" in r.getMessage() for r in caplog.records)

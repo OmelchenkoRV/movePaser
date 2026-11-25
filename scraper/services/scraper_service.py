@@ -558,6 +558,7 @@ class ScraperService:
         await self.scrapes_service.record_success(listing_id, price, status)
         await self.state_service.mark_completed(listing_id, new_hash)
         await self._record_listing(listing_id, data.get("agent"))
+        await self._queue_new_floorplans(listing_id, data)
 
         if db_status == 'inserted':
             await self._queue_images(listing_id, data)
@@ -602,6 +603,32 @@ class ScraperService:
             extra={"listing_id": listing_id, "photos_seen": len(urls), "photos_before": stored},
         )
         await self._queue_images(listing_id, data)
+
+    async def _queue_new_floorplans(self, listing_id: str, data: Dict) -> None:
+        """FR-7.15: at every full scrape, queue a floorplan task for the
+        page's floorplans that are not stored yet. They are not part of a
+        snapshot, so this runs whether the snapshot changed or not. A
+        failure costs only the fetch, never the scrape: the next scrape or
+        light check tries again."""
+        urls = data.get('floorplans') or []
+        if not urls:
+            return
+        try:
+            new = await self.db.new_floorplan_urls(listing_id, urls)
+            if not new:
+                return
+            from workers.task_queue import trigger_floorplan_download
+            task_id = await trigger_floorplan_download(listing_id, new)
+            logger.info(
+                "Queued floorplan task",
+                extra={"listing_id": listing_id, "floorplans": len(new), "task_id": task_id},
+            )
+        except Exception:
+            logger.warning(
+                "Could not queue the floorplans",
+                extra={"listing_id": listing_id},
+                exc_info=True,
+            )
 
     async def _record_listing(self, listing_id: str, agent: Optional[Dict]) -> None:
         """Give a live-scraped listing its listings row, dwelling and agent,
