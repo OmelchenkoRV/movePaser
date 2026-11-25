@@ -3,15 +3,17 @@ Floorplan download and storage (FR-7.15).
 
 The floorplan task gets a listing's floorplan URLs from the scraper or a
 light check, skips those already stored, downloads the rest and puts each
-in MinIO under floorplans/<listing_id>/<file name> (utils/floorplans.py);
-the handler in workers/task_handlers.py records them in
-listing_floorplans. A download that fails, or answers with something
+in MinIO under floorplans/<listing_id>/<file name> (utils/floorplans.py),
+with the map of its wall lines made from the same bytes (FR-7.16,
+utils/floorplan_walls.py); the handler in workers/task_handlers.py records
+them in listing_floorplans. A plan whose map cannot be made is stored with
+none, and compares with nothing. A download that fails, or answers with something
 other than an image, is skipped and tried again by the next scrape or
 light check that sees the plan.
 """
 import io
 import logging
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import httpx
 
@@ -21,12 +23,27 @@ from workers.minio_config import MINIO_BUCKET, ensure_bucket_exists, get_minio_c
 logger = logging.getLogger(__name__)
 
 
-def download_floorplans(listing_id: str, urls: List[str]) -> Tuple[List[Tuple[str, str]], int]:
+def walls_of(listing_id: str, key: str, data: bytes) -> Optional[bytes]:
+    """The plan's wall map, or None (logged) when it cannot be made."""
+    try:
+        from utils.floorplan_walls import wall_map
+        return wall_map(data)
+    except Exception:
+        logger.warning(
+            "Could not map the floorplan's walls; it is compared with nothing",
+            extra={"listing_id": listing_id, "object_key": key},
+            exc_info=True,
+        )
+        return None
+
+
+def download_floorplans(listing_id: str, urls: List[str]) -> Tuple[List[Tuple[str, str, Optional[bytes]]], int]:
     """Download the floorplans and put them in MinIO. Returns the
-    (image_key, source_url) of each one stored, and how many failed."""
+    (image_key, source_url, walls) of each one stored, and how many
+    failed."""
     ensure_bucket_exists()
     minio = get_minio_client()
-    stored: List[Tuple[str, str]] = []
+    stored: List[Tuple[str, str, Optional[bytes]]] = []
     failed = 0
     with httpx.Client(timeout=30.0, follow_redirects=True) as http:
         for index, url in enumerate(urls):
@@ -53,7 +70,7 @@ def download_floorplans(listing_id: str, urls: List[str]) -> Tuple[List[Tuple[st
                 )
                 failed += 1
                 continue
-            stored.append((key, url))
+            stored.append((key, url, walls_of(listing_id, key, body)))
             logger.info(
                 "Stored floorplan",
                 extra={"listing_id": listing_id, "object_key": key, "bytes": len(body)},

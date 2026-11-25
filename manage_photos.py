@@ -1,5 +1,5 @@
 """
-Photo Matching CLI (FR-7.2, FR-7.13, FR-7.15, phases 7 and 8)
+Photo Matching CLI (FR-7.2, FR-7.13, FR-7.15, FR-7.16, phases 7 and 8)
 
 Usage:
     python manage_photos.py backfill [--listing ID ...] [--all] [--limit N]
@@ -9,6 +9,7 @@ Usage:
     python manage_photos.py match [--listing ID ...] [--apply]
     python manage_photos.py low-share
     python manage_photos.py floorplans [--listing ID ...] [--limit N] [--dry-run]
+    python manage_photos.py floorplan-walls [--all] [--limit N]
 
 backfill  fingerprint the photos already in MinIO: a perceptual hash and
           the share of near-white pixels per image. Every object under
@@ -26,7 +27,8 @@ whitest   the images with the highest white share, and how many images
           settings the next image task would.
 compare   two listings' photos side by side: the matching pairs, the share
           of photos they make up, how close the other photos come, what
-          was left out, and what photo matching would store for the pair.
+          was left out, and what photo matching would store for the pair;
+          then how well their floorplans' wall lines overlay (FR-7.16).
 report    the share of matched pairs (listing_matches) that photos
           confirm, by confidence and basis.
 low-share photo matches that merged two houses on a share of matching
@@ -44,6 +46,11 @@ floorplans  read the floorplans of listings scraped before the scraper read
           mostly the others. A removed listing's page, served with HTTP
           410, still lists its floorplans. --dry-run reads and queues
           nothing.
+floorplan-walls  make the wall-line map of each stored floorplan that has
+          none (FR-7.16, utils/floorplan_walls.py): plans stored before the
+          floorplan task made them. --all makes every map again, after a
+          change to how maps are made. Ends with how many plans have no
+          line dark enough to count as a wall.
 match     run photo matching on every listing with hashes, or on the given
           ones. A dry run unless --apply: --apply stores the matches and
           merges the houses. Ends with the candidate pairs and matches by
@@ -222,7 +229,55 @@ async def compare(pool, listing_a: str, listing_b: str) -> int:
         print(f"  Photo matching would store a POSSIBLE by PHOTO_HASH for review: {held_back_text(c)}.")
     else:
         print("  Photo matching would store nothing for this pair.")
+    await _compare_floorplans(pool, listing_a, listing_b)
     print()
+    return 0
+
+
+async def _compare_floorplans(pool, listing_a: str, listing_b: str) -> None:
+    """FR-7.16: how well each plan of one listing overlays each of the
+    other's, by their wall lines: 1.00 is the same drawing."""
+    from db.repositories.floorplans import walls_for
+    from utils.floorplan_walls import overlay, wall_share
+    async with pool.acquire() as conn:
+        plans = await walls_for(conn, [listing_a, listing_b])
+    mine, theirs = plans.get(listing_a, []), plans.get(listing_b, [])
+    if not mine or not theirs:
+        lacking = " and ".join(x for x, p in ((listing_a, mine), (listing_b, theirs)) if not p)
+        print(f"  Floorplans: none with a wall map for {lacking}.")
+        return
+    print("  Floorplans, by how well their wall lines overlay (1.00 is the same drawing):")
+    for key_a, walls_a in mine:
+        for key_b, walls_b in theirs:
+            print(f"    {Path(key_a).name} ({wall_share(walls_a):.0%} walls) ~ "
+                  f"{Path(key_b).name} ({wall_share(walls_b):.0%} walls): {overlay(walls_a, walls_b):.2f}")
+
+
+async def floorplan_walls(pool, everything: bool, limit: Optional[int]) -> int:
+    """FR-7.16: make the wall maps of stored plans without one, or of
+    every plan."""
+    from db.repositories.floorplans import set_walls, to_map
+    from utils.floorplan_walls import wall_map, wall_share
+    async with pool.acquire() as conn:
+        todo = await to_map(conn, everything, limit)
+    if not todo:
+        print("Every stored floorplan has its wall map.")
+        return 0
+    client, bucket = _minio()
+    mapped = unread = empty = 0
+    for listing_id, key in todo:
+        try:
+            walls = wall_map(_read_object(client, bucket, key))
+        except Exception as e:
+            unread += 1
+            print(f"  {key}: could not be read ({type(e).__name__})")
+            continue
+        async with pool.acquire() as conn:
+            await set_walls(conn, listing_id, key, walls)
+        mapped += 1
+        empty += wall_share(walls) == 0
+    print(f"Mapped {mapped} of {len(todo)} floorplans; {unread} could not be read. "
+          f"{empty} have no line dark enough to count as a wall, and match nothing.")
     return 0
 
 
@@ -430,6 +485,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("low-share", help="photo merges below the share now needed, to review")
 
+    fw = sub.add_parser("floorplan-walls", help="make the wall maps of stored floorplans")
+    fw.add_argument("--all", action="store_true", help="make every map again")
+    fw.add_argument("--limit", type=int, help="at most this many plans")
+
     f = sub.add_parser("floorplans", help="read the floorplans of listings scraped before they were read")
     f.add_argument("--listing", action="append", help="only this listing; may be repeated")
     f.add_argument("--limit", type=int, help="at most this many listings")
@@ -453,6 +512,10 @@ async def run(args) -> int:
             return await report(pool)
         if args.command == "low-share":
             return await low_share(pool)
+        if args.command == "floorplan-walls":
+            if args.limit is not None and args.limit < 1:
+                raise UsageError("--limit must be at least 1")
+            return await floorplan_walls(pool, args.all, args.limit)
         if args.command == "floorplans":
             if args.limit is not None and args.limit < 1:
                 raise UsageError("--limit must be at least 1")

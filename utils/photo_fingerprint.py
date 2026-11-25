@@ -46,7 +46,7 @@ def hash_distance(a: int, b: int) -> int:
     return ((a ^ b) & _MASK).bit_count()
 
 
-def _rgb(image: Image.Image) -> Image.Image:
+def on_white(image: Image.Image) -> Image.Image:
     """RGB with any transparency laid on white, so a transparent plan
     reads as white canvas rather than black."""
     if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
@@ -58,7 +58,7 @@ def _rgb(image: Image.Image) -> Image.Image:
 
 def white_ratio(image: Image.Image) -> float:
     """Share of near-white pixels on a thumbnail of the image."""
-    thumb = _rgb(image)
+    thumb = on_white(image)
     thumb.thumbnail(THUMBNAIL_SIZE)
     pixels = np.asarray(thumb)
     return float((pixels.min(axis=2) >= WHITE_LEVEL).mean())
@@ -69,6 +69,6 @@ def fingerprint(data: bytes) -> Fingerprint:
     exception when the bytes are not an image Pillow can read."""
     with Image.open(io.BytesIO(data)) as image:
         image.load()
-        rgb = _rgb(image)
+        rgb = on_white(image)
     phash = imagehash.phash(rgb, hash_size=HASH_SIZE)
     return Fingerprint(phash=to_signed(int(str(phash), 16)), white_ratio=round(white_ratio(rgb), 4))
