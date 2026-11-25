@@ -165,7 +165,10 @@ async def possible(pool) -> int:
         return 0
     print()
     for row in rows:
-        print(f"{row['listing_id_a']} ~ {row['listing_id_b']}   found {fmt_time(row['detected_at'])}")
+        basis = row["match_basis"].lower().replace("_", " ")
+        if row["match_basis"] == "PHOTO_HASH" and row.get("photo_matches"):
+            basis += f": {share_text(row['photo_matches'], row.get('photos_compared'))}"
+        print(f"{row['listing_id_a']} ~ {row['listing_id_b']}   by {basis}, found {fmt_time(row['detected_at'])}")
         for listing_id, side in ((row["listing_id_a"], row["a"]), (row["listing_id_b"], row["b"])):
             side = side if isinstance(side, dict) else json.loads(side)
             print(f"    {listing_id:<11} {(side.get('building') or '-'):<28.28} {side.get('bedrooms') or '?'} bed  "

@@ -7,6 +7,7 @@ Usage:
     python manage_photos.py compare <listing_id> <other_listing_id>
     python manage_photos.py report
     python manage_photos.py match [--listing ID ...] [--apply]
+    python manage_photos.py low-share
 
 backfill  fingerprint the photos already in MinIO: a perceptual hash and
           the share of near-white pixels per image. Every object under
@@ -27,6 +28,11 @@ compare   two listings' photos side by side: the matching pairs, the share
           was left out, and what photo matching would store for the pair.
 report    the share of matched pairs (listing_matches) that photos
           confirm, by confidence and basis.
+low-share photo matches that merged two houses on a share of matching
+          photos below the setting photo.merge_min_share (FR-7.6), before
+          that share held such matches back, and that nobody has confirmed
+          since. Confirm each with manage_dwellings.py confirm, or split it
+          with reject.
 match     run photo matching on every listing with hashes, or on the given
           ones. A dry run unless --apply: --apply stores the matches and
           merges the houses. Ends with the candidate pairs and matches by
@@ -37,6 +43,7 @@ Run inside the worker container on the VPS, where MinIO is reachable:
 """
 import argparse
 import asyncio
+import json
 import os
 import re
 import sys
@@ -49,10 +56,11 @@ import asyncpg
 
 from db.config import DB_CONFIG
 from db.photo_matching import (
-    NEAR, WIDE, compare_listings, match_photos, photo_pairs, photo_settings, usable_photos,
+    LOW_SHARE, NEAR, WIDE, compare_listings, match_photos, photo_pairs, photo_settings, usable_photos,
 )
+from db.repositories.matches import MatchRepository
 from db.repositories.photos import PhotoRepository, frequent_hashes, hashes_for, share_text
-from manage_watchlist import UsageError, parse_listing_id
+from manage_watchlist import UsageError, fmt_price, fmt_time, parse_listing_id
 
 
 def _minio():
@@ -198,11 +206,40 @@ async def compare(pool, listing_a: str, listing_b: str) -> int:
     if c.would_store == "MATCH":
         print("  Photo matching would store a MATCH by PHOTO_HASH and merge the houses.")
     elif c.would_store == "POSSIBLE":
-        why = ("one agent has both live" if c.blocked == "same_agent" else "the house numbers differ")
-        print(f"  Photo matching would store a POSSIBLE by PHOTO_HASH for review: {why}.")
+        print(f"  Photo matching would store a POSSIBLE by PHOTO_HASH for review: {held_back_text(c)}.")
     else:
         print("  Photo matching would store nothing for this pair.")
     print()
+    return 0
+
+
+def held_back_text(c) -> str:
+    if c.reason == "same_agent":
+        return "one agent has both live"
+    if c.reason == LOW_SHARE:
+        return (f"under {c.settings.merge_min_share:.0%} of the photos match, too few to merge on photos alone "
+                "until tier 2 checks the rooms")
+    return "the house numbers differ"
+
+
+async def low_share(pool) -> int:
+    """FR-7.6: the photo merges the share rule would now hold back."""
+    settings = await photo_settings(pool)
+    rows = await MatchRepository(pool).low_share_merges(settings.merge_min_share)
+    if not rows:
+        print(f"No photo merge below {settings.merge_min_share:.0%} is waiting for review.")
+        return 0
+    print(f"\nPhoto merges below {settings.merge_min_share:.0%} of matching photos, newest first:\n")
+    for row in rows:
+        print(f"{row['listing_id_a']} ~ {row['listing_id_b']}   "
+              f"{share_text(row['photo_matches'] or 0, row['photos_compared'])}, found {fmt_time(row['detected_at'])}")
+        for listing_id, side in ((row["listing_id_a"], row["a"]), (row["listing_id_b"], row["b"])):
+            side = side if isinstance(side, dict) else json.loads(side)
+            print(f"    {listing_id:<11} {(side.get('building') or '-'):<28.28} {side.get('bedrooms') or '?'} bed  "
+                  f"{fmt_price(side.get('price')):>10}  {(side.get('status') or 'available'):<14} "
+                  f"{side.get('agent') or '(agent not recorded)'} (house {side.get('dwelling_id')})")
+    print(f"\nTotal: {len(rows)}. Compare the photos with: manage_photos.py compare <id> <id>. "
+          "Same house: manage_dwellings.py confirm <id> <id>. Different houses: manage_dwellings.py reject <id> <id>")
     return 0
 
 
@@ -293,6 +330,8 @@ def build_parser() -> argparse.ArgumentParser:
     m = sub.add_parser("match", help="run photo matching on listings with hashes")
     m.add_argument("--listing", action="append", help="only this listing; may be repeated")
     m.add_argument("--apply", action="store_true", help="store the matches and merge the houses")
+
+    sub.add_parser("low-share", help="photo merges below the share now needed, to review")
     return parser
 
 
@@ -310,6 +349,8 @@ async def run(args) -> int:
             return await compare(pool, parse_listing_id(args.listing_id), parse_listing_id(args.other_listing_id))
         if args.command == "report":
             return await report(pool)
+        if args.command == "low-share":
+            return await low_share(pool)
         return await match(pool, listings, args.apply)
     finally:
         await pool.close()

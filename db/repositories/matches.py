@@ -136,11 +136,11 @@ _RECORD_SQL = """
     RETURNING confidence, match_basis, status, photo_matches, photos_compared, (xmax = 0) AS inserted
 """
 
-# Possible matches still waiting for a decision, newest first, with what
-# a person needs to judge them.
-POSSIBLE_MATCHES_SQL = """
-    SELECT m.listing_id_a, m.listing_id_b, m.match_basis, m.detected_at,
-           a_side.summary AS a, b_side.summary AS b
+# Pairs with what a person needs to judge them, newest first; {where}
+# picks them.
+_PAIRS_SQL = """
+    SELECT m.listing_id_a, m.listing_id_b, m.match_basis, m.detected_at, m.photo_matches,
+           m.photos_compared, a_side.summary AS a, b_side.summary AS b
     FROM listing_matches m
     CROSS JOIN LATERAL (
         SELECT jsonb_build_object(
@@ -164,9 +164,20 @@ POSSIBLE_MATCHES_SQL = """
         LEFT JOIN addresses a   ON a.id = v.address_id
         WHERE l.listing_id = m.listing_id_b
     ) b_side
-    WHERE m.status = 'active' AND m.confidence = 'POSSIBLE'
+    WHERE {where}
     ORDER BY m.detected_at DESC
 """
+
+# Possible matches still waiting for a decision.
+POSSIBLE_MATCHES_SQL = _PAIRS_SQL.format(where="m.status = 'active' AND m.confidence = 'POSSIBLE'")
+
+# FR-7.6: photo matches that merged on a share below $1, before that
+# share held them back, and that nobody has confirmed since (a confirm
+# makes the basis MANUAL). A match stored before revision 024 has no
+# number compared and is listed too.
+LOW_SHARE_MERGES_SQL = _PAIRS_SQL.format(where="""
+        m.status = 'active' AND m.confidence = 'MATCH' AND m.match_basis = 'PHOTO_HASH'
+        AND (COALESCE(m.photos_compared, 0) = 0 OR m.photo_matches::numeric / m.photos_compared < $1)""")
 
 
 def ordered_pair(listing_a: str, listing_b: str) -> Tuple[str, str]:
@@ -255,4 +266,11 @@ class MatchRepository:
     async def possible(self) -> List[Dict]:
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(POSSIBLE_MATCHES_SQL)
+        return [dict(r) for r in rows]
+
+    async def low_share_merges(self, min_share: float) -> List[Dict]:
+        """Photo merges below min_share that nobody has confirmed (FR-7.6),
+        to review: confirm or reject each."""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(LOW_SHARE_MERGES_SQL, Decimal(str(min_share)))
         return [dict(r) for r in rows]

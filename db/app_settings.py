@@ -7,6 +7,7 @@ owns, stored in app_settings (Alembic 031) when changed.
     photo.frequent_hash_dwellings  a hash in more dwellings than this is ignored (FR-7.3)
     photo.white_canvas_share       white share from which an image is left out (FR-7.13)
     photo.wide_candidate_metres    pin distance of a photo candidate on the same street (FR-7.7)
+    photo.merge_min_share          share of matching photos a merge needs; below it, review (FR-7.6)
     location.latitude_tolerance    degrees of latitude of a location match (FR-4.3)
     location.longitude_tolerance   degrees of longitude of a location match (FR-4.3)
     flags.phrases                  the flag phrases of a description (FR-3.5)
@@ -34,7 +35,8 @@ from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 from db.repositories.matches import LATITUDE_TOLERANCE, LONGITUDE_TOLERANCE
 from db.repositories.photos import (
-    FREQUENT_HASH_DWELLINGS, MAX_HASH_DISTANCE, MIN_PHOTO_PAIRS, WHITE_CANVAS_SHARE, WIDE_CANDIDATE_METRES,
+    FREQUENT_HASH_DWELLINGS, MAX_HASH_DISTANCE, MERGE_MIN_SHARE, MIN_PHOTO_PAIRS, WHITE_CANVAS_SHARE,
+    WIDE_CANDIDATE_METRES,
 )
 from db.repositories.push_log import EVENT_WINDOW_DAYS
 from utils.description_flags import DEFAULT_FLAGS, FlagPhrases
@@ -50,6 +52,7 @@ class AppSettings:
     frequent_hash_dwellings: int = FREQUENT_HASH_DWELLINGS
     white_canvas_share: float = WHITE_CANVAS_SHARE
     wide_candidate_metres: float = WIDE_CANDIDATE_METRES
+    merge_min_share: float = MERGE_MIN_SHARE
     latitude_tolerance: float = LATITUDE_TOLERANCE
     longitude_tolerance: float = LONGITUDE_TOLERANCE
     flag_phrases: FlagPhrases = DEFAULT_FLAGS
@@ -135,6 +138,10 @@ SETTINGS: Dict[str, Setting] = {s.key: s for s in (
     Setting("photo.wide_candidate_metres", "wide_candidate_metres",
             "Metres two pins on the same street may be apart for a photo candidate (FR-7.7).",
             above(0, 1000)),
+    Setting("photo.merge_min_share", "merge_min_share",
+            "Share of matching photos, of those compared on the smaller side, that a photo match needs to "
+            "merge two houses on its own. Below it the pair is stored as POSSIBLE for review (FR-7.6).",
+            above(0, 1)),
     Setting("location.latitude_tolerance", "latitude_tolerance",
             "Degrees of latitude within which two pins count as one position for a location "
             "match: 0.0003 is about 33 m (FR-4.3).", above(0, 0.005)),
