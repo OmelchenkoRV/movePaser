@@ -433,13 +433,15 @@ async def _match_floorplans_after_plans(listing_id: str, task_id: Optional[int])
 
 async def floorplans_handler(payload: Dict[str, Any], task_id: Optional[int] = None) -> Dict[str, Any]:
     """FR-7.15: store a listing's floorplans in MinIO and record them in
-    listing_floorplans. Payload: listing_id and floorplan_urls. URLs whose
+    listing_floorplans, with their wall maps and floor areas (FR-7.16,
+    FR-7.19). Payload: listing_id and floorplan_urls. URLs whose
     plan is stored already are skipped, so a task queued twice stores each
     plan once. Raises when none of the new plans could be stored, so the
     task is retried. When a plan with a wall map was added, the listing's
     plans are matched against its candidates' (FR-7.17); the result is
     under 'matching'."""
     from db.repositories.floorplans import new_urls, record
+    from utils.floorplans import StoredPlan
     from workers.floorplan_tasks import download_floorplans
 
     listing_id = payload.get('listing_id')
@@ -451,6 +453,7 @@ async def floorplans_handler(payload: Dict[str, Any], task_id: Optional[int] = N
         if todo:
             loop = asyncio.get_event_loop()
             rows, failed = await loop.run_in_executor(None, lambda: download_floorplans(listing_id, todo))
+            rows = [StoredPlan(*row) for row in rows]
             added = await record(conn, listing_id, rows)
     finally:
         await conn.close()
@@ -458,12 +461,13 @@ async def floorplans_handler(payload: Dict[str, Any], task_id: Optional[int] = N
     logger.info(
         "Floorplans stored",
         extra={"task_id": task_id, "listing_id": listing_id, "floorplans_stored": added,
+               "floor_areas_read": sum(1 for plan in rows if plan.area_sqft is not None),
                "floorplans_failed": failed, "already_stored": len(urls) - len(todo)},
     )
     if todo and not rows:
         raise RuntimeError(f"Could not store any of the {len(todo)} floorplans of listing {listing_id}")
 
-    mapped = added and any(walls is not None for _, _, walls in rows)
+    mapped = added and any(plan.walls is not None for plan in rows)
     matching = await _match_floorplans_after_plans(listing_id, task_id) if mapped else {'skipped': 'no_new_wall_map'}
 
     if task_id:
@@ -474,6 +478,7 @@ async def floorplans_handler(payload: Dict[str, Any], task_id: Optional[int] = N
         'status': 'success',
         'listing_id': listing_id,
         'floorplans_stored': added,
+        'floor_areas_read': sum(1 for plan in rows if plan.area_sqft is not None),
         'floorplans_failed': failed,
         'already_stored': len(urls) - len(todo),
         'matching': matching,

@@ -4,12 +4,14 @@ Floorplan download and storage (FR-7.15).
 The floorplan task gets a listing's floorplan URLs from the scraper or a
 light check, skips those already stored, downloads the rest and puts each
 in MinIO under floorplans/<listing_id>/<file name> (utils/floorplans.py),
-with the map of its wall lines made from the same bytes (FR-7.16,
-utils/floorplan_walls.py); the handler in workers/task_handlers.py records
-them in listing_floorplans. A plan whose map cannot be made is stored with
-none, and compares with nothing. A download that fails, or answers with something
-other than an image, is skipped and tried again by the next scrape or
-light check that sees the plan.
+with the map of its wall lines (FR-7.16, utils/floorplan_walls.py) and the
+floor area printed on it (FR-7.19, utils/floorplan_area.py), both read
+from the same bytes; the handler in workers/task_handlers.py records them
+in listing_floorplans. A plan whose map cannot be made is stored with
+none, and compares with nothing; one whose area cannot be read is stored
+without one. A download that fails, or answers with something other than
+an image, is skipped and tried again by the next scrape or light check
+that sees the plan.
 """
 import io
 import logging
@@ -17,7 +19,7 @@ from typing import List, Optional, Tuple
 
 import httpx
 
-from utils.floorplans import content_type, object_key
+from utils.floorplans import StoredPlan, content_type, object_key
 from workers.minio_config import MINIO_BUCKET, ensure_bucket_exists, get_minio_client
 
 logger = logging.getLogger(__name__)
@@ -37,13 +39,31 @@ def walls_of(listing_id: str, key: str, data: bytes) -> Optional[bytes]:
         return None
 
 
-def download_floorplans(listing_id: str, urls: List[str]) -> Tuple[List[Tuple[str, str, Optional[bytes]]], int]:
-    """Download the floorplans and put them in MinIO. Returns the
-    (image_key, source_url, walls) of each one stored, and how many
-    failed."""
+def area_of(listing_id: str, key: str, data: bytes) -> Tuple[Optional[int], Optional[str]]:
+    """(square feet, TOTAL or ROOMS) read from the plan, or (None, None),
+    logged, when it gives no figure or cannot be read."""
+    try:
+        from utils.floorplan_area import read_area
+        area = read_area(data)
+    except Exception:
+        logger.warning(
+            "Could not read the floorplan's floor area",
+            extra={"listing_id": listing_id, "object_key": key},
+            exc_info=True,
+        )
+        return None, None
+    if area.sqft is None:
+        logger.info("Floorplan gives no floor area",
+                    extra={"listing_id": listing_id, "object_key": key, "reason": area.problem})
+    return area.sqft, area.source
+
+
+def download_floorplans(listing_id: str, urls: List[str]) -> Tuple[List[StoredPlan], int]:
+    """Download the floorplans and put them in MinIO. Returns each plan
+    stored, with its wall map and floor area, and how many failed."""
     ensure_bucket_exists()
     minio = get_minio_client()
-    stored: List[Tuple[str, str, Optional[bytes]]] = []
+    stored: List[StoredPlan] = []
     failed = 0
     with httpx.Client(timeout=30.0, follow_redirects=True) as http:
         for index, url in enumerate(urls):
@@ -70,9 +90,11 @@ def download_floorplans(listing_id: str, urls: List[str]) -> Tuple[List[Tuple[st
                 )
                 failed += 1
                 continue
-            stored.append((key, url, walls_of(listing_id, key, body)))
+            area, source = area_of(listing_id, key, body)
+            stored.append(StoredPlan(key, url, walls_of(listing_id, key, body), area, source))
             logger.info(
                 "Stored floorplan",
-                extra={"listing_id": listing_id, "object_key": key, "bytes": len(body)},
+                extra={"listing_id": listing_id, "object_key": key, "bytes": len(body),
+                       "area_sqft": area, "area_source": source},
             )
     return stored, failed

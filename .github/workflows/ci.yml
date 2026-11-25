@@ -58,6 +58,9 @@ jobs:
           python-version: '3.12.x'
           cache: 'pip'
 
+      - name: Install Tesseract (floorplan OCR, FR-7.19)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng
+
       - name: Install dependencies
         run: |
           pip install -r requirements.txt
@@ -115,6 +118,9 @@ jobs:
         with:
           python-version: '3.12.x'
           cache: 'pip'
+
+      - name: Install Tesseract (floorplan OCR, FR-7.19)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng
 
       - name: Install dependencies
         run: |

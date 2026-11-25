@@ -12,8 +12,9 @@ days, and every listing of a watched house (FR-4.2). For each candidate:
 - POSSIBLE on LOCATION: the same bedrooms, property type and street,
   positions within 0.0003° of latitude and 0.0005° of longitude, and
   sizes within 5% when both are known and plausible for the bedrooms
-  (FR-4.14); a shared address row counts as the same street and
-  position (FR-4.3). A location match alone is never
+  (FR-4.14), the floor area printed on a listing's floorplan preferred to
+  the agent's size (FR-7.19); a shared address row counts as the same
+  street and position (FR-4.3). A location match alone is never
   more than POSSIBLE, because neighbouring houses of one type pass it
   (FR-4.6).
 
@@ -44,7 +45,7 @@ from db.repositories.watchlist import WatchlistRepository
 from utils.address_parts import (
     normalise_house_number, normalise_postcode, normalise_street, split_house_number,
 )
-from utils.sizes import trusted_size
+from utils.sizes import preferred_size
 
 logger = logging.getLogger(__name__)
 
@@ -111,9 +112,10 @@ def location_match(a: Dict[str, Any], b: Dict[str, Any],
             return False
         if abs(lon_a - lon_b) >= Decimal(str(longitude_tolerance)):
             return False
-    # FR-4.14: only sizes plausible for the bedrooms count. The scrape
-    # stores no other kind, and this also holds for any stored before it.
-    size_a, size_b = trusted_size(a.get("size"), a.get("bedrooms")), trusted_size(b.get("size"), b.get("bedrooms"))
+    # FR-4.14: only sizes plausible for the bedrooms count, the floorplan's
+    # printed area before the agent's figure (FR-7.19).
+    size_a = preferred_size(a.get("measured_size"), a.get("size"), a.get("bedrooms"))
+    size_b = preferred_size(b.get("measured_size"), b.get("size"), b.get("bedrooms"))
     if size_a and size_b and abs(size_a - size_b) > SIZE_TOLERANCE * max(size_a, size_b):
         return False
     return True

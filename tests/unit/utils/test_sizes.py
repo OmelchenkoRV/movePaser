@@ -6,6 +6,7 @@ import pytest
 
 from utils.sizes import (
     bedroom_count, is_plausible, parse_size, plausible_range, size_from_sizings, to_square_feet,
+    preferred_size,
     trusted_size,
 )
 
@@ -110,3 +111,18 @@ class TestPlausible:
     @pytest.mark.parametrize("size", [None, 0, True, "928", 928.0])
     def test_only_whole_numbers_are_trusted(self, size):
         assert trusted_size(size, "3") is None
+
+
+
+class TestPreferredSize:
+    """FR-4.14, FR-7.19: the plan's printed area before the agent's figure."""
+
+    @pytest.mark.parametrize("measured, size, expected", [
+        (874, 1020, 874),           # the agent counted the garage
+        (None, 1020, 1020),         # no plan read
+        (81, 1020, 1020),           # an implausible plan figure is not used
+        (874, 81, 874),
+        (None, 81, None),
+    ])
+    def test_the_plan_s_area_comes_first(self, measured, size, expected):
+        assert preferred_size(measured, size, "3") == expected

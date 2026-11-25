@@ -133,3 +133,11 @@ def trusted_size(size: Any, bedrooms: Any) -> Optional[int]:
     if isinstance(size, bool) or not isinstance(size, int) or not is_plausible(size, bedrooms):
         return None
     return size
+
+
+def preferred_size(measured: Any, size: Any, bedrooms: Any) -> Optional[int]:
+    """FR-4.14: the floor area printed on the listing's floorplan
+    (FR-7.19) when it is plausible, else the agent's size when that is.
+    The agent types the size by hand and sometimes counts a garage or an
+    outbuilding in it."""
+    return trusted_size(measured, bedrooms) or trusted_size(size, bedrooms)

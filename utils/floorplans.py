@@ -14,11 +14,22 @@ apart from the photos under properties/<listing_id>/, so no photo code
 reads it as a photo.
 """
 import re
-from typing import Any, Iterable, List, Optional
+from typing import Any, Iterable, List, NamedTuple, Optional
 from urllib.parse import urlparse
 
 FLOORPLAN_PREFIX = "floorplans"
 IMAGE = "IMAGE"
+
+class StoredPlan(NamedTuple):
+    """A plan the floorplan task stored, as listing_floorplans records it:
+    its wall map (FR-7.16) and its floor area (FR-7.19), each None when
+    the plan gave none."""
+    image_key: str
+    source_url: str
+    walls: Optional[bytes] = None
+    area_sqft: Optional[int] = None
+    area_source: Optional[str] = None           # TOTAL or ROOMS
+
 
 # A file name safe as the last part of an object key.
 _FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:png|jpe?g|gif|webp)$", re.IGNORECASE)

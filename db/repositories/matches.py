@@ -14,7 +14,8 @@ pair stays rejected until it is confirmed by hand.
 
 The features the matcher compares come from each listing's latest
 snapshot: bedrooms, property type, coordinates, size, and the street
-text and postcode of its address.
+text and postcode of its address; and from its floorplans the largest
+floor area printed on one (measured_size, FR-7.19).
 """
 import logging
 from decimal import Decimal
@@ -50,6 +51,8 @@ _FEATURES_SQL = """
            v.latitude,
            v.longitude,
            v.size,
+           (SELECT max(f.area_sqft) FROM listing_floorplans f
+             WHERE f.listing_id = l.listing_id AND f.area_source = 'TOTAL') AS measured_size,
            v.address_id,
            v.created_at            AS latest_at,
            a.building,
