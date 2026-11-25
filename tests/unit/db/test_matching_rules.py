@@ -51,6 +51,11 @@ class TestLocation:
     def test_sizes_within_five_percent_when_both_known(self, size_b, matches):
         assert location_match(listing(size=1000), listing(**{**B, "size": size_b})) is matches
 
+    @pytest.mark.parametrize("size_b", [81, 9280])
+    def test_ac46_an_implausible_size_is_not_compared(self, size_b):
+        # 81 is square metres typed as square feet; 9280 a digit too many.
+        assert location_match(listing(size=872), listing(**{**B, "size": size_b}))
+
 
 class TestNeverMatched:
     def test_ac22_two_live_listings_of_one_agent(self):

@@ -258,31 +258,76 @@ class TestExtractDetailsDataFields:
         data = await extract_property_details(page, URL)
         assert data["reduced_on"] == "10/02/2026"
 
-    async def test_size_sqft_extracted(self):
-        size_el = _make_element("1,250 sq ft")
+    # FR-4.14, AC-46: the size comes from the page model's sizings, or from
+    # the info reel's SIZE field on a page without them, in square feet.
+
+    def _size_page(self, sizings=None, reel_text=None, bedrooms="3", page_text=()):
         page = _make_page()
+        reel = _make_element(reel_text) if reel_text is not None else None
+        beds = _make_element(bedrooms) if bedrooms is not None else None
+        plain_query_selector = page.query_selector.side_effect
+        plain_evaluate = page.evaluate.side_effect
 
-        async def qsa(selector):
-            if selector in ("dt, dd, p, span, div",):
-                return [size_el]
-            return []
+        async def query_selector(selector):
+            if "info-reel-SIZE" in selector:
+                return reel
+            if "info-reel-BEDROOMS" in selector:
+                return beds
+            return await plain_query_selector(selector)
 
-        page.query_selector_all = AsyncMock(side_effect=qsa)
+        async def evaluate(script, *args):
+            if "sizings" in script:
+                return sizings
+            return await plain_evaluate(script, *args)
+
+        page.query_selector = AsyncMock(side_effect=query_selector)
+        page.evaluate = AsyncMock(side_effect=evaluate)
+        page.query_selector_all = AsyncMock(return_value=[_make_element(t) for t in page_text])
+        return page
+
+    async def test_size_from_the_page_model(self):
+        page = self._size_page(sizings=[
+            {"unit": "sqm", "minimumSize": 116, "maximumSize": 116},
+            {"unit": "sqft", "minimumSize": 1250, "maximumSize": 1250},
+        ], reel_text="9 sq ft")
         data = await extract_property_details(page, URL)
         assert data["size"] == 1250
 
-    async def test_size_sqm_extracted(self):
-        size_el = _make_element("85 sq m")
-        page = _make_page()
-
-        async def qsa(selector):
-            if selector in ("dt, dd, p, span, div",):
-                return [size_el]
-            return []
-
-        page.query_selector_all = AsyncMock(side_effect=qsa)
+    async def test_size_from_the_info_reel_without_a_page_model(self):
+        page = self._size_page(reel_text="1,250 sq ft\n116 sq m")
         data = await extract_property_details(page, URL)
-        assert data["size"] == 85
+        assert data["size"] == 1250
+
+    @pytest.mark.parametrize("sizings, reel_text", [
+        ([{"unit": "sqm", "minimumSize": 85, "maximumSize": 85}], None),
+        (None, "85 sq m"),
+    ])
+    async def test_ac46_square_metres_are_stored_as_square_feet(self, sizings, reel_text):
+        page = self._size_page(sizings=sizings, reel_text=reel_text)
+        data = await extract_property_details(page, URL)
+        assert data["size"] == 915
+
+    async def test_ac46_square_metres_in_the_square_feet_box_are_unknown(self, caplog):
+        page = self._size_page(sizings=[
+            {"unit": "sqft", "minimumSize": 81, "maximumSize": 81},
+            {"unit": "sqm", "minimumSize": 8, "maximumSize": 8},
+        ])
+        with caplog.at_level("WARNING", logger="scraper.extractors.attributes"):
+            data = await extract_property_details(page, URL)
+        assert data["size"] is None
+        [record] = [r for r in caplog.records if r.name == "scraper.extractors.attributes"]
+        assert record.levelname == "WARNING"
+        assert (record.size_sqft, record.bedrooms, record.lowest_sqft) == (81, "3", 400)
+
+    async def test_ask_agent_is_unknown(self):
+        page = self._size_page(sizings=[], reel_text="Ask agent")
+        data = await extract_property_details(page, URL)
+        assert data["size"] is None
+
+    async def test_sizes_elsewhere_on_the_page_are_not_read(self):
+        page = self._size_page(reel_text="Ask agent", page_text=["Garden approx 50 sq m", "1,200 sq ft"])
+        data = await extract_property_details(page, URL)
+        assert data["size"] is None
 
     async def test_size_none_when_not_found(self):
         page = _make_page()

@@ -1,51 +1,74 @@
 """
 Miscellaneous listing attributes: size, tenure, council tax band.
 
-These share the same shape: scan the page's text-bearing elements for a
-label/pattern that Rightmove renders without stable selectors.
+Tenure and council tax band share the same shape: scan the page's
+text-bearing elements for a label/pattern that Rightmove renders without
+stable selectors. The size is read from its own field only (FR-4.14).
 """
 import logging
 import re
 
 from scraper.extractors.common import is_crash
+from utils.sizes import parse_size, plausible_range, size_from_sizings
 
 logger = logging.getLogger(__name__)
 
 
-async def extract_size(page, listing_id):
-    """Extract property size as integer (numeric value only)"""
+# The sizings list of the packed page data, window.__PAGE_MODEL.data:
+# entry 0 points to propertyData, which points to sizings, one entry per
+# unit. Inside the array every number in an object or list is the index
+# of another entry. Returns null when the page has no such list; an empty
+# list is a page whose size says "Ask agent".
+SIZINGS_SCRIPT = r"""
+() => {
+    try {
+        if (window.__PAGE_MODEL && typeof window.__PAGE_MODEL.data === 'string') {
+            const d = JSON.parse(window.__PAGE_MODEL.data);
+            if (Array.isArray(d) && d.length) {
+                const ref = (v) => (typeof v === 'number')
+                    ? ((Number.isInteger(v) && v >= 0 && v < d.length) ? d[v] : null)
+                    : v;
+                const field = (obj, key) =>
+                    (obj && typeof obj === 'object' && !Array.isArray(obj) && key in obj)
+                        ? ref(obj[key]) : null;
+                const sizings = field(field(d[0], 'propertyData'), 'sizings');
+                if (Array.isArray(sizings)) {
+                    return sizings.map(ref).map((s) => ({
+                        unit: field(s, 'unit'),
+                        minimumSize: field(s, 'minimumSize'),
+                        maximumSize: field(s, 'maximumSize'),
+                    }));
+                }
+            }
+        }
+    } catch (e) {}
+    return null;
+}
+"""
+
+SIZE_FIELD_SELECTOR = '[data-testid="info-reel-SIZE-text"]'
+
+
+async def extract_size(page, listing_id, bedrooms=None):
+    """FR-4.14: the size in square feet, or None.
+
+    Read from the page model's sizings list; on a page without one, from
+    the SIZE field of the info reel ("928 sq ft" over "86 sq m"). Nothing
+    else on the page is read: when the agent gives no size, a room or
+    garden size in the description is not the house's. A size that is
+    implausible for the number of bedrooms is logged and returned as
+    None: "81 sq ft" for three bedrooms is square metres typed into the
+    square-feet box.
+    """
+    size, source = None, None
     try:
-        # Search all elements for size information
-        elements = await page.query_selector_all('dt, dd, p, span, div')
-        for el in elements:
-            try:
-                text = await el.inner_text()
-                if not text:
-                    continue
-
-                text = text.strip()
-
-                # Look for patterns like "1,200 sq ft", "120 m²", "100 sq m"
-                if len(text) < 100:  # Avoid large text blocks
-                    # Match patterns with numbers and size units
-                    size_match = re.search(r'(\d+[,\s]*\d*)\s*(sq\s*ft|sq\s*m|m²|sqft|sqm)', text, re.IGNORECASE)
-                    if size_match:
-                        # Extract numeric part and remove commas/spaces
-                        size_str = size_match.group(1).replace(',', '').replace(' ', '')
-                        size_int = int(size_str)
-                        logger.debug(
-                            "Property size found",
-                            extra={
-                                "listing_id": listing_id,
-                                "size": size_int,
-                                "source_text": text.strip(),
-                            },
-                        )
-                        return size_int
-            except Exception as inner_e:
-                if is_crash(inner_e):
-                    raise
-                continue
+        sizings = await page.evaluate(SIZINGS_SCRIPT)
+        if isinstance(sizings, list):
+            size, source = size_from_sizings(sizings), "page_model"
+        else:
+            el = await page.query_selector(SIZE_FIELD_SELECTOR)
+            text = await el.inner_text() if el else None
+            size, source = parse_size(text), "info_reel"
     except Exception as e:
         if is_crash(e):
             raise
@@ -54,7 +77,28 @@ async def extract_size(page, listing_id):
             extra={"listing_id": listing_id},
             exc_info=True,
         )
-    return None
+        return None
+    if size is None:
+        return None
+    low, high = plausible_range(bedrooms)
+    if not low <= size <= high:
+        logger.warning(
+            "Size implausible for the bedrooms; stored as unknown",
+            extra={
+                "listing_id": listing_id,
+                "size_sqft": size,
+                "bedrooms": bedrooms,
+                "lowest_sqft": low,
+                "highest_sqft": high,
+                "source": source,
+            },
+        )
+        return None
+    logger.debug(
+        "Property size found",
+        extra={"listing_id": listing_id, "size_sqft": size, "source": source},
+    )
+    return size
 
 
 async def extract_tenure(page, listing_id):
