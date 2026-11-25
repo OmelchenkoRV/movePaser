@@ -8,8 +8,10 @@ words and order:
     Total area: approx. 81.2 sq. metres (874.2 sq. feet)
     Approximate Gross Internal Area = 81.2 sq m / 874 sq ft
     Approximate Area = 874 sq ft / 81.2 sq m
+    Approximate total area(1)  847 ft²  78.7 m²     (Matterport, on three lines)
 
-The label is found first and the figures after it. A gross internal area
+The label is found first and the figures after it. OCR often reads a
+superscript ² as "?" ("847 ft?"), so that counts as one too. A gross internal area
 counts before a total floor area or total area, which counts before an
 approximate area, which counts before a bare "Total": a plan that prints
 "Approximate Area" for the house and "Total" with its garage gives the
@@ -52,8 +54,8 @@ MIN_ROOMS = 2
 AFTER_LABEL = 120           # characters after a label that its figures are looked for in
 
 _NUMBER = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
-_FEET = r"sq\s*[./]?\s*f(?:ee|oo)?t\.?|square\s+f(?:ee|oo)t|sqft|ft\s?[²2]"
-_METRES = r"sq\s*[./]?\s*m(?:etres?|eters?|trs?)?\.?|square\s+met(?:re|er)s?|sqm|m\s?[²2]"
+_FEET = r"sq\s*[./]?\s*f(?:ee|oo)?t\.?|square\s+f(?:ee|oo)t|sqft|ft\s?[²2?]"
+_METRES = r"sq\s*[./]?\s*m(?:etres?|eters?|trs?)?\.?|square\s+met(?:re|er)s?|sqm|m\s?[²2?]"
 FEET = re.compile(rf"(?<![\d.,])({_NUMBER})\s*(?:{_FEET})(?![a-z])", re.IGNORECASE)
 METRES = re.compile(rf"(?<![\d.,])({_NUMBER})\s*(?:{_METRES})(?![a-z])", re.IGNORECASE)
 

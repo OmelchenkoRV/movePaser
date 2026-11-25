@@ -29,6 +29,11 @@ needs_tesseract = pytest.mark.skipif(shutil.which("tesseract") is None, reason="
      "Approx. 40.8 sq. metres (439.2 sq. feet)\nTotal area: approx. 81.2 sq. metres (874.2 sq. feet)", 874),
     ("Approximate Area = 874 sq ft / 81.2 sq m\nGarage = 151 sq ft / 14 sq m\n"
      "Total = 1025 sq ft / 95.2 sq m", 874),                                       # the house, not with its garage
+    # Matterport, as OCR read it on production plans: ² read as "?", a mark after the label.
+    ("Approximate total area\u2019\n847 ft?\n78.7 m?\nReduced headroom\n15 ft?\n1.4 m?\nBelow 5 ft\n"
+     "(1) Excluding balconies and terraces", 847),
+    ("Approximate total area\n1148 ft?\n15 ft?", 1148),                          # metres not read
+    ("Approximate total area\u201d\n997 ft?", 997),
 ])
 def test_reads_the_printed_total(text, sqft):
     area = area_from_text(text)
@@ -56,6 +61,11 @@ def test_a_misread_or_missing_total_gives_no_figure(text, problem):
 def test_without_a_total_the_rooms_are_summed(text, sqft, rooms):
     area = area_from_text(text)
     assert (area.sqft, area.source, area.rooms) == (sqft, ROOMS, rooms)
+
+
+def test_a_matterport_total_with_no_figure_read_falls_back_to_the_rooms():
+    area = area_from_text("Approximate total area\u201d\nKitchen 4.27m x 3.66m\nBed 3.20m x 2.90m")
+    assert (area.sqft, area.source) == (268, ROOMS)
 
 
 def test_one_room_or_an_implausible_size_is_not_enough():
