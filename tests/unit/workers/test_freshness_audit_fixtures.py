@@ -29,18 +29,21 @@ FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "rightmove"
 # The normalised names production loads from `statuses`.
 KNOWN_STATUSES = frozenset({"SOLDSTC", "UNDEROFFER", "RESERVED"})
 
+# The size: "Ask agent" on three pages, which give an empty sizings list
+# (FR-4.14); 928 sq ft over 86 sq m for three bedrooms, and 1,101 sq ft
+# over 102 sq m for four.
 EXPECTED_PAGES = {
-    "sold_stc": ListingPage(350000, ["SOLD_STC"], 6443, "Parkers, Woodley"),
-    "under_offer": ListingPage(300000, ["UNDER_OFFER"], 119512, "Winkworth, Reading"),
+    "sold_stc": ListingPage(350000, ["SOLD_STC"], 6443, "Parkers, Woodley", None, True),
+    "under_offer": ListingPage(300000, ["UNDER_OFFER"], 119512, "Winkworth, Reading", None, True),
     "reserved": ListingPage(
-        400000, ["RESERVED"], 146192, "Savills New Homes, Thames Valley & West New Homes",
+        400000, ["RESERVED"], 146192, "Savills New Homes, Thames Valley & West New Homes", 1101, True,
     ),
-    "available": ListingPage(360000, [], 12227, "Romans, Reading"),
+    "available": ListingPage(360000, [], 12227, "Romans, Reading", 928, True),
     # Removed by the agent. Rightmove served it with HTTP 410, which the
     # audit treats as removed without reading the body; the body still
     # carries the last data and the banner, which covers removed pages
     # served with 200.
-    "removed": ListingPage(350000, [], 245048, "Colubrid, Chelmsford"),
+    "removed": ListingPage(350000, [], 245048, "Colubrid, Chelmsford", None, True),
 }
 
 EXPECTED_STATUS = {
@@ -112,6 +115,7 @@ async def test_check_property_reads_saved_page(name):
     assert signal.current_status_text == EXPECTED_STATUS[name]
     assert signal.branch_id == expected.branch_id
     assert signal.branch_name == expected.branch_name
+    assert (signal.size, signal.size_read) == (expected.size, expected.size_read)
     assert signal.removed is (name == "removed")
 
 

@@ -218,6 +218,31 @@ class TestReadListingPage:
             branch_name="Example Estates, Townsville",
         )
 
+    # FR-4.14: the size, with its unit, from the page's sizings list.
+
+    SIZINGS = [
+        {"unit": "sqm", "displayUnit": "sq. m.", "minimumSize": 86, "maximumSize": 86},
+        {"unit": "sqft", "displayUnit": "sq. ft.", "minimumSize": 928, "maximumSize": 928},
+    ]
+
+    def test_reads_the_size_in_square_feet(self):
+        page = read_listing_page(pack_page(listing_root(bedrooms=3, sizings=self.SIZINGS)))
+        assert (page.size, page.size_read) == (928, True)
+
+    def test_ask_agent_is_a_read_page_without_a_size(self):
+        page = read_listing_page(pack_page(listing_root(bedrooms=3, sizings=[])))
+        assert (page.size, page.size_read) == (None, True)
+
+    def test_ac46_an_implausible_size_reads_as_none(self):
+        sizings = [{"unit": "sqft", "minimumSize": 81, "maximumSize": 81},
+                   {"unit": "sqm", "minimumSize": 8, "maximumSize": 8}]
+        page = read_listing_page(pack_page(listing_root(bedrooms=3, sizings=sizings)))
+        assert (page.size, page.size_read) == (None, True)
+
+    def test_page_without_sizings_says_nothing_about_the_size(self):
+        page = read_listing_page(pack_page(listing_root(bedrooms=3)))
+        assert (page.size, page.size_read) == (None, False)
+
     def test_page_without_tags_entry_has_tags_none(self):
         page = read_listing_page(pack_page(listing_root(tags=None)))
         assert page.tags is None
@@ -840,6 +865,7 @@ class TestRunFreshnessAuditSummary:
             "errors": 1,
             "unreadable": 1,
             "agents_recorded": 0,
+            "sizes_corrected": 0,
         }
         buckets = (
             stats["re_queued_removed"] + stats["re_queued_drift"]
@@ -950,3 +976,69 @@ class TestRecordAgent:
         assert stats["agents_recorded"] == 1
         assert stats["unchanged"] == 2
         assert recorded.await_count == 2
+
+
+# ---------------------------------------------------------------------------
+# record_size — FR-4.14, the size from the page the check already read
+# ---------------------------------------------------------------------------
+
+
+class TestRecordSize:
+    @pytest.fixture
+    def snapshots(self, monkeypatch):
+        repo = MagicMock()
+        repo.correct_size = AsyncMock(return_value=True)
+        monkeypatch.setattr(freshness_audit, "SnapshotRepository", MagicMock(return_value=repo))
+        return repo
+
+    @pytest.mark.parametrize("signal", [
+        _signal(size=928, size_read=False),                    # no sizings list: says nothing
+        _signal(removed=True, size=928, size_read=True),       # removed page: not a live listing
+        _signal(error="HTTP 503", http_status=503, size=928, size_read=True),
+    ])
+    async def test_nothing_written_without_a_live_size(self, snapshots, signal):
+        assert await freshness_audit.record_size(MagicMock(), signal) is False
+        snapshots.correct_size.assert_not_awaited()
+
+    @pytest.mark.parametrize("size", [928, None])
+    async def test_live_page_writes_its_size(self, snapshots, size):
+        signal = _signal(listing_id="94556889", size=size, size_read=True)
+
+        assert await freshness_audit.record_size(MagicMock(), signal) is True
+        snapshots.correct_size.assert_awaited_once_with("94556889", size)
+
+    async def test_only_a_changed_size_counts(self, snapshots):
+        snapshots.correct_size.return_value = False
+        assert await freshness_audit.record_size(MagicMock(), _signal(size=928, size_read=True)) is False
+
+    async def test_database_error_is_logged_not_raised(self, snapshots, caplog):
+        snapshots.correct_size.side_effect = RuntimeError("connection lost")
+
+        with caplog.at_level(logging.WARNING, logger="workers.freshness_audit"):
+            assert await freshness_audit.record_size(MagicMock(), _signal(size=928, size_read=True)) is False
+
+        assert any("Could not correct the size" in r.getMessage() for r in caplog.records)
+
+    async def test_audit_counts_sizes_corrected(self, monkeypatch):
+        candidates = [
+            {"listing_id": "A", "latest_price": 300000, "latest_status_name": None, "last_checked_at": None},
+            {"listing_id": "B", "latest_price": 300000, "latest_status_name": None, "last_checked_at": None},
+        ]
+        conn = MagicMock()
+        conn.execute = AsyncMock()
+        conn.fetch = AsyncMock(side_effect=lambda sql, *a: [] if "from statuses" in sql.lower() else candidates)
+        monkeypatch.setattr(freshness_audit.asyncpg, "create_pool", AsyncMock(return_value=_pool(conn)))
+
+        async def fake_check(session, listing_id, semaphore, timeout_seconds=15, known_statuses=None):
+            return _signal(listing_id=listing_id, current_price=300000, current_status_text="",
+                           size=928, size_read=listing_id == "A")
+
+        monkeypatch.setattr(freshness_audit, "check_property", fake_check)
+        written = AsyncMock(side_effect=lambda pool, signal: signal.size_read)
+        monkeypatch.setattr(freshness_audit, "record_size", written)
+
+        stats = await run_freshness_audit(batch_size=2)
+
+        assert stats["sizes_corrected"] == 1
+        assert stats["unchanged"] == 2
+        assert written.await_count == 2

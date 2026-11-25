@@ -235,6 +235,33 @@ class SnapshotRepository:
             )
         return updated is not None
 
+    async def correct_size(self, listing_id: str, size: Optional[int]) -> bool:
+        """FR-4.14: write the size a light check read from the listing's
+        page into its latest snapshot, when it differs; None is a page
+        with no size, or with an implausible one. The size is not a
+        change that writes a snapshot, so this is how a size stored
+        before it was read with its unit is put right. Returns whether
+        the row changed."""
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow("""
+                WITH latest AS (
+                    SELECT id, size FROM v_listing_latest WHERE listing_id = $1
+                )
+                UPDATE listing_snapshots s
+                SET size = $2::integer
+                FROM latest
+                WHERE s.id = latest.id
+                  AND latest.size IS DISTINCT FROM $2::integer
+                RETURNING latest.size AS old_size
+            """, listing_id, size)
+        if row is None:
+            return False
+        logger.info(
+            "Corrected the size on the latest snapshot",
+            extra={"listing_id": listing_id, "old_size_sqft": row["old_size"], "size_sqft": size},
+        )
+        return True
+
     async def insert_snapshot(
         self,
         data: Dict,

@@ -70,7 +70,7 @@ async def extract_property_details(page, url):
     data["bathrooms"] = await extract_bathrooms(page, listing_id)
     data["added_on"] = await extract_added_on(page, listing_id)
     data["reduced_on"] = await extract_reduced_on(page, listing_id)
-    data["size"] = await extract_size(page, listing_id)
+    data["size"] = await extract_size(page, listing_id, data["bedrooms"])
     data["tenure"] = await extract_tenure(page, listing_id)
     data["council_tax_band"] = await extract_council_tax_band(page, listing_id)
     data["images"] = await extract_images(page, listing_id)

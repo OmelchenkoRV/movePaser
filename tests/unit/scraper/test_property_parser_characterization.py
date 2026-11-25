@@ -59,6 +59,7 @@ def _make_rich_page():
         "info-reel-BEDROOMS": _el("3"),
         "info-reel-PROPERTY_TYPE": _el("Detached"),
         "info-reel-BATHROOMS": _el("2"),
+        "info-reel-SIZE": _el("1,200 sq ft\n111 sq m"),
         'data-testid="description"': _el(DESCRIPTION),
     }
 
@@ -70,13 +71,13 @@ def _make_rich_page():
 
     page.query_selector = AsyncMock(side_effect=query_selector)
 
-    # Text blocks scanned by the added/reduced date, size, tenure and
-    # council-tax extractors. Explicit dd/mm/yyyy dates keep the test
+    # Text blocks scanned by the added/reduced date, tenure and
+    # council-tax extractors. The size is read from its own field only
+    # (FR-4.14), so no size text is here. Explicit dd/mm/yyyy dates keep the test
     # independent of datetime.now().
     text_elements = [
         _el("Added on 01/05/2026"),
         _el("Reduced on 15/06/2026"),
-        _el("1,200 sq ft"),
         _el("Tenure: Freehold"),
         _el("Council Tax Band: C"),
     ]

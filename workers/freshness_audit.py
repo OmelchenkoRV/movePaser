@@ -30,6 +30,10 @@ removal-only check.
 The same response also gives the listing's agent, which is stored for
 listings that do not have it yet (FR-9.6, record_agent()), so existing
 live listings get their agent without a re-scrape or an extra request.
+It gives the size too, with its unit, which is written into the latest
+snapshot when it differs (FR-4.14, record_size()): a size stored before
+the scraper read the unit is put right the next time the listing is
+audited.
 
 If either signal fires, the property is reset to 'idle' so the next
 Phase 2 run re-scrapes it with the full Playwright pipeline (which then
@@ -38,9 +42,9 @@ detection logic). If neither fires, the property's `last_checked_at` is
 bumped so it rotates out of the audit queue for another rotation.
 
 By design the worker does NOT write snapshots itself - it only marks
-work for the existing scraper. That keeps a single source of truth for
-"how to write a snapshot" (the scraper service) and avoids drift between
-two ingestion paths.
+work for the existing scraper, and corrects the size of the latest one.
+That keeps a single source of truth for "how to write a snapshot" (the
+scraper service) and avoids drift between two ingestion paths.
 """
 import asyncio
 import json
@@ -54,6 +58,8 @@ import asyncpg
 
 from db.config import DB_CONFIG
 from db.repositories.listings import AGENT_SET, ListingRepository
+from db.repositories.snapshots import SnapshotRepository
+from utils.sizes import size_from_sizings, trusted_size
 
 
 logger = logging.getLogger(__name__)
@@ -118,6 +124,9 @@ class FreshnessSignal:
     unreadable: bool = False
     branch_id: Optional[int] = None
     branch_name: Optional[str] = None
+    # FR-4.14: see ListingPage.
+    size: Optional[int] = None
+    size_read: bool = False
 
 
 @dataclass
@@ -125,12 +134,17 @@ class ListingPage:
     """What read_listing_page() found in one listing page.
 
     tags is None when the page has no tags entry at all, and [] when it
-    has one with no tags in it.
+    has one with no tags in it. size is in square feet and only when it
+    is plausible for the page's bedrooms; size_read says whether the page
+    has a sizings list at all, so a page without one leaves the stored
+    size alone while an empty list ("Ask agent") clears it.
     """
     price: Optional[int]
     tags: Optional[List[str]]
     branch_id: Optional[int]
     branch_name: Optional[str]
+    size: Optional[int] = None
+    size_read: bool = False
 
 
 def detect_removal(html: str) -> bool:
@@ -210,10 +224,11 @@ def parse_price(text: Any) -> Optional[int]:
 
 
 def read_listing_page(html: str) -> Optional[ListingPage]:
-    """Read price, tags and agent from a listing page's packed page model.
+    """Read price, tags, agent and size from a listing page's packed page model.
 
-    Follows entry 0 -> propertyData -> prices.primaryPrice, tags and
-    customer.branchId / branchDisplayName. propertyData.status is not
+    Follows entry 0 -> propertyData -> prices.primaryPrice, tags,
+    customer.branchId / branchDisplayName, sizings and bedrooms (FR-4.14,
+    utils/sizes.py). propertyData.status is not
     read: it only says whether the listing is published or archived.
     Returns None when the page has no readable page model or no
     propertyData. Fields the page lacks come back as None, so the caller
@@ -242,7 +257,19 @@ def read_listing_page(html: str) -> Optional[ListingPage]:
     if not isinstance(branch_name, str):
         branch_name = None
 
-    return ListingPage(price=price, tags=tags, branch_id=branch_id, branch_name=branch_name)
+    size, size_read = None, False
+    sizings = _field(packed, property_data, "sizings")
+    if isinstance(sizings, list):
+        entries = [_deref(packed, item) for item in sizings]
+        size = size_from_sizings([
+            {key: _field(packed, entry, key) for key in ("unit", "minimumSize", "maximumSize")}
+            for entry in entries if isinstance(entry, dict)
+        ])
+        size = trusted_size(size, _field(packed, property_data, "bedrooms"))
+        size_read = True
+
+    return ListingPage(price=price, tags=tags, branch_id=branch_id, branch_name=branch_name,
+                       size=size, size_read=size_read)
 
 
 def resolve_status(
@@ -349,6 +376,8 @@ async def check_property(
         unreadable=page.price is None and status_text is None,
         branch_id=page.branch_id,
         branch_name=page.branch_name,
+        size=page.size,
+        size_read=page.size_read,
     )
 
 
@@ -471,6 +500,28 @@ async def record_agent(pool: asyncpg.Pool, signal: FreshnessSignal) -> bool:
     return outcome == AGENT_SET
 
 
+async def record_size(pool: asyncpg.Pool, signal: FreshnessSignal) -> bool:
+    """FR-4.14: write the size a light check read into the listing's
+    latest snapshot, when it differs.
+
+    Uses the page check_property() already fetched, so no request is
+    added. Only live pages with a sizings list count; a page without one
+    says nothing about the size. Returns True when the snapshot's size
+    changed. A database error is logged and swallowed, so the size never
+    fails the check that read it.
+    """
+    if signal.error is not None or signal.removed or not signal.size_read:
+        return False
+    try:
+        return await SnapshotRepository(pool).correct_size(signal.listing_id, signal.size)
+    except Exception as e:
+        logger.warning(
+            "Could not correct the size read by a light check",
+            extra={"listing_id": signal.listing_id, "error": f"{type(e).__name__}: {e}"},
+        )
+        return False
+
+
 async def decide_and_apply(
     conn: asyncpg.Connection,
     candidate: Dict[str, Any],
@@ -568,9 +619,11 @@ async def run_freshness_audit(
     showed no removal and gave neither price nor status. Those pages land
     in `unchanged`, so the buckets still add up to `checked`. Neither is
     `agents_recorded`, the number of listings whose agent was stored from
-    the same pages (FR-9.6).
+    the same pages (FR-9.6), nor `sizes_corrected`, the number whose
+    latest snapshot took the size read from them (FR-4.14).
     """
-    # A pool of two: one connection for the run, one for record_agent().
+    # A pool of two: one connection for the run, one for record_agent()
+    # and record_size().
     pool = await asyncpg.create_pool(**DB_CONFIG, min_size=1, max_size=2)
     try:
         async with pool.acquire() as conn:
@@ -585,7 +638,7 @@ async def _audit(
     batch_size: int,
     concurrency: int,
 ) -> Dict[str, Any]:
-    """One audit run on `conn`; `pool` serves record_agent()."""
+    """One audit run on `conn`; `pool` serves record_agent() and record_size()."""
     candidates = await fetch_candidates(conn, batch_size)
     if not candidates:
         logger.info("No completed properties to audit")
@@ -628,6 +681,7 @@ async def _audit(
         "errors": 0,
         "unreadable": 0,
         "agents_recorded": 0,
+        "sizes_corrected": 0,
     }
     pages_read = 0
     for candidate, signal in zip(candidates, signals):
@@ -638,6 +692,8 @@ async def _audit(
         outcome = await decide_and_apply(conn, candidate, signal)
         if await record_agent(pool, signal):
             stats["agents_recorded"] += 1
+        if await record_size(pool, signal):
+            stats["sizes_corrected"] += 1
         if outcome not in stats:
             # Regression guard: a new/renamed outcome from
             # decide_and_apply that doesn't match a pre-declared
@@ -670,7 +726,7 @@ async def _audit(
                 "bucket_total": bucket_total,
                 "buckets": {
                     k: v for k, v in stats.items()
-                    if k not in ("checked", "unreadable", "agents_recorded")
+                    if k not in ("checked", "unreadable", "agents_recorded", "sizes_corrected")
                 },
             },
         )
@@ -693,6 +749,7 @@ async def _audit(
             "errors": stats["errors"],
             "unreadable": stats["unreadable"],
             "agents_recorded": stats["agents_recorded"],
+            "sizes_corrected": stats["sizes_corrected"],
         },
     )
     return stats
