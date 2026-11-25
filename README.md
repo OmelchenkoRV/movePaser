@@ -235,7 +235,7 @@ Consolidated in `alembic/versions/012_consolidated_baseline.py` — one idempote
 - **Integration tests** spin up Postgres in-job and exercise the real DB layer.
 - **E2E** runs Playwright against a sandbox URL — nightly, not per-PR.
 - **CI** (`.github/workflows/ci.yml`): every PR runs `Linting` (ruff), `Unit Tests`, `Integration Tests`. The lint config in `pyproject.toml` enforces critical pyflakes/syntax rules plus `T20` (no stray `print()`) — files still being migrated from `print()` to `logger` are grandfathered via `per-file-ignores`, which doubles as the migration backlog. Concurrency cancels superseded runs; `paths-ignore` skips docs/markdown changes.
-- **Deploy** (`.github/workflows/deploy-production.yml`): triggers on `push: main`, runs its **own** unit-test job as a gate, then SSHes to the IONOS VPS, transfers the tree with rsync, runs Alembic migrations inside a container, rebuilds images, and rolls the stack. Decoupled from CI — no fragile `workflow_run` chain. MinIO's API and console are published on loopback only, so the bucket, which allows downloads without a login, is never on a public address; the console is reached through an SSH tunnel (`ssh -L 9001:127.0.0.1:9001 root@<vps>`).
+- **Deploy** (`.github/workflows/deploy-production.yml`): triggers on `push: main`, runs its **own** unit-test job as a gate, then SSHes to the IONOS VPS, backs up the database (`backup_database.sh`: a compressed `pg_dump` in `backups/`, the newest 10 kept; a failed backup stops the deploy), transfers the tree with rsync, runs Alembic migrations inside a container, rebuilds images, and rolls the stack. Decoupled from CI — no fragile `workflow_run` chain. MinIO's API and console are published on loopback only, so the bucket, which allows downloads without a login, is never on a public address; the console is reached through an SSH tunnel (`ssh -L 9001:127.0.0.1:9001 root@<vps>`).
 
 ---
 
@@ -504,7 +504,7 @@ movePaser/
 | Email badge logic | [docs/EMAIL_BADGE_LOGIC.md](docs/EMAIL_BADGE_LOGIC.md) |
 | Database schema | [db/README.md](db/README.md) |
 | Worker system | [workers/README.md](workers/README.md) |
-| Backups | [docs/DATABASE_BACKUP_RESTORE_GUIDE.md](docs/DATABASE_BACKUP_RESTORE_GUIDE.md) |
+| Backups | `backup_database.sh` (by hand, and before every deploy) and `restore_database.sh`; the moving of a local database to the VPS: [docs/DATABASE_BACKUP_RESTORE_GUIDE.md](docs/DATABASE_BACKUP_RESTORE_GUIDE.md) |
 | Project history | [DEVELOPMENT.md](DEVELOPMENT.md) |
 
 ---

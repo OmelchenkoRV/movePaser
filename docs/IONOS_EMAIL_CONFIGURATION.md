@@ -415,7 +415,7 @@ Authentication-Results: mx.google.com;
 
 ```bash
 # On VPS
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << EOF
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << EOF
 -- Queue email task
 INSERT INTO task_queue (channel, payload, status, created_at)
 VALUES (

@@ -97,7 +97,7 @@ docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod
 ### Step 4: Verify Results
 
 ```bash
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << 'EOF'
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << 'EOF'
 -- Check parent distribution
 SELECT
     parent.place_type,
@@ -256,13 +256,13 @@ If migration causes issues:
 ssh root@185.249.74.151
 
 # Restore from backup
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres << EOF
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres << EOF
 DROP DATABASE rightmove_scraper;
 CREATE DATABASE rightmove_scraper;
 \q
 EOF
 
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper < backup_before_migration_YYYYMMDD_HHMMSS.sql
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper < backup_before_migration_YYYYMMDD_HHMMSS.sql
 
 # Restart worker
 docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml restart postgres_worker

@@ -1,154 +1,92 @@
-#!/bin/bash
-# ================================================
-# Database Restore Script - VPS Production
-# ================================================
-# This script restores a PostgreSQL backup on the VPS
-# Usage: ./restore_database.sh [backup_file]
+#!/usr/bin/env bash
+# Restore the production database from a dump made by
+# backup_database.sh. From /opt/movepaser:
+#
+#   ./restore_database.sh                    # list the backups
+#   ./restore_database.sh backups/<file>     # restore that one
+#
+# It stops the worker and the API, backs up the database as it is now (so
+# the restore can be undone), replaces the database with the dump, runs the
+# migrations so the schema matches the code on the VPS (a dump from before
+# a deploy holds the schema of before it), and starts them again. Before
+# replacing anything it asks for the database name to be typed;
+# RESTORE_CONFIRM=<database name> answers that for a script.
+set -euo pipefail
 
-set -e  # Exit on error
+cd "$(dirname "$0")"
 
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
-
-echo "================================================"
-echo " Database Restore - VPS Production"
-echo "================================================"
-echo ""
-
-# Configuration
-DB_PASSWORD="Rostik_1980*"
-DB_NAME="rightmove_scraper"
-DB_USER="postgres"
-DB_HOST="localhost"
-PROJECT_DIR="/opt/movepaser"
-
-# Use provided backup file or find the latest one
-if [ -n "$1" ]; then
-    BACKUP_FILE="$1"
-else
-    # Find the most recent backup file
-    cd "$PROJECT_DIR"
-    BACKUP_FILE=$(ls -t rightmove_backup*.sql 2>/dev/null | head -1)
-
-    if [ -z "$BACKUP_FILE" ]; then
-        echo -e "${RED}ERROR: No backup file specified and none found!${NC}"
-        echo ""
-        echo "Usage:"
-        echo "  $0 [backup_file.sql]"
-        echo ""
-        echo "Or ensure a backup file exists in: $PROJECT_DIR"
-        exit 1
-    fi
-
-    BACKUP_FILE="$PROJECT_DIR/$BACKUP_FILE"
-fi
-
-# Check if backup file exists
-if [ ! -f "$BACKUP_FILE" ]; then
-    echo -e "${RED}ERROR: Backup file not found: $BACKUP_FILE${NC}"
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Run as root: the restore runs as the postgres user." >&2
     exit 1
 fi
 
-echo -e "${GREEN}[1/7] Backup file found${NC}"
-echo "  File: $BACKUP_FILE"
-ls -lh "$BACKUP_FILE"
-echo ""
+DB_NAME="$(sed -n 's/^DB_NAME=//p' .env.prod | tail -1 | tr -d "\"'\r")"
+if [ -z "$DB_NAME" ]; then
+    echo "No DB_NAME in .env.prod." >&2
+    exit 1
+fi
+COMPOSE="${COMPOSE:-docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml}"
 
-# Confirm with user (optional - comment out for full automation)
-# read -p "Continue with restore? (y/n) " -n 1 -r
-# echo
-# if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-#     echo "Aborted by user"
-#     exit 1
-# fi
-
-cd "$PROJECT_DIR"
-
-# Pull latest changes if using Git
-if [ -d ".git" ]; then
-    echo -e "${GREEN}[2/7] Pulling latest changes from Git${NC}"
-    git pull || echo "Git pull failed or no changes"
-    echo ""
+if [ $# -ne 1 ]; then
+    echo "Backups of $DB_NAME, newest first:"
+    ls -1t backups/"${DB_NAME}"_*.dump 2>/dev/null | while read -r f; do
+        echo "  $f  ($(du -h "$f" | cut -f1))"
+    done
+    echo
+    echo "Restore one with: $0 backups/<file>"
+    exit 1
 fi
 
-# Stop Docker containers
-echo -e "${GREEN}[3/7] Stopping Docker containers${NC}"
-docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml down
-echo ""
+file="$1"
+if [ ! -f "$file" ]; then
+    echo "No such file: $file" >&2
+    exit 1
+fi
+pg_restore --list "$file" > /dev/null
 
-# Create safety backup of current database
-echo -e "${GREEN}[4/7] Creating safety backup of current database${NC}"
-SAFETY_BACKUP="${DB_NAME}_backup_before_restore_$(date +%Y%m%d_%H%M%S).sql"
-PGPASSWORD="$DB_PASSWORD" pg_dump -h "$DB_HOST" -U "$DB_USER" -d "$DB_NAME" > "$SAFETY_BACKUP" 2>/dev/null && \
-    echo -e "${YELLOW}  Safety backup created: $SAFETY_BACKUP${NC}" || \
-    echo -e "${YELLOW}  No existing database to backup (this is OK for first restore)${NC}"
-echo ""
+echo "This replaces the database $DB_NAME with $file ($(du -h "$file" | cut -f1))."
+answer="${RESTORE_CONFIRM:-}"
+if [ -z "$answer" ]; then
+    read -r -p "Type the database name to go on: " answer
+fi
+if [ "$answer" != "$DB_NAME" ]; then
+    echo "Not restored."
+    exit 1
+fi
 
-# Drop and recreate database
-echo -e "${GREEN}[5/7] Dropping and recreating database${NC}"
-PGPASSWORD="$DB_PASSWORD" psql -h "$DB_HOST" -U "$DB_USER" << EOF
-DROP DATABASE IF EXISTS $DB_NAME;
-CREATE DATABASE $DB_NAME;
-\q
-EOF
-echo ""
+echo "Stopping the worker and the API..."
+$COMPOSE stop api postgres_worker
 
-# Restore from backup
-echo -e "${GREEN}[6/7] Restoring database from backup${NC}"
-echo "  This may take a few minutes..."
-PGPASSWORD="$DB_PASSWORD" psql -h "$DB_HOST" -U "$DB_USER" -d "$DB_NAME" < "$BACKUP_FILE"
-echo ""
+on_failure() {
+    echo
+    echo "The restore failed. The worker and the API are left stopped." >&2
+    echo "The database as it was before is in $before; restore it with:" >&2
+    echo "  RESTORE_CONFIRM=$DB_NAME $0 $before" >&2
+}
+before="(none yet)"
+trap on_failure ERR
 
-# Verify restoration
-echo -e "${GREEN}[7/7] Verifying restoration${NC}"
-PROPERTY_COUNT=$(PGPASSWORD="$DB_PASSWORD" psql -h "$DB_HOST" -U "$DB_USER" -d "$DB_NAME" -t -c "SELECT COUNT(*) FROM properties;" | xargs)
-ADDRESS_COUNT=$(PGPASSWORD="$DB_PASSWORD" psql -h "$DB_HOST" -U "$DB_USER" -d "$DB_NAME" -t -c "SELECT COUNT(*) FROM addresses;" | xargs)
-SCHEDULED_TASKS=$(PGPASSWORD="$DB_PASSWORD" psql -h "$DB_HOST" -U "$DB_USER" -d "$DB_NAME" -t -c "SELECT COUNT(*) FROM scheduled_tasks;" | xargs)
+echo "Backing up the database as it is now..."
+BACKUP_KEEP=100000 bash backup_database.sh       # prune nothing, the dump to restore included
+before="$(ls -1t backups/"${DB_NAME}"_*.dump | head -1)"
 
-echo "  ✓ Properties: $PROPERTY_COUNT"
-echo "  ✓ Addresses: $ADDRESS_COUNT"
-echo "  ✓ Scheduled tasks: $SCHEDULED_TASKS"
-echo ""
+echo "Replacing $DB_NAME..."
+runuser -u postgres -- dropdb --force --if-exists "$DB_NAME"
+runuser -u postgres -- createdb "$DB_NAME"
+runuser -u postgres -- pg_restore --exit-on-error --dbname="$DB_NAME" < "$file"
 
-# Start Docker containers
-echo "Starting Docker containers..."
-docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml up -d
+count() {
+    runuser -u postgres -- psql -d "$DB_NAME" -tAc "SELECT count(*) FROM $1"
+}
+echo "Restored: $(count listing_snapshots) snapshots, $(count listings) listings, $(count dwellings) houses;" \
+     "schema revision $(runuser -u postgres -- psql -d "$DB_NAME" -tAc 'SELECT version_num FROM alembic_version')."
 
-echo ""
-echo "Waiting for services to start..."
-sleep 15
+echo "Bringing the schema up to the code's revision..."
+$COMPOSE run --rm --no-deps postgres_worker alembic upgrade head
+trap - ERR
 
-# Check container status
-echo ""
-echo "Container status:"
-docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml ps
+echo "Starting the worker and the API..."
+$COMPOSE start postgres_worker api
 
-echo ""
-echo -e "${GREEN}Recent worker logs:${NC}"
-docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml logs postgres_worker --tail=30 | grep -E "INFO|ERROR|Scheduler|Worker ready" || \
-docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml logs postgres_worker --tail=30
-
-echo ""
-echo "================================================"
-echo -e "${GREEN} ✓ Database Restore Complete!${NC}"
-echo "================================================"
-echo ""
-echo "Summary:"
-echo "  - Database: $DB_NAME"
-echo "  - Properties: $PROPERTY_COUNT"
-echo "  - Addresses: $ADDRESS_COUNT"
-echo "  - Scheduled tasks: $SCHEDULED_TASKS"
-echo "  - Containers: Running"
-echo ""
-echo "Next steps:"
-echo "  1. Watch worker logs:"
-echo "     docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml logs -f postgres_worker"
-echo ""
-echo "  2. Verify scheduled tasks:"
-echo "     PGPASSWORD=\"$DB_PASSWORD\" psql -h localhost -U postgres -d $DB_NAME -c \"SELECT id, name, enabled, next_run_at FROM scheduled_tasks;\""
-echo ""
-echo "  3. Check next scraper run time in the output above"
-echo ""
+echo
+echo "Done. The database before the restore is in $before."
