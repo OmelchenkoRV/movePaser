@@ -333,6 +333,40 @@ class TestPhotoMatchPush:
         assert push.message.startswith("Possible match: 4 of 8 photos match (50%)")
 
 
+class TestFloorplanMatchPush:
+    """FR-7.18: the floorplan score shows in the match push."""
+
+    @staticmethod
+    def push(**kw):
+        from workers.push.content import build_match_push
+        side = lambda i, agent: {"listing_id": i, "agent": agent, "price": 345000, "status": None,  # noqa: E731
+                                 "first_seen": "2026-11-18"}
+        event = dict(
+            listing_id_a="1", listing_id_b="2", confidence="POSSIBLE", match_basis="FLOORPLAN", photo_matches=None,
+            photos_compared=None, floorplan_score=0.9731, street="Heron Way", display_address=None, reason=None,
+            hot=False, house_listings=[{"listing_id": "1", "agent": "Romans", "price": 360000, "status": None,
+                                        "live": True}],
+            listing_a=side("1", "Romans"), listing_b=side("2", "Davis Tate"))
+        event.update(kw)
+        return build_match_push(event)
+
+    def test_names_the_score(self):
+        assert self.push().message.startswith("Possible match: floorplans overlay at 0.97 of 1.00\n")
+
+    def test_names_the_matching_photos_too(self):
+        push = self.push(photo_matches=1, photos_compared=12)
+        assert push.message.startswith("Possible match: floorplans overlay at 0.97 of 1.00; 1 of 12 photos match (8%)")
+
+    def test_another_basis_keeps_its_text_and_adds_the_score(self):
+        push = self.push(confidence="MATCH", match_basis="ADDRESS")
+        assert push.message.startswith(
+            "Matched: same house number, street and postcode; floorplans overlay at 0.97 of 1.00")
+
+    def test_a_photo_match_names_both(self):
+        push = self.push(match_basis="PHOTO_HASH", photo_matches=2, photos_compared=19)
+        assert push.message.startswith("Possible match: floorplans overlay at 0.97 of 1.00; 2 of 19 photos match")
+
+
 class TestAuction:
     """FR-3.8, FR-3.9, AC-40: an auction listing is named wherever it
     appears, and a listing that goes to auction or comes off it says so."""

@@ -43,9 +43,8 @@ import asyncpg
 
 from db.config import DB_CONFIG
 from db.repositories.dwellings import ADDRESS_SOURCES, DwellingRepository, HouseNumbersDiffer, MarkedNeighbours
-from db.repositories.matches import MatchRepository
+from db.repositories.matches import MatchRepository, evidence_text
 from db.repositories.neighbours import neighbours_of_dwellings
-from db.repositories.photos import share_text
 from db.repositories.relations import DUPLICATE_LISTING, POSSIBLE_MATCH, RELISTED, relations_for
 from db.repositories.verdicts import CHANGED, CLEARED, NO_DWELLING, VERDICTS, VerdictRepository
 from db.repositories.watchlist import WatchlistRepository
@@ -125,8 +124,9 @@ async def show(pool, listing_id: str) -> int:
         print("  Matches:")
         for m in matches:
             sign = "=" if m["confidence"] == "MATCH" else "~"
-            photos = f" ({share_text(m['photo_matches'], m.get('photos_compared'))})" if m.get("photo_matches") else ""
-            print(f"    {m['listing_id_a']} {sign} {m['listing_id_b']}   {m['confidence']} by {m['match_basis']}{photos}, "
+            evidence = evidence_text(m)
+            evidence = f" ({evidence})" if evidence else ""
+            print(f"    {m['listing_id_a']} {sign} {m['listing_id_b']}   {m['confidence']} by {m['match_basis']}{evidence}, "
                   f"{m['status']} since {fmt_time(m['updated_at'])}")
     print()
     return 0
@@ -205,8 +205,8 @@ async def possible(pool) -> int:
     print()
     for row in rows:
         basis = row["match_basis"].lower().replace("_", " ")
-        if row["match_basis"] == "PHOTO_HASH" and row.get("photo_matches"):
-            basis += f": {share_text(row['photo_matches'], row.get('photos_compared'))}"
+        if evidence_text(row):
+            basis += f": {evidence_text(row)}"
         print(f"{row['listing_id_a']} ~ {row['listing_id_b']}   by {basis}, found {fmt_time(row['detected_at'])}")
         for listing_id, side in ((row["listing_id_a"], row["a"]), (row["listing_id_b"], row["b"])):
             side = side if isinstance(side, dict) else json.loads(side)

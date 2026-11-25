@@ -160,6 +160,8 @@ Every pair is one row in `listing_matches`. Confirming a pair stores a MANUAL ma
 
 **Floorplans.** Rightmove keeps a listing's floorplans apart from its gallery, in the page data's `floorplans` list. The scraper reads it at every full scrape (`scraper/extractors/floorplans.py`), and the daily freshness audit reads it from the page it already fetches; either queues a `floorplans` task for the plans not stored yet (`floorplans_queued` in the audit summary). The task stores each image in MinIO under `floorplans/<listing_id>/<file name>`, apart from the photos so no photo code reads it, and records it in `listing_floorplans` with the URL it came from (Alembic `034`). Rightmove names the file by its content, so a plan uploaded again is not stored twice. With each plan the task stores the map of its wall lines (`utils/floorplan_walls.py`, Alembic `035`), because plans are compared by their drawing, not their colours or their file: the image is turned to greyscale, cropped to its walls (an agent's logo, a caption or a compass is a separate, smaller shape and is left out), scaled to 128 x 128, and the pixels darker than 90 of 255 are the walls. Room fills are lighter than that, so a coloured plan and a black-and-white one of the same house give the same map. Two maps compare by how well their slightly blurred lines overlay: 1.00 for the same drawing. `manage_photos.py compare` shows it for two listings, and `manage_photos.py floorplan-walls` maps plans stored without one. A plan drawn in lines lighter than 90 maps as empty and matches nothing; that command counts them. `manage_photos.py floorplans` reads the floorplans of listings the audit does not reach, those off the market in the last 90 days or of a watched house, one page every 2 to 4 seconds; removed listings' pages, served with HTTP 410, still list theirs.
 
+**Matching by floorplans.** Agents retake, edit and stage a house's photos, but they reuse the drawing of its plan. After the floorplan task stores a plan, `db/floorplan_matching.py` compares the listing's plans with those of its candidates: the location rule's (same bedrooms and type, pins within about 35 m) and photo matching's (the same street, up to 200 m), and only when both listings have a plan with a wall map. The pair's score is the best overlay of any plan of one with any plan of the other. At or above `floorplan.min_overlay` (0.5 by default; no pair of different houses measured in November 2026 overlaid above 0.38, and plans of one house shared the drawing at 1.00) it is stored as POSSIBLE by FLOORPLAN, with its score in `listing_matches.floorplan_score` and the matching photo pairs tier 1 finds, however few (Alembic `036`). Nothing merges on floorplans yet: a merge also needs a matching photo pair and the rooms checked by tier 2, and a plan alone must wait until identical neighbouring houses drawn by one firm have been measured. A POSSIBLE by LOCATION becomes one by FLOORPLAN; a pair already stored on another basis keeps it and gains the score. The score shows in `manage_dwellings.py show` and `possible` and in the match push. `manage_photos.py floorplan-match` runs it over plans stored before it existed, and `floorplan-report` shows how well the plans of labelled pairs overlay, to set the threshold: pairs in one house, pairs set apart by hand, candidates whose house numbers differ, and those not labelled. It names the houses with a coloured and a black-and-white plan, and the different houses that overlay closely, with their agents.
+
 Relist, duplicate listing and possible match are derived from the dwelling and shown as badges on the email card of a new listing. A house that comes back after a completed sale (Sold STC, Under Offer or Reserved, then off the market at least 45 days later) is not called a relist. A match that involves a watched house, possible or confirmed, is pushed once, with the confirm and reject commands in the message.
 
 **Verdicts.** A verdict belongs to the house, not to one listing (`dwelling_verdicts`, Alembic `023`), and every listing of the house shows it through `v_listing_verdicts`, including a relist once it is matched to the house. The only verdict is REJECT: the daily email leaves the house's listings out, and a new listing that is only a possible match to a rejected house is still shown, with a note naming the rejected listing. A merge keeps the surviving house's verdict, or takes the other's when it has none; a rejected match leaves the verdict with the listing it was given on.
@@ -286,6 +288,8 @@ python manage_photos.py match [--apply]          # photo matching over all hashe
 python manage_photos.py low-share                # photo merges below the share now needed: confirm or reject each
 python manage_photos.py floorplans --dry-run      # listings whose floorplans are not stored yet; without --dry-run, queue them
 python manage_photos.py floorplan-walls          # map the walls of floorplans stored without a map; --all to redo every map
+python manage_photos.py floorplan-report         # how well the plans of labelled pairs overlay, to set floorplan.min_overlay
+python manage_photos.py floorplan-match [--apply]  # floorplan matching over all listings with a wall map (dry run by default)
 ```
 
 At most 20 houses can be watched, and at most 10 can be in a hot window at once (`MAX_WATCHED_HOUSES` and `MAX_HOT_HOUSES` in `db/repositories/watchlist.py`).
@@ -372,6 +376,7 @@ The tunables are settings, changed without a deploy. The ones no single task own
 | `photo.white_canvas_share` | 0.5 | more than 0, at most 1 |
 | `photo.wide_candidate_metres` | 200 | more than 0, at most 1000 |
 | `photo.merge_min_share` | 0.5 | more than 0, at most 1 |
+| `floorplan.min_overlay` | 0.5 | more than 0, at most 1 |
 | `location.latitude_tolerance` | 0.0003 | more than 0, at most 0.005 |
 | `location.longitude_tolerance` | 0.0005 | more than 0, at most 0.01 |
 | `flags.phrases` | the five phrases above | up to 20 phrases of words, stored in lower case; `[]` turns them off |
@@ -411,6 +416,7 @@ movePaser/
 │   ├── seed_test_data.sql           # fixtures for email integration tests
 │   ├── matching.py                  # matcher: new listing vs candidates, merge on MATCH
 │   ├── photo_matching.py            # photo matching after the image task (pHash, tier 1)
+│   ├── floorplan_matching.py        # floorplan matching after the floorplan task: POSSIBLE by FLOORPLAN
 │   ├── app_settings.py              # the cross-cutting settings: keys, rules, code defaults (FR-10.4)
 │   ├── watchlist_commands.py        # watchlist add/rm/hot/interval, shared by the CLI and the API
 │   ├── repositories/                # agents, listings, dwellings (merge/split), matches,
@@ -469,6 +475,8 @@ movePaser/
 │                                    # 033 = listing_matches.status gains 'neighbour'
 │                                    # 034 = listing_floorplans
 │                                    # 035 = listing_floorplans.walls, the wall-line maps
+│                                    # 036 = listing_matches: basis FLOORPLAN and
+│                                    #       floorplan_score
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner

@@ -404,12 +404,41 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
         raise
 
 
+async def _match_floorplans_after_plans(listing_id: str, task_id: Optional[int]) -> Dict[str, Any]:
+    """FR-7.17, FR-7.18: compare the listing's freshly stored floorplans
+    with its candidates' (db/floorplan_matching.py), then run the push
+    step when a match was stored, so a floorplan match with a watched house
+    is pushed now. Never raises: the plans are stored already, and the next
+    floorplan task of either listing compares again."""
+    try:
+        from db.floorplan_matching import match_floorplans
+        pool = await asyncpg.create_pool(**DB_CONFIG, min_size=1, max_size=2)
+        try:
+            found = await match_floorplans(pool, listing_id)
+        finally:
+            await pool.close()
+        stored = [m for m in found if m.stored]
+        result: Dict[str, Any] = {'floorplan_matches': len(stored)}
+        if stored:
+            result['push'] = await _push_after_scrape(task_id)
+        return result
+    except Exception as e:
+        logger.warning(
+            "Floorplan matching failed; the plans are stored and the next floorplan task compares again",
+            extra={"task_id": task_id, "listing_id": listing_id, "error": f"{type(e).__name__}: {e}"},
+            exc_info=True,
+        )
+        return {'error': f"{type(e).__name__}: {e}"}
+
+
 async def floorplans_handler(payload: Dict[str, Any], task_id: Optional[int] = None) -> Dict[str, Any]:
     """FR-7.15: store a listing's floorplans in MinIO and record them in
     listing_floorplans. Payload: listing_id and floorplan_urls. URLs whose
     plan is stored already are skipped, so a task queued twice stores each
     plan once. Raises when none of the new plans could be stored, so the
-    task is retried."""
+    task is retried. When a plan with a wall map was added, the listing's
+    plans are matched against its candidates' (FR-7.17); the result is
+    under 'matching'."""
     from db.repositories.floorplans import new_urls, record
     from workers.floorplan_tasks import download_floorplans
 
@@ -434,6 +463,9 @@ async def floorplans_handler(payload: Dict[str, Any], task_id: Optional[int] = N
     if todo and not rows:
         raise RuntimeError(f"Could not store any of the {len(todo)} floorplans of listing {listing_id}")
 
+    mapped = added and any(walls is not None for _, _, walls in rows)
+    matching = await _match_floorplans_after_plans(listing_id, task_id) if mapped else {'skipped': 'no_new_wall_map'}
+
     if task_id:
         from workers.scheduler import handle_task_completion
         await handle_task_completion(task_id)
@@ -444,6 +476,7 @@ async def floorplans_handler(payload: Dict[str, Any], task_id: Optional[int] = N
         'floorplans_stored': added,
         'floorplans_failed': failed,
         'already_stored': len(urls) - len(todo),
+        'matching': matching,
     }
 
 

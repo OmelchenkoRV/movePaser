@@ -42,6 +42,9 @@ MAP_BYTES = SIZE * SIZE // 8
 WORK_SIDE = 512             # the longer side the crop is worked out at
 JOIN = 2                    # wall lines this many work pixels apart join one shape (doors, windows)
 KEPT_SHARE = 0.25           # a shape this share of the largest one's size, or more, is drawing
+COLOURED = 0.1              # saturation from which a pixel counts as coloured (colour_share)
+COLOUR_PLAN = 0.10          # a plan with this share of coloured pixels or more is in colour
+BLACK_AND_WHITE_PLAN = 0.02     # one below this share is black and white; a logo stays under it
 
 
 def wall_map(data: bytes) -> bytes:
@@ -94,6 +97,28 @@ def overlay(a: bytes, b: bytes) -> float:
     """How well two maps' wall lines overlay: the correlation of the
     blurred maps, from -1 to 1, rounded to 4 places."""
     return round(float((_blurred(a) * _blurred(b)).mean()), 4)
+
+
+def colour_share(data: bytes) -> float:
+    """The share of an image's pixels, laid on white, that are coloured:
+    the room fills of a coloured plan, near 0 for a black-and-white one.
+    For manage_photos.py floorplan-report, which looks for a coloured and
+    a black-and-white plan of one house among the labelled pairs (FR-7.17,
+    AC-42). Measured on a SIZE x SIZE copy; very dark pixels, whose hue is
+    mostly noise, do not count."""
+    with Image.open(io.BytesIO(data)) as image:
+        image.load()
+        small = on_white(image).resize((SIZE, SIZE), Image.LANCZOS)
+    hsv = np.asarray(small.convert("HSV"), dtype=np.float32) / 255
+    return float(((hsv[..., 1] >= COLOURED) & (hsv[..., 2] >= 0.3)).mean())
+
+
+def plan_colours(data: bytes) -> str:
+    """'colour', 'black and white', or 'unclear' between the two."""
+    share = colour_share(data)
+    if share >= COLOUR_PLAN:
+        return "colour"
+    return "black and white" if share < BLACK_AND_WHITE_PLAN else "unclear"
 
 
 def _checked(walls: bytes) -> bytes:
