@@ -2,12 +2,14 @@
 Synthetic floorplans for the wall-map tests (FR-7.16): rooms with dark
 walls and labels, in colour or in black and white, with the variations
 one plan gets from different exports: another size, JPEG, a wider or
-transparent margin, an agent's logo in a corner.
+transparent margin, an agent's logo in a corner. printed_plan() draws a
+larger plan with room names, sizes and a printed total in a real font,
+for the floor area tests (FR-7.19).
 """
 import io
-from typing import Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 Room = Tuple[Tuple[int, int, int, int], Tuple[int, int, int]]
 
@@ -44,3 +46,35 @@ def encoded(image: Image.Image, fmt: str = "PNG", quality: int = 70) -> bytes:
     out = io.BytesIO()
     (image.convert("RGB") if fmt == "JPEG" else image).save(out, format=fmt, quality=quality)
     return out.getvalue()
+
+
+# Four rooms with their sizes as plans print them, metric then imperial:
+# 4.27 x 3.66 + 5.18 x 3.66 + 3.20 x 2.90 + 3.05 x 2.74 = 52.2 sq m, 562 sq ft.
+PRINTED_ROOMS = (
+    ((80, 80, 600, 440), (255, 228, 196), "Kitchen", "4.27m x 3.66m", "(14'0\" x 12'0\")"),
+    ((600, 80, 1120, 440), (204, 229, 255), "Living Room", "5.18m x 3.66m", "(17'0\" x 12'0\")"),
+    ((80, 440, 440, 760), (220, 255, 220), "Bedroom", "3.20m x 2.90m", "(10'6\" x 9'6\")"),
+    ((440, 440, 1120, 760), (255, 240, 200), "Bedroom 2", "3.05m x 2.74m", "(10'0\" x 9'0\")"),
+)
+ROOMS_SQFT = 562
+AC47_TOTAL = "TOTAL FLOOR AREA : 874 sq.ft. (81.2 sq.m.) approx."
+
+
+def printed_plan(total: Optional[str] = AC47_TOTAL, colour: bool = True, sizes: bool = True,
+                 scale: float = 1.0) -> Image.Image:
+    """A plan 1200 x 900 with each room's name and, unless sizes is False,
+    its size; and the total under the drawing, unless total is None."""
+    image = Image.new("RGB", (1200, 900), "white")
+    draw = ImageDraw.Draw(image)
+    font, large = ImageFont.load_default(size=18), ImageFont.load_default(size=24)
+    for (x0, y0, x1, y1), fill, name, metric, imperial in PRINTED_ROOMS:
+        draw.rectangle((x0, y0, x1, y1), fill=fill if colour else "white", outline=(20, 20, 20), width=8)
+        lines = (name, metric, imperial) if sizes else (name,)
+        for i, line in enumerate(lines):
+            draw.text(((x0 + x1) // 2, (y0 + y1) // 2 - 30 + 28 * i), line, fill=(40, 40, 40), font=font,
+                      anchor="mm")
+    if total:
+        draw.text((600, 830), total, fill=(0, 0, 0), font=large, anchor="mm")
+    if scale != 1.0:
+        image = image.resize((round(1200 * scale), round(900 * scale)), Image.LANCZOS)
+    return image

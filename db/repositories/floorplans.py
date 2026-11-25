@@ -1,12 +1,16 @@
 """
-Stored floorplans (FR-7.15, FR-7.16): listing_floorplans, one row per plan
-the floorplan task stored in MinIO, with the URL it came from and the map
-of its wall lines (utils/floorplan_walls.py; NULL until made, and for a
-file that is not an image).
+Stored floorplans (FR-7.15, FR-7.16, FR-7.19): listing_floorplans, one row
+per plan the floorplan task stored in MinIO, with the URL it came from,
+the map of its wall lines (utils/floorplan_walls.py; NULL until made, and
+for a file that is not an image) and the floor area printed on it or
+summed from its rooms (utils/floorplan_area.py; NULL until read, and when
+the plan gives none).
 """
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import asyncpg
+
+from utils.floorplans import StoredPlan
 
 # FR-7.17: two candidates whose plans overlay at least this well are a
 # floorplan match (db/floorplan_matching.py). A setting
@@ -53,16 +57,19 @@ async def new_urls(conn: asyncpg.Connection, listing_id: str, urls: Sequence[str
     return [u for u in urls if u not in stored]
 
 
-async def record(conn: asyncpg.Connection, listing_id: str,
-                 rows: Sequence[Tuple[str, str, Optional[bytes]]]) -> int:
-    """Store (image_key, source_url, walls) rows; a key stored before
-    keeps its row. Returns the rows added."""
+async def record(conn: asyncpg.Connection, listing_id: str, rows: Sequence[Sequence]) -> int:
+    """Store plans: StoredPlan rows, or tuples in its order (image_key,
+    source_url, walls, area_sqft, area_source) that may stop after any
+    field from walls on. A key stored before keeps its row. Returns the
+    rows added."""
     added = 0
-    for key, url, walls in rows:
+    for row in rows:
+        plan = StoredPlan(*row)
         result = await conn.execute(
-            """INSERT INTO listing_floorplans (listing_id, image_key, source_url, walls) VALUES ($1, $2, $3, $4)
+            """INSERT INTO listing_floorplans (listing_id, image_key, source_url, walls, area_sqft, area_source)
+               VALUES ($1, $2, $3, $4, $5, $6)
                ON CONFLICT (listing_id, image_key) DO NOTHING""",
-            listing_id, key, url, walls,
+            listing_id, plan.image_key, plan.source_url, plan.walls, plan.area_sqft, plan.area_source,
         )
         added += result.endswith(" 1")
     return added
@@ -102,6 +109,51 @@ async def set_walls(conn: asyncpg.Connection, listing_id: str, image_key: str, w
         "UPDATE listing_floorplans SET walls = $3 WHERE listing_id = $1 AND image_key = $2",
         listing_id, image_key, walls,
     )
+
+
+async def to_read(conn: asyncpg.Connection, everything: bool = False,
+                  limit: Optional[int] = None) -> List[Tuple[str, str]]:
+    """(listing_id, image_key) of the plans without a floor area, or of
+    every plan (FR-7.19)."""
+    rows = await conn.fetch(
+        """SELECT listing_id, image_key FROM listing_floorplans
+           WHERE $1 OR area_sqft IS NULL
+           ORDER BY listing_id, image_key
+           LIMIT $2""",
+        everything, limit,
+    )
+    return [(r["listing_id"], r["image_key"]) for r in rows]
+
+
+async def set_area(conn: asyncpg.Connection, listing_id: str, image_key: str,
+                   area_sqft: Optional[int], area_source: Optional[str]) -> None:
+    await conn.execute(
+        "UPDATE listing_floorplans SET area_sqft = $3, area_source = $4 WHERE listing_id = $1 AND image_key = $2",
+        listing_id, image_key, area_sqft, area_source,
+    )
+
+
+async def areas_for(conn: asyncpg.Connection,
+                    listing_ids: Sequence[str]) -> Dict[str, List[Tuple[str, Optional[int], Optional[str]]]]:
+    """{listing_id: [(image_key, area_sqft, area_source), ...]} for every
+    stored plan of these listings, read or not, in key order."""
+    rows = await conn.fetch(
+        """SELECT listing_id, image_key, area_sqft, area_source FROM listing_floorplans
+           WHERE listing_id = ANY($1::text[])
+           ORDER BY listing_id, image_key""",
+        list(listing_ids),
+    )
+    result: Dict[str, List[Tuple[str, Optional[int], Optional[str]]]] = {}
+    for r in rows:
+        result.setdefault(r["listing_id"], []).append((r["image_key"], r["area_sqft"], r["area_source"]))
+    return result
+
+
+def area_text(area_sqft: Optional[int], area_source: Optional[str]) -> str:
+    """'874 sq ft printed', '612 sq ft from its rooms', or 'no floor area'."""
+    if area_sqft is None:
+        return "no floor area"
+    return f"{area_sqft:,} sq ft " + ("printed" if area_source == "TOTAL" else "from its rooms")
 
 
 async def with_walls(conn: asyncpg.Connection) -> List[str]:

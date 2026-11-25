@@ -8,6 +8,9 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y \
     gcc \
     postgresql-client \
+    # OCR of the floor area printed on floorplans (FR-7.19)
+    tesseract-ocr \
+    tesseract-ocr-eng \
     # Playwright dependencies
     libnss3 \
     libnspr4 \

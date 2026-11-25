@@ -1,5 +1,5 @@
 """
-Photo Matching CLI (FR-7.2, FR-7.13, FR-7.15 to FR-7.18, phases 7 and 8)
+Photo Matching CLI (FR-7.2, FR-7.13, FR-7.15 to FR-7.19, phases 7 and 8)
 
 Usage:
     python manage_photos.py backfill [--listing ID ...] [--all] [--limit N]
@@ -10,6 +10,7 @@ Usage:
     python manage_photos.py low-share
     python manage_photos.py floorplans [--listing ID ...] [--limit N] [--dry-run]
     python manage_photos.py floorplan-walls [--all] [--limit N]
+    python manage_photos.py floorplan-areas [--all] [--limit N] [--dry-run]
     python manage_photos.py floorplan-match [--listing ID ...] [--apply]
     python manage_photos.py floorplan-report [--top N] [--no-colours]
 
@@ -30,8 +31,9 @@ whitest   the images with the highest white share, and how many images
 compare   two listings' photos side by side: the matching pairs, the share
           of photos they make up, how close the other photos come, what
           was left out, and what photo matching would store for the pair;
-          then how well their floorplans' wall lines overlay (FR-7.16), and
-          what floorplan matching would store (FR-7.17).
+          then the floor area read from each listing's floorplans
+          (FR-7.19), how well their wall lines overlay (FR-7.16), and what
+          floorplan matching would store (FR-7.17).
 report    the share of matched pairs (listing_matches) that photos
           confirm, by confidence and basis.
 low-share photo matches that merged two houses on a share of matching
@@ -58,6 +60,14 @@ match     run photo matching on every listing with hashes, or on the given
           ones. A dry run unless --apply: --apply stores the matches and
           merges the houses. Ends with the candidate pairs and matches by
           distance: pins within 35 m, and 35 to 200 m on the same street.
+floorplan-areas  read the floor area of each stored floorplan that has none
+          (FR-7.19, utils/floorplan_area.py): the total printed on it, or
+          the sum of its rooms. Plans stored before the floorplan task read
+          them, and plans that gave none, are read; --all reads every plan
+          again, after a change to how areas are read. Lists the plans that
+          gave no figure, with what OCR read about an area, and ends with
+          how the printed totals compare with the agents' sizes. --dry-run
+          stores nothing.
 floorplan-match  run floorplan matching (FR-7.17, FR-7.18) on every listing
           with a wall map, or on the given ones: plans stored before the
           floorplan task matched them, or after the setting
@@ -254,13 +264,20 @@ async def compare(pool, listing_a: str, listing_b: str) -> int:
 
 
 async def _compare_floorplans(pool, listing_a: str, listing_b: str) -> None:
-    """FR-7.16: how well each plan of one listing overlays each of the
-    other's, by their wall lines: 1.00 is the same drawing."""
+    """FR-7.19, FR-7.16: the floor area of each listing's plans, and how
+    well each plan of one listing overlays each of the other's, by their
+    wall lines: 1.00 is the same drawing."""
     from db.floorplan_matching import best_overlay
-    from db.repositories.floorplans import walls_for
+    from db.repositories.floorplans import area_text, areas_for, walls_for
     from utils.floorplan_walls import overlay, wall_share
     async with pool.acquire() as conn:
         plans = await walls_for(conn, [listing_a, listing_b])
+        areas = await areas_for(conn, [listing_a, listing_b])
+    if areas:
+        print("  Floor area read from the floorplans: " + "; ".join(
+            f"{x}: " + (", ".join(area_text(sqft, source) for _, sqft, source in areas[x]) if x in areas
+                        else "no floorplan stored")
+            for x in (listing_a, listing_b)))
     mine, theirs = plans.get(listing_a, []), plans.get(listing_b, [])
     if not mine or not theirs:
         lacking = " and ".join(x for x, p in ((listing_a, mine), (listing_b, theirs)) if not p)
@@ -318,6 +335,70 @@ async def floorplan_walls(pool, everything: bool, limit: Optional[int]) -> int:
     print(f"Mapped {mapped} of {len(todo)} floorplans; {unread} could not be read. "
           f"{empty} have no line dark enough to count as a wall, and match nothing.")
     return 0
+
+
+# floorplan-areas: plans with no figure listed, at most.
+UNREAD_SHOWN = 20
+SIZES_AGREE = 0.05
+
+
+async def floorplan_areas(pool, everything: bool, limit: Optional[int], dry_run: bool) -> int:
+    """FR-7.19: read the floor area of stored plans without one, or of
+    every plan, and compare the printed totals with the agents' sizes."""
+    from db.repositories.floorplans import set_area, to_read
+    from utils.floorplan_area import TOTAL, read_area
+    async with pool.acquire() as conn:
+        todo = await to_read(conn, everything, limit)
+    if not todo:
+        print("No stored floorplan is waiting for its floor area.")
+        return 0
+    client, bucket = _minio()
+    counts, totals, shown = Counter(), {}, 0
+    for listing_id, key in todo:
+        try:
+            area = read_area(_read_object(client, bucket, key))
+        except Exception as e:
+            counts["unread"] += 1
+            print(f"  {key}: could not be read ({type(e).__name__}: {e})")
+            continue
+        counts[area.source or "none"] += 1
+        if area.source == TOTAL:
+            totals[listing_id] = max(totals.get(listing_id, 0), area.sqft)
+        if area.sqft is None and shown < UNREAD_SHOWN:
+            shown += 1
+            seen = " / ".join(area.lines[:3]) or "nothing about an area"
+            print(f"  {key}: {area.problem}. OCR read: {seen}")
+        if not dry_run:
+            async with pool.acquire() as conn:
+                await set_area(conn, listing_id, key, area.sqft, area.source)
+    print(f"\nRead {len(todo)} floorplan(s): {counts[TOTAL]} printed a total, {counts['ROOMS']} gave their "
+          f"rooms' sum, {counts['none']} gave no floor area, {counts['unread']} could not be read."
+          + (" Dry run: nothing stored." if dry_run else ""))
+    if totals:
+        await _totals_against_agents(pool, totals)
+    return 0
+
+
+async def _totals_against_agents(pool, totals: Dict[str, int]) -> None:
+    """How the printed totals compare with the sizes the agents give
+    (FR-4.14), the widest gaps first."""
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT listing_id, size, bedrooms FROM v_listing_latest "
+                                "WHERE listing_id = ANY($1::text[])", list(totals))
+    agents = {r["listing_id"]: r for r in rows}
+    gaps = []
+    for listing_id, printed in totals.items():
+        size = agents[listing_id]["size"] if listing_id in agents else None
+        if size:
+            gaps.append((abs(printed - size) / max(printed, size), listing_id, printed, size))
+    close = sum(1 for g in gaps if g[0] <= SIZES_AGREE)
+    print(f"Listings with a printed total: {len(totals)}. With an agent's size too: {len(gaps)}, of which "
+          f"{close} within {SIZES_AGREE:.0%} and {len(gaps) - close} further apart; "
+          f"{len(totals) - len(gaps)} with no agent's size, which the plan now gives.")
+    for gap, listing_id, printed, size in sorted(gaps, reverse=True)[:10]:
+        if gap <= SIZES_AGREE:
+            break
+        print(f"  {listing_id}: plan {printed:,} sq ft, agent {size:,} sq ft ({gap:.0%} apart)")
 
 
 async def floorplan_match(pool, listing_ids: Optional[List[str]], apply: bool) -> int:
@@ -669,6 +750,11 @@ def build_parser() -> argparse.ArgumentParser:
     fw.add_argument("--all", action="store_true", help="make every map again")
     fw.add_argument("--limit", type=int, help="at most this many plans")
 
+    fa = sub.add_parser("floorplan-areas", help="read the floor area of stored floorplans")
+    fa.add_argument("--all", action="store_true", help="read every plan again")
+    fa.add_argument("--limit", type=int, help="at most this many plans")
+    fa.add_argument("--dry-run", action="store_true", help="read the plans, store nothing")
+
     fm = sub.add_parser("floorplan-match", help="run floorplan matching on listings with a wall map")
     fm.add_argument("--listing", action="append", help="only this listing; may be repeated")
     fm.add_argument("--apply", action="store_true", help="store the floorplan matches as POSSIBLE")
@@ -704,6 +790,10 @@ async def run(args) -> int:
             if args.limit is not None and args.limit < 1:
                 raise UsageError("--limit must be at least 1")
             return await floorplan_walls(pool, args.all, args.limit)
+        if args.command == "floorplan-areas":
+            if args.limit is not None and args.limit < 1:
+                raise UsageError("--limit must be at least 1")
+            return await floorplan_areas(pool, args.all, args.limit, args.dry_run)
         if args.command == "floorplan-match":
             return await floorplan_match(pool, listings, args.apply)
         if args.command == "floorplan-report":
