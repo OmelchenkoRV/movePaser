@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
-from db.repositories.photos import share_text
+from db.repositories.matches import evidence_text
 from utils.description_flags import DEFAULT_FLAGS, FlagPhrases
 
 PRIORITY_HOT = 4        # FR-5.6, inside a hot window
@@ -309,6 +309,7 @@ _BASIS_TEXT = {
     "ADDRESS": "same house number, street and postcode",
     "PHOTO_HASH": "matching photos",
     "PHOTO_EMBEDDING": "matching photos",
+    "FLOORPLAN": "matching floorplans",
 }
 
 
@@ -334,8 +335,11 @@ def build_match_push(event: Dict[str, Any]) -> PushMessage:
     title = f"Watchlist: {place_name(event)}, {change}"
 
     basis = _BASIS_TEXT.get(event['match_basis'], event['match_basis'].lower())
-    if event['match_basis'] == "PHOTO_HASH" and event.get("photo_matches"):
-        basis = share_text(event["photo_matches"], event.get("photos_compared"))
+    evidence = evidence_text(event)
+    if event['match_basis'] in ("PHOTO_HASH", "FLOORPLAN") and evidence:
+        basis = evidence
+    elif evidence:
+        basis += f"; {evidence}"
     lines = [
         f"{'Possible match' if possible else 'Matched'}: {basis}",
         f"Other listing: {other.get('agent') or 'agent not known'}, {format_price(other.get('price'))}, "

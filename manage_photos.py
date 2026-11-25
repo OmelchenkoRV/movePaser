@@ -1,5 +1,5 @@
 """
-Photo Matching CLI (FR-7.2, FR-7.13, FR-7.15, FR-7.16, phases 7 and 8)
+Photo Matching CLI (FR-7.2, FR-7.13, FR-7.15 to FR-7.18, phases 7 and 8)
 
 Usage:
     python manage_photos.py backfill [--listing ID ...] [--all] [--limit N]
@@ -10,6 +10,8 @@ Usage:
     python manage_photos.py low-share
     python manage_photos.py floorplans [--listing ID ...] [--limit N] [--dry-run]
     python manage_photos.py floorplan-walls [--all] [--limit N]
+    python manage_photos.py floorplan-match [--listing ID ...] [--apply]
+    python manage_photos.py floorplan-report [--top N] [--no-colours]
 
 backfill  fingerprint the photos already in MinIO: a perceptual hash and
           the share of near-white pixels per image. Every object under
@@ -28,7 +30,8 @@ whitest   the images with the highest white share, and how many images
 compare   two listings' photos side by side: the matching pairs, the share
           of photos they make up, how close the other photos come, what
           was left out, and what photo matching would store for the pair;
-          then how well their floorplans' wall lines overlay (FR-7.16).
+          then how well their floorplans' wall lines overlay (FR-7.16), and
+          what floorplan matching would store (FR-7.17).
 report    the share of matched pairs (listing_matches) that photos
           confirm, by confidence and basis.
 low-share photo matches that merged two houses on a share of matching
@@ -55,6 +58,22 @@ match     run photo matching on every listing with hashes, or on the given
           ones. A dry run unless --apply: --apply stores the matches and
           merges the houses. Ends with the candidate pairs and matches by
           distance: pins within 35 m, and 35 to 200 m on the same street.
+floorplan-match  run floorplan matching (FR-7.17, FR-7.18) on every listing
+          with a wall map, or on the given ones: plans stored before the
+          floorplan task matched them, or after the setting
+          floorplan.min_overlay changed. A dry run unless --apply: --apply
+          stores each floorplan match as POSSIBLE by FLOORPLAN, for review.
+          Nothing merges.
+floorplan-report  how well the plans of labelled pairs overlay, to set the
+          setting floorplan.min_overlay (FR-7.17): pairs known to be one
+          house (in one dwelling), pairs set apart by hand (rejected or
+          neighbours), candidates whose house numbers differ, and the
+          candidates not labelled, which floorplan-match would store at or
+          above the setting. Plans of one house in colour and in black and
+          white are named (AC-42), and different houses that overlay
+          closely are listed with their agents, to measure identical
+          neighbouring houses drawn by one firm (AC-43). --no-colours
+          skips reading the plans from MinIO.
 
 Run inside the worker container on the VPS, where MinIO is reachable:
     dc run --rm --no-deps postgres_worker python manage_photos.py backfill
@@ -237,6 +256,7 @@ async def compare(pool, listing_a: str, listing_b: str) -> int:
 async def _compare_floorplans(pool, listing_a: str, listing_b: str) -> None:
     """FR-7.16: how well each plan of one listing overlays each of the
     other's, by their wall lines: 1.00 is the same drawing."""
+    from db.floorplan_matching import best_overlay
     from db.repositories.floorplans import walls_for
     from utils.floorplan_walls import overlay, wall_share
     async with pool.acquire() as conn:
@@ -251,6 +271,25 @@ async def _compare_floorplans(pool, listing_a: str, listing_b: str) -> None:
         for key_b, walls_b in theirs:
             print(f"    {Path(key_a).name} ({wall_share(walls_a):.0%} walls) ~ "
                   f"{Path(key_b).name} ({wall_share(walls_b):.0%} walls): {overlay(walls_a, walls_b):.2f}")
+    print(f"  {await _floorplan_verdict(pool, listing_a, listing_b, best_overlay(mine, theirs)[0])}")
+
+
+async def _floorplan_verdict(pool, listing_a: str, listing_b: str, score: float) -> str:
+    """FR-7.17, FR-7.18: what floorplan matching would store for a pair."""
+    from db.floorplan_matching import is_candidate
+    from db.matching import blocked
+    from db.repositories.app_settings import load_app_settings
+    settings = await load_app_settings(pool)
+    matches = MatchRepository(pool)
+    a, b = await matches.features(listing_a), await matches.features(listing_b)
+    threshold = settings.min_floorplan_overlay
+    if not is_candidate(a, b, settings):
+        return "Floorplan matching would not compare them: not a candidate (street, bedrooms, type or distance)."
+    if score < threshold:
+        return f"Floorplan matching would store nothing: the best overlay is under {threshold:.2f}."
+    why = {"same_agent": ": one agent has both live",
+           "different_house_numbers": ": the house numbers differ"}.get(blocked(a, b), "")
+    return f"Floorplan matching would store a POSSIBLE by FLOORPLAN for review{why}. Nothing merges on floorplans."
 
 
 async def floorplan_walls(pool, everything: bool, limit: Optional[int]) -> int:
@@ -279,6 +318,147 @@ async def floorplan_walls(pool, everything: bool, limit: Optional[int]) -> int:
     print(f"Mapped {mapped} of {len(todo)} floorplans; {unread} could not be read. "
           f"{empty} have no line dark enough to count as a wall, and match nothing.")
     return 0
+
+
+async def floorplan_match(pool, listing_ids: Optional[List[str]], apply: bool) -> int:
+    """FR-7.17, FR-7.18: floorplan matching on listings with a wall map."""
+    from db.floorplan_matching import match_floorplans
+    from db.repositories.app_settings import load_app_settings
+    from db.repositories.floorplans import overlay_text, with_walls
+    settings = await load_app_settings(pool)
+    if listing_ids is None:
+        async with pool.acquire() as conn:
+            listing_ids = await with_walls(conn)
+    stats, seen = {}, {}
+    for listing_id in listing_ids:
+        for m in await match_floorplans(pool, listing_id, settings, apply=apply, stats=stats):
+            pair = tuple(sorted((m.listing_id, m.other_listing_id)))
+            if pair in seen:
+                continue
+            seen[pair] = m
+            photos = share_text(m.photo_matches, m.photos_compared) if m.photo_matches else "no matching photo"
+            note = f" ({m.reason})" if m.reason else ""
+            if not apply:
+                done = ""
+            elif m.stored:
+                done = f", stored: {m.confidence} by {m.basis}"
+            else:
+                done = ", left alone: set apart by hand"
+            print(f"  {pair[0]} ~ {pair[1]}: {overlay_text(m.score)}; {photos} -> POSSIBLE{note}{done}")
+    scores = stats.get("scores", {})
+    print(f"\n{len(listing_ids)} listing(s) compared: {len(scores)} candidate pair(s) with plans on both sides, "
+          f"{len(seen)} overlaying at {settings.min_floorplan_overlay:.2f} or more."
+          + ("" if apply else " Dry run: nothing stored; add --apply to store them as POSSIBLE for review."))
+    return 0
+
+
+# floorplan-report: the overlays it counts pairs from.
+REPORT_STEPS = (0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
+
+
+async def _plan_colours(pairs: Dict, wanted: bool) -> Dict[Tuple[str, str], Tuple[str, str]]:
+    """{pair: (colours of one plan, of the other)} for the plans that
+    overlay best, read from MinIO; empty when not wanted."""
+    from utils.floorplan_walls import plan_colours
+    if not wanted or not pairs:
+        return {}
+    client, bucket = _minio()
+    colours, cache = {}, {}
+    for pair, scored in pairs.items():
+        try:
+            for key in scored.plans.values():
+                if key not in cache:
+                    cache[key] = plan_colours(_read_object(client, bucket, key))
+            colours[pair] = tuple(cache[scored.plans[x]] for x in pair)
+        except Exception as e:
+            print(f"  {pair[0]} ~ {pair[1]}: a plan could not be read ({type(e).__name__})")
+    return colours
+
+
+async def floorplan_report(pool, top: int, colours_wanted: bool) -> int:
+    """FR-7.17: the overlays of labelled pairs, to set floorplan.min_overlay."""
+    from db.floorplan_matching import Scored, best_overlay, match_floorplans
+    from db.repositories.app_settings import load_app_settings
+    from db.repositories.floorplans import marked_apart, same_house_pairs, walls_for, with_walls
+    settings = await load_app_settings(pool)
+    threshold = settings.min_floorplan_overlay
+    async with pool.acquire() as conn:
+        targets = await with_walls(conn)
+        same, apart = await same_house_pairs(conn), await marked_apart(conn)
+        plans = await walls_for(conn, {x for pair in [*same, *apart] for x in pair})
+    if not targets:
+        print("No floorplan has a wall map yet: run floorplans, then floorplan-walls.")
+        return 0
+    stats = {}
+    for listing_id in targets:
+        await match_floorplans(pool, listing_id, settings, apply=False, stats=stats)
+    scores = stats.get("scores", {})
+
+    def scored(pairs) -> Dict[Tuple[str, str], Scored]:
+        result = {}
+        for a, b in pairs:
+            best = best_overlay(plans.get(a, []), plans.get(b, []))
+            if best is not None:
+                result[(a, b)] = Scored(best[0], {a: best[1], b: best[2]})
+        return result
+
+    one_house, set_apart = scored(same), scored(apart)
+    numbers_differ = {p: s for p, s in scores.items() if s.reason == "different_house_numbers" and p not in apart}
+    unlabelled = {p: s for p, s in scores.items() if p not in apart and p not in numbers_differ}
+    groups = (("One house (one dwelling)", one_house), ("Set apart by hand", set_apart),
+              ("Candidates, numbers differ", numbers_differ), ("Candidates, not labelled", unlabelled))
+
+    print(f"\nBest overlay of each pair's floorplans, {len(targets)} listing(s) with a wall map "
+          "(1.00 is the same drawing):\n")
+    print(f"{'Pairs':<28} {'count':>5} " + " ".join(f"{'>=' + format(x, '.1f'):>6}" for x in REPORT_STEPS)
+          + f" {'median':>7}")
+    for label, pairs in groups:
+        values = sorted(s.score for s in pairs.values())
+        median = f"{values[len(values) // 2]:.2f}" if values else "-"
+        print(f"{label:<28} {len(values):>5} " + " ".join(f"{sum(v >= x for v in values):>6}" for x in REPORT_STEPS)
+              + f" {median:>7}")
+
+    agents = await _agents(pool, {x for pairs in (set_apart, numbers_differ) for pair in pairs for x in pair})
+    colours = await _plan_colours(one_house, colours_wanted)
+    mixed = {p: c for p, c in colours.items() if set(c) == {"colour", "black and white"}}
+
+    def line(pair, s: Scored, extra: str = "") -> str:
+        names = " ~ ".join(Path(s.plans[x]).name for x in pair)
+        return f"  {pair[0]} ~ {pair[1]}: {s.score:.2f}  ({names}){extra}"
+
+    print(f"\nOne house, in colour and in black and white (AC-42): {len(mixed)} pair(s)"
+          + ("" if colours_wanted else "; not checked (--no-colours)"))
+    for pair in sorted(mixed, key=lambda p: one_house[p].score)[:top]:
+        print(line(pair, one_house[pair], f"  {colours[pair][0]} ~ {colours[pair][1]}"))
+    low = sorted((p for p, s in one_house.items() if s.score < threshold), key=lambda p: one_house[p].score)
+    print(f"\nOne house, overlaying under {threshold:.2f}, which floorplan matching would miss: {len(low)}")
+    for pair in low[:top]:
+        extra = f"  {colours[pair][0]} ~ {colours[pair][1]}" if pair in colours else ""
+        print(line(pair, one_house[pair], extra))
+    different = {**set_apart, **numbers_differ}
+    close = sorted((p for p, s in different.items() if s.score >= REPORT_STEPS[0]),
+                   key=lambda p: -different[p].score)
+    print(f"\nDifferent houses, overlaying at {REPORT_STEPS[0]:.2f} or more (AC-43: identical neighbours, "
+          f"one firm's drawing): {len(close)}")
+    for pair in close[:top]:
+        how = apart.get(pair, "numbers differ")
+        firms = " / ".join(agents.get(x) or "agent not known" for x in pair)
+        print(line(pair, different[pair], f"  {how}; {firms}"))
+    found = sorted((p for p, s in unlabelled.items() if s.score >= threshold), key=lambda p: -unlabelled[p].score)
+    print(f"\nCandidates not labelled, at {threshold:.2f} or more, which floorplan-match would store: {len(found)}")
+    for pair in found[:top]:
+        print(line(pair, unlabelled[pair], f"  ({unlabelled[pair].reason})" if unlabelled[pair].reason else ""))
+    print(f"\nThe setting floorplan.min_overlay is {threshold:.2f}. Look at a pair with: compare <id> <id>.\n")
+    return 0
+
+
+async def _agents(pool, listing_ids) -> Dict[str, Optional[str]]:
+    """{listing: its agent's name}."""
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT l.listing_id, ag.name FROM listings l LEFT JOIN agents ag ON ag.id = l.agent_id
+               WHERE l.listing_id = ANY($1::text[])""", list(listing_ids))
+    return {r["listing_id"]: r["name"] for r in rows}
 
 
 def held_back_text(c) -> str:
@@ -489,6 +669,14 @@ def build_parser() -> argparse.ArgumentParser:
     fw.add_argument("--all", action="store_true", help="make every map again")
     fw.add_argument("--limit", type=int, help="at most this many plans")
 
+    fm = sub.add_parser("floorplan-match", help="run floorplan matching on listings with a wall map")
+    fm.add_argument("--listing", action="append", help="only this listing; may be repeated")
+    fm.add_argument("--apply", action="store_true", help="store the floorplan matches as POSSIBLE")
+
+    fr = sub.add_parser("floorplan-report", help="how well the plans of labelled pairs overlay")
+    fr.add_argument("--top", type=int, default=15, help="pairs listed in each section")
+    fr.add_argument("--no-colours", action="store_true", help="do not read the plans to tell colour from b/w")
+
     f = sub.add_parser("floorplans", help="read the floorplans of listings scraped before they were read")
     f.add_argument("--listing", action="append", help="only this listing; may be repeated")
     f.add_argument("--limit", type=int, help="at most this many listings")
@@ -516,6 +704,12 @@ async def run(args) -> int:
             if args.limit is not None and args.limit < 1:
                 raise UsageError("--limit must be at least 1")
             return await floorplan_walls(pool, args.all, args.limit)
+        if args.command == "floorplan-match":
+            return await floorplan_match(pool, listings, args.apply)
+        if args.command == "floorplan-report":
+            if args.top < 1:
+                raise UsageError("--top must be at least 1")
+            return await floorplan_report(pool, args.top, not args.no_colours)
         if args.command == "floorplans":
             if args.limit is not None and args.limit < 1:
                 raise UsageError("--limit must be at least 1")

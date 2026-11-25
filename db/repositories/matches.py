@@ -4,11 +4,13 @@ listing_matches: one row per matched pair of listings, kept as evidence
 
 A row holds the pair in ID order (listing_id_a < listing_id_b), its
 confidence (MATCH or POSSIBLE), what it rests on (LOCATION, ADDRESS,
-PHOTO_HASH or MANUAL), the number of matching photo pairs when photos
-were the basis, and whether it is active or was rejected by hand. Later
-evidence updates the same row: it can raise a POSSIBLE to a MATCH but
-never lowers a MATCH, a confirmation by hand keeps its MANUAL basis, and
-a rejected pair stays rejected until it is confirmed by hand.
+PHOTO_HASH, FLOORPLAN or MANUAL), the number of matching photo pairs when
+photos were compared, the overlay of the two listings' floorplans when
+they were compared, and whether it is active or was rejected by hand.
+Later evidence updates the same row: it can raise a POSSIBLE to a MATCH
+but never lowers a MATCH, a confirmation by hand keeps its MANUAL basis,
+a floorplan match is not replaced by a location match, and a rejected
+pair stays rejected until it is confirmed by hand.
 
 The features the matcher compares come from each listing's latest
 snapshot: bedrooms, property type, coordinates, size, and the street
@@ -19,6 +21,9 @@ from decimal import Decimal
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import asyncpg
+
+from db.repositories.floorplans import overlay_text
+from db.repositories.photos import share_text
 
 logger = logging.getLogger(__name__)
 
@@ -113,10 +118,11 @@ WIDE_CANDIDATES_SQL = _FEATURES_SQL + """
 """ + _CANDIDATE_FILTER.format(days="$10", watched="$11")
 
 # Insert a pair, or update it with new evidence. A MATCH is never lowered
-# to POSSIBLE, a MANUAL basis is kept, and a pair rejected or marked as
-# neighbours by hand is left alone: then no row comes back. $5 is the number of matching photo pairs and $6
-# the photos compared on the smaller side, both NULL when photos were not
-# compared.
+# to POSSIBLE, a MANUAL basis is kept, a POSSIBLE by FLOORPLAN stays one
+# when the location rule finds the pair again, and a pair rejected or
+# marked as neighbours by hand is left alone: then no row comes back. $5
+# is the number of matching photo pairs and $6 the photos compared on the
+# smaller side, both NULL when photos were not compared.
 _RECORD_SQL = """
     INSERT INTO listing_matches (listing_id_a, listing_id_b, confidence, match_basis, photo_matches,
                                  photos_compared)
@@ -126,6 +132,8 @@ _RECORD_SQL = """
                                 ELSE EXCLUDED.confidence END,
            match_basis   = CASE WHEN listing_matches.match_basis = 'MANUAL'
                                   OR (listing_matches.confidence = 'MATCH' AND EXCLUDED.confidence <> 'MATCH')
+                                  OR (listing_matches.match_basis = 'FLOORPLAN' AND EXCLUDED.match_basis = 'LOCATION'
+                                      AND EXCLUDED.confidence = 'POSSIBLE')
                                 THEN listing_matches.match_basis ELSE EXCLUDED.match_basis END,
            photo_matches = COALESCE(EXCLUDED.photo_matches, listing_matches.photo_matches),
            photos_compared = CASE WHEN EXCLUDED.photo_matches IS NULL THEN listing_matches.photos_compared
@@ -136,11 +144,36 @@ _RECORD_SQL = """
     RETURNING confidence, match_basis, status, photo_matches, photos_compared, (xmax = 0) AS inserted
 """
 
+# FR-7.18: a floorplan match, stored as POSSIBLE with basis FLOORPLAN and
+# its score ($5). On a pair stored before, the confidence stays, a
+# POSSIBLE by LOCATION becomes one by FLOORPLAN, any other basis stays,
+# and the score is updated; updated_at stays, so the pair is not pushed
+# again. A pair rejected or marked as neighbours by hand is left alone:
+# then no row comes back. $3 and $4 as in _RECORD_SQL: the matching
+# photo pairs, however few, and the photos compared, both NULL when no
+# photo matches.
+_FLOORPLAN_RECORD_SQL = """
+    INSERT INTO listing_matches (listing_id_a, listing_id_b, confidence, match_basis, photo_matches,
+                                 photos_compared, floorplan_score)
+    VALUES ($1, $2, 'POSSIBLE', 'FLOORPLAN', $3, $4, $5)
+    ON CONFLICT (listing_id_a, listing_id_b) DO UPDATE
+       SET match_basis     = CASE WHEN listing_matches.match_basis = 'LOCATION'
+                                   AND listing_matches.confidence = 'POSSIBLE'
+                                  THEN 'FLOORPLAN' ELSE listing_matches.match_basis END,
+           photo_matches   = COALESCE(EXCLUDED.photo_matches, listing_matches.photo_matches),
+           photos_compared = CASE WHEN EXCLUDED.photo_matches IS NULL THEN listing_matches.photos_compared
+                                  ELSE EXCLUDED.photos_compared END,
+           floorplan_score = EXCLUDED.floorplan_score
+     WHERE listing_matches.status = 'active'
+    RETURNING confidence, match_basis, status, photo_matches, photos_compared, floorplan_score,
+              (xmax = 0) AS inserted
+"""
+
 # Pairs with what a person needs to judge them, newest first; {where}
 # picks them.
 _PAIRS_SQL = """
     SELECT m.listing_id_a, m.listing_id_b, m.match_basis, m.detected_at, m.photo_matches,
-           m.photos_compared, a_side.summary AS a, b_side.summary AS b
+           m.photos_compared, m.floorplan_score, a_side.summary AS a, b_side.summary AS b
     FROM listing_matches m
     CROSS JOIN LATERAL (
         SELECT jsonb_build_object(
@@ -178,6 +211,18 @@ POSSIBLE_MATCHES_SQL = _PAIRS_SQL.format(where="m.status = 'active' AND m.confid
 LOW_SHARE_MERGES_SQL = _PAIRS_SQL.format(where="""
         m.status = 'active' AND m.confidence = 'MATCH' AND m.match_basis = 'PHOTO_HASH'
         AND (COALESCE(m.photos_compared, 0) = 0 OR m.photo_matches::numeric / m.photos_compared < $1)""")
+
+
+def evidence_text(row: Dict) -> str:
+    """What was measured for a stored pair, for a person: how well the
+    floorplans overlay and how many photos match, as far as each was
+    compared. Empty when neither was."""
+    parts = []
+    if row.get("floorplan_score") is not None:
+        parts.append(overlay_text(row["floorplan_score"]))
+    if row.get("photo_matches"):
+        parts.append(share_text(row["photo_matches"], row.get("photos_compared")))
+    return "; ".join(parts)
 
 
 def ordered_pair(listing_a: str, listing_b: str) -> Tuple[str, str]:
@@ -243,6 +288,16 @@ class MatchRepository:
         a, b = ordered_pair(listing_a, listing_b)
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(_RECORD_SQL, a, b, confidence, basis, photo_matches, photos_compared)
+        return dict(row) if row else None
+
+    async def record_floorplan(self, listing_a: str, listing_b: str, score: float,
+                               photo_matches: Optional[int] = None,
+                               photos_compared: Optional[int] = None) -> Optional[Dict]:
+        """Store a floorplan match (_FLOORPLAN_RECORD_SQL). None when the
+        pair was rejected or marked as neighbours by hand."""
+        a, b = ordered_pair(listing_a, listing_b)
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(_FLOORPLAN_RECORD_SQL, a, b, photo_matches, photos_compared, score)
         return dict(row) if row else None
 
     async def get(self, listing_a: str, listing_b: str) -> Optional[Dict]:

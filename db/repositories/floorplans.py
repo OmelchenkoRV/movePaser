@@ -8,6 +8,18 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import asyncpg
 
+# FR-7.17: two candidates whose plans overlay at least this well are a
+# floorplan match (db/floorplan_matching.py). A setting
+# (floorplan.min_overlay, db/app_settings.py); this is its default. On 24
+# November 2026 no pair of different houses overlaid above 0.38 on wall
+# lines, and plans of one house shared the drawing at 1.00.
+MIN_OVERLAY = 0.5
+
+
+def overlay_text(score: float) -> str:
+    """'floorplans overlay at 0.97 of 1.00': 1.00 is the same drawing."""
+    return f"floorplans overlay at {score:.2f} of 1.00"
+
 # FR-7.15: listings whose floorplans the backfill reads, as photo matching
 # would compare them (FR-4.2, FR-7.7): live, off the market for at most 90
 # days, or of a watched house, and with no floorplan stored yet. $1 limits
@@ -90,6 +102,45 @@ async def set_walls(conn: asyncpg.Connection, listing_id: str, image_key: str, w
         "UPDATE listing_floorplans SET walls = $3 WHERE listing_id = $1 AND image_key = $2",
         listing_id, image_key, walls,
     )
+
+
+async def with_walls(conn: asyncpg.Connection) -> List[str]:
+    """The listings with at least one plan that has a wall map."""
+    rows = await conn.fetch(
+        "SELECT DISTINCT listing_id FROM listing_floorplans WHERE walls IS NOT NULL ORDER BY listing_id")
+    return [r["listing_id"] for r in rows]
+
+
+# FR-7.17: pairs of listings known to be one house, because they are in
+# one dwelling, with a wall map on both sides; for the threshold.
+SAME_HOUSE_PAIRS_SQL = """
+    SELECT a.listing_id AS listing_id_a, b.listing_id AS listing_id_b
+    FROM listings a
+    JOIN listings b ON b.dwelling_id = a.dwelling_id AND b.listing_id > a.listing_id
+    WHERE EXISTS (SELECT 1 FROM listing_floorplans f WHERE f.listing_id = a.listing_id AND f.walls IS NOT NULL)
+      AND EXISTS (SELECT 1 FROM listing_floorplans f WHERE f.listing_id = b.listing_id AND f.walls IS NOT NULL)
+    ORDER BY 1, 2
+"""
+
+# Pairs rejected or marked as neighbours by hand: different houses, with a
+# wall map on both sides.
+MARKED_APART_SQL = """
+    SELECT m.listing_id_a, m.listing_id_b, m.status
+    FROM listing_matches m
+    WHERE m.status <> 'active'
+      AND EXISTS (SELECT 1 FROM listing_floorplans f WHERE f.listing_id = m.listing_id_a AND f.walls IS NOT NULL)
+      AND EXISTS (SELECT 1 FROM listing_floorplans f WHERE f.listing_id = m.listing_id_b AND f.walls IS NOT NULL)
+    ORDER BY 1, 2
+"""
+
+
+async def same_house_pairs(conn: asyncpg.Connection) -> List[Tuple[str, str]]:
+    return [(r["listing_id_a"], r["listing_id_b"]) for r in await conn.fetch(SAME_HOUSE_PAIRS_SQL)]
+
+
+async def marked_apart(conn: asyncpg.Connection) -> Dict[Tuple[str, str], str]:
+    """{(listing, listing): 'rejected' or 'neighbour'}, the pair in ID order."""
+    return {(r["listing_id_a"], r["listing_id_b"]): r["status"] for r in await conn.fetch(MARKED_APART_SQL)}
 
 
 async def to_backfill(conn: asyncpg.Connection, limit: Optional[int] = None) -> List[str]:

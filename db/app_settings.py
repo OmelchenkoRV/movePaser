@@ -8,6 +8,7 @@ owns, stored in app_settings (Alembic 031) when changed.
     photo.white_canvas_share       white share from which an image is left out (FR-7.13)
     photo.wide_candidate_metres    pin distance of a photo candidate on the same street (FR-7.7)
     photo.merge_min_share          share of matching photos a merge needs; below it, review (FR-7.6)
+    floorplan.min_overlay          wall-line overlay of two plans that is a floorplan match (FR-7.17)
     location.latitude_tolerance    degrees of latitude of a location match (FR-4.3)
     location.longitude_tolerance   degrees of longitude of a location match (FR-4.3)
     flags.phrases                  the flag phrases of a description (FR-3.5)
@@ -21,8 +22,8 @@ value before it writes one too (parse()).
 
 A run reads the table when it starts (db/repositories/app_settings.py),
 so a change takes effect at the next run, with no restart: the scrape
-when it connects, each image task's photo matching, each push step, each
-email run.
+when it connects, each image task's photo matching, each floorplan
+task's floorplan matching, each push step, each email run.
 
 Secrets and connection settings stay in the environment. The settings of
 one task stay in its task_payload in scheduled_tasks: the watchlist
@@ -33,6 +34,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
+from db.repositories.floorplans import MIN_OVERLAY
 from db.repositories.matches import LATITUDE_TOLERANCE, LONGITUDE_TOLERANCE
 from db.repositories.photos import (
     FREQUENT_HASH_DWELLINGS, MAX_HASH_DISTANCE, MERGE_MIN_SHARE, MIN_PHOTO_PAIRS, WHITE_CANVAS_SHARE,
@@ -53,6 +55,7 @@ class AppSettings:
     white_canvas_share: float = WHITE_CANVAS_SHARE
     wide_candidate_metres: float = WIDE_CANDIDATE_METRES
     merge_min_share: float = MERGE_MIN_SHARE
+    min_floorplan_overlay: float = MIN_OVERLAY
     latitude_tolerance: float = LATITUDE_TOLERANCE
     longitude_tolerance: float = LONGITUDE_TOLERANCE
     flag_phrases: FlagPhrases = DEFAULT_FLAGS
@@ -141,6 +144,10 @@ SETTINGS: Dict[str, Setting] = {s.key: s for s in (
     Setting("photo.merge_min_share", "merge_min_share",
             "Share of matching photos, of those compared on the smaller side, that a photo match needs to "
             "merge two houses on its own. Below it the pair is stored as POSSIBLE for review (FR-7.6).",
+            above(0, 1)),
+    Setting("floorplan.min_overlay", "min_floorplan_overlay",
+            "How well the wall lines of two candidates' floorplans must overlay, 1 being the same drawing, "
+            "for a floorplan match. A floorplan match is stored as POSSIBLE for review (FR-7.17, FR-7.18).",
             above(0, 1)),
     Setting("location.latitude_tolerance", "latitude_tolerance",
             "Degrees of latitude within which two pins count as one position for a location "

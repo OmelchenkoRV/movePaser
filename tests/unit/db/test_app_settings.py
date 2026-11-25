@@ -12,6 +12,7 @@ import pytest
 from db import app_settings as settings
 from db.app_settings import SETTINGS, AppSettings, as_json, parse, resolve
 from db.photo_matching import PhotoSettings
+from db.repositories.floorplans import MIN_OVERLAY
 from db.repositories.matches import LATITUDE_TOLERANCE, LONGITUDE_TOLERANCE
 from db.repositories.photos import WHITE_CANVAS_SHARE
 from utils.description_flags import FLAG_PHRASES, FlagPhrases
@@ -30,6 +31,7 @@ def test_the_defaults_are_the_code_s():
     assert SETTINGS["location.longitude_tolerance"].default == LONGITUDE_TOLERANCE
     assert SETTINGS["flags.phrases"].default == FlagPhrases(FLAG_PHRASES)
     assert SETTINGS["push.look_back_days"].default == 7
+    assert SETTINGS["floorplan.min_overlay"].default == MIN_OVERLAY == 0.5
     assert PhotoSettings.from_app(AppSettings()) == PhotoSettings()
 
 
@@ -52,6 +54,8 @@ def test_each_default_passes_its_own_rule(key):
     ("location.latitude_tolerance", 0.0004, 0.0004),
     ("location.longitude_tolerance", 0.0006, 0.0006),
     ("push.look_back_days", 10, 10),
+    ("floorplan.min_overlay", 0.7, 0.7),
+    ("floorplan.min_overlay", 1, 1),
     ("flags.phrases", [" Sold  At Auction ", "Chain-Free", "buyer's premium"],
      ["sold at auction", "chain-free", "buyer's premium"]),
     ("flags.phrases", [], []),                           # turns the phrases off
@@ -77,6 +81,8 @@ def test_a_value_the_rule_takes_is_stored_as_it_reads_it(key, value, stored):
     ("location.longitude_tolerance", 0, "more than 0"),
     ("push.look_back_days", 0, "from 1 to 30"),
     ("push.look_back_days", 31, "from 1 to 30"),
+    ("floorplan.min_overlay", 0, "more than 0 and at most 1"),
+    ("floorplan.min_overlay", 1.2, "more than 0 and at most 1"),
     ("flags.phrases", "auction", "a list"),
     ("flags.phrases", ["auction", "Auction"], "twice"),
     ("flags.phrases", ["auction!"], "not a phrase"),

@@ -7,7 +7,7 @@ plans of different houses overlay far less. The plans are synthetic
 import pytest
 
 from tests.fixtures.floorplans import HOUSE_B, encoded, plan
-from utils.floorplan_walls import MAP_BYTES, overlay, wall_map, wall_share
+from utils.floorplan_walls import MAP_BYTES, overlay, plan_colours, wall_map, wall_share
 
 pytestmark = pytest.mark.unit
 
@@ -61,3 +61,17 @@ def test_not_an_image_raises():
 def test_only_maps_of_the_right_size_compare(bad):
     with pytest.raises(ValueError):
         overlay(ORIGINAL, bad)
+
+
+# ---------------------------------------------------------------------------
+# Colour or black and white (floorplan-report, AC-42)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("image, expected", [
+    (plan(), "colour"),
+    (plan(colour=False), "black and white"),
+    (plan(colour=False, logo=True), "black and white"),     # a logo alone is not colour
+    (plan(transparent=True, colour=False), "black and white"),
+])
+def test_tells_a_coloured_plan_from_a_black_and_white_one(image, expected):
+    assert plan_colours(encoded(image, "JPEG")) == expected
