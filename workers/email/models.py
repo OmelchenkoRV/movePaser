@@ -103,6 +103,11 @@ class PropertySnapshot:
     # it may be the same house as.
     rejected_matches: List[str] = field(default_factory=list)
 
+    # FR-4.13: houses marked by hand as neighbours of the listing's house,
+    # each with dwelling_id and listings (listing_id, agent, price, status,
+    # live, is_auction), shown as comparables.
+    neighbours: List[Dict[str, Any]] = field(default_factory=list)
+
     # FR-8.13: the verdict on the listing's house, if any. A REJECT card
     # is left out of the email, so only other verdicts reach a card.
     verdict: Optional[str] = None

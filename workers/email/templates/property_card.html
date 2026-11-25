@@ -169,6 +169,17 @@
                 {% endfor %}
             </p>
             {% endif %}
+            {# FR-4.13: a house marked by hand as a neighbour, as a comparable:
+               its listings with their last price, even off the market. #}
+            {% if snapshot.neighbours %}
+            <p style="margin: 8px 0; font-size: 13px; line-height: 1.6;">
+                <strong>Neighbour{{ 's' if snapshot.neighbours|length > 1 }}:</strong><br>
+                {% for house in snapshot.neighbours %}{% for other in house.listings %}
+                <a href="https://www.rightmove.co.uk/properties/{{ other.listing_id }}" style="color: #0066cc;">{{ other.agent or 'Agent not recorded' }}</a>:
+                {{ other.price|format_price }}, {% if (other.status or '')|upper == 'OFF THE MARKET' %}off the market{% else %}{{ other.status or 'available' }}{% if other.is_auction %}, auction{% endif %}{% endif %}<br>
+                {% endfor %}{% endfor %}
+            </p>
+            {% endif %}
             {# FR-6.3: a possible match to a house rejected by hand. #}
             {% if snapshot.rejected_matches %}
             <p style="margin: 8px 0; font-size: 13px; line-height: 1.6;">

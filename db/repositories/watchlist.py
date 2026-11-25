@@ -13,6 +13,8 @@ from typing import Dict, List, Optional
 
 import asyncpg
 
+from db.repositories.neighbours import neighbours_of_dwellings
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_CHECK_EVERY = timedelta(hours=8)        # FR-1.3
@@ -497,17 +499,18 @@ class WatchlistRepository:
 
     async def new_match_events(self, within_days: int) -> List[Dict]:
         """Matches involving a watched house still to be pushed (FR-5.8),
-        once per event key even when both houses are watched."""
+        once per event key even when both houses are watched. Each event
+        carries the watched house's neighbours (FR-4.13)."""
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(NEW_MATCH_EVENTS_SQL, within_days)
-        return _match_events(rows)
+            return await _with_neighbours(conn, _match_events(rows))
 
     async def match_events(self, event_keys: List[str]) -> List[Dict]:
         if not event_keys:
             return []
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(MATCH_EVENTS_BY_KEY_SQL, list(event_keys))
-        return _match_events(rows)
+            return await _with_neighbours(conn, _match_events(rows))
 
     async def full_scrape_due(self, now: datetime, every: timedelta = FULL_SCRAPE_EVERY) -> List[str]:
         """FR-2.14: live listings of watched houses not fully scraped
@@ -594,6 +597,15 @@ def _event(row) -> Dict:
     event = dict(row)
     event["house_listings"] = _jsonb(event.get("house_listings")) or []
     return event
+
+
+async def _with_neighbours(conn, events: List[Dict]) -> List[Dict]:
+    """FR-4.13: give each match event its watched house's neighbours."""
+    if events:
+        found = await neighbours_of_dwellings(conn, sorted({e["dwelling_id"] for e in events}))
+        for event in events:
+            event["neighbours"] = found.get(event["dwelling_id"], [])
+    return events
 
 
 def _match_events(rows) -> List[Dict]:

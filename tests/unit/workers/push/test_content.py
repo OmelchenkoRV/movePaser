@@ -191,7 +191,7 @@ class TestMatchPush:
             "Listings of the house:",
             "- Romans, Reading: £345,000, available",
             "Lowest live price: £345,000 (Romans, Reading)",
-            "Same house? manage_dwellings.py confirm 100 200, or reject 100 200",
+            "Same house? manage_dwellings.py confirm 100 200, reject 100 200, or neighbours 100 200",
         ]
         assert "14" not in push.title
 
@@ -204,6 +204,39 @@ class TestMatchPush:
         assert push.message.startswith("Matched: same house number, street and postcode")
         assert "confirm" not in push.message
         assert push.priority == PRIORITY_HOT
+
+    # FR-4.13: the watched house's neighbours, as comparables.
+
+    NEIGHBOUR = {"dwelling_id": 7, "listings": [
+        listing("300", "Haslams, Reading", 340000, "SOLD STC"),
+        listing("301", "Romans, Reading", 330000, "OFF THE MARKET"),
+    ]}
+
+    def test_fr413_the_neighbour_with_its_price_and_status(self):
+        from workers.push.content import build_match_push
+        push = build_match_push({**self.match_event(), "neighbours": [self.NEIGHBOUR]})
+
+        lines = push.message.splitlines()
+        at = lines.index("Neighbour, as a comparable:")
+        assert lines[at - 1].startswith("Lowest live price:")
+        assert lines[at + 1:at + 3] == [
+            "- Haslams, Reading: £340,000, Sold STC",
+            "- Romans, Reading: £330,000, off the market",       # its last price, as a comparable
+        ]
+        assert lines[-1].startswith("Same house?")
+        assert "marked as a neighbour" not in push.message
+
+    def test_fr413_a_match_to_the_neighbour_says_so(self):
+        from workers.push.content import build_match_push
+        event = self.match_event()
+        event["listing_b"] = {**event["listing_b"], "dwelling_id": 7}
+        push = build_match_push({**event, "neighbours": [self.NEIGHBOUR]})
+
+        assert "The other listing is of a house marked as a neighbour." in push.message.splitlines()
+
+    def test_no_neighbours_no_lines(self):
+        from workers.push.content import build_match_push
+        assert "Neighbour" not in build_match_push({**self.match_event(), "neighbours": []}).message
 
 
 # ---------------------------------------------------------------------------

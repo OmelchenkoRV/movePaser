@@ -113,8 +113,8 @@ WIDE_CANDIDATES_SQL = _FEATURES_SQL + """
 """ + _CANDIDATE_FILTER.format(days="$10", watched="$11")
 
 # Insert a pair, or update it with new evidence. A MATCH is never lowered
-# to POSSIBLE, a MANUAL basis is kept, and a rejected pair is left alone:
-# then no row comes back. $5 is the number of matching photo pairs and $6
+# to POSSIBLE, a MANUAL basis is kept, and a pair rejected or marked as
+# neighbours by hand is left alone: then no row comes back. $5 is the number of matching photo pairs and $6
 # the photos compared on the smaller side, both NULL when photos were not
 # compared.
 _RECORD_SQL = """
@@ -239,7 +239,7 @@ class MatchRepository:
     async def record(self, listing_a: str, listing_b: str, confidence: str, basis: str,
                      photo_matches: Optional[int] = None, photos_compared: Optional[int] = None) -> Optional[Dict]:
         """Store or update the evidence for a pair. None when the pair was
-        rejected by hand and is left as it is."""
+        rejected or marked as neighbours by hand and is left as it is."""
         a, b = ordered_pair(listing_a, listing_b)
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(_RECORD_SQL, a, b, confidence, basis, photo_matches, photos_compared)
@@ -253,7 +253,7 @@ class MatchRepository:
         return dict(row) if row else None
 
     async def for_listings(self, listing_ids: Sequence[str]) -> List[Dict]:
-        """Every match, active or rejected, that involves these listings."""
+        """Every match that involves these listings, whatever its status."""
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
                 """SELECT * FROM listing_matches

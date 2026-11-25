@@ -1,7 +1,7 @@
 """
 Matching, merging and splitting dwellings against the test database
 (FR-4, FR-8.3 to FR-8.15, FR-1.6, FR-1.7, FR-5.8, FR-6.3): AC-5, AC-17,
-AC-18, AC-22, AC-31 and AC-32, the dwellings CLI, the relation badges,
+AC-18, AC-22, AC-31, AC-32 and AC-45, the dwellings CLI, the relation badges,
 the per-house analytics views and the verdicts.
 """
 from datetime import timedelta
@@ -13,9 +13,10 @@ import pytest
 import manage_dwellings as cli
 from db.config import DB_CONFIG
 from db.matching import match_new_listing
-from db.repositories.dwellings import DwellingRepository, HouseNumbersDiffer
+from db.repositories.dwellings import DwellingRepository, HouseNumbersDiffer, MarkedNeighbours
 from db.repositories.listings import CREATED, ListingRepository
 from db.repositories.matches import MatchRepository
+from db.repositories.neighbours import NEIGHBOUR
 from db.repositories.relations import DUPLICATE_LISTING, POSSIBLE_MATCH, RELISTED, relations_for
 from db.repositories.verdicts import CHANGED, CLEARED, REJECT, SET, VerdictRepository
 from db.repositories.watchlist import WatchlistRepository
@@ -271,6 +272,124 @@ async def test_confirm_refuses_different_house_numbers_unless_forced(pool):
         await repo.confirm(IDS[0], IDS[1])
     assert await MatchRepository(pool).get(IDS[0], IDS[1]) is None
     assert await repo.confirm(IDS[0], IDS[1], allow_different_numbers=True) is not None
+
+
+# ---------------------------------------------------------------------------
+# Neighbours (FR-4.13, AC-45)
+# ---------------------------------------------------------------------------
+
+
+async def test_ac45_neighbours_split_back_and_are_never_matched_again(pool):
+    await _scraped(pool, IDS[0], "ITEST-M-ROMANS", ago=timedelta(days=30))
+    await _scraped(pool, IDS[1], "ITEST-M-DAVIS", lat=51.45010, ago=timedelta(days=5))
+    older, newer = await _dwelling(pool, IDS[0]), await _dwelling(pool, IDS[1])
+    repo = DwellingRepository(pool)
+    assert await repo.confirm(IDS[0], IDS[1]) == older            # merged by mistake
+
+    assert (await repo.mark_neighbours(IDS[1], IDS[0]))["dwelling_ids"] == [older, newer]
+    assert (await MatchRepository(pool).get(IDS[0], IDS[1]))["status"] == NEIGHBOUR
+    # The location rule passes them, but the pair is left as marked.
+    assert await match_new_listing(pool, IDS[1]) == []
+    assert await _dwelling(pool, IDS[1]) == newer
+    assert (await MatchRepository(pool).get(IDS[0], IDS[1]))["status"] == NEIGHBOUR
+
+
+async def test_fr413_no_merge_joins_two_neighbour_houses(pool, capsys):
+    await _scraped(pool, IDS[0], "ITEST-M-ROMANS", ago=timedelta(days=30))
+    await _scraped(pool, IDS[1], "ITEST-M-DAVIS", lat=51.45010, ago=timedelta(days=20))
+    await _scraped(pool, IDS[2], "ITEST-M-DAVIS", lat=51.45001, ago=timedelta(days=5))
+    repo = DwellingRepository(pool)
+    await repo.mark_neighbours(IDS[0], IDS[1])
+    house_a, house_b = await _dwelling(pool, IDS[0]), await _dwelling(pool, IDS[1])
+    assert await repo.confirm(IDS[0], IDS[2]) == house_a          # A relisted
+
+    # A match between A's relist and B, as photos of the street would give.
+    with pytest.raises(MarkedNeighbours) as refused:
+        await repo.merge_listings(IDS[2], IDS[1])
+    assert refused.value.pair == (IDS[0], IDS[1])
+
+    assert await cli.confirm(pool, IDS[2], IDS[1], force=True) == 1   # --force is for house numbers only
+    assert f"confirm {IDS[0]} {IDS[1]} first" in capsys.readouterr().out
+    assert await _dwelling(pool, IDS[1]) == house_b
+    assert await MatchRepository(pool).get(IDS[1], IDS[2]) is None
+
+    # Confirming the marked pair itself lifts the mark.
+    assert await repo.confirm(IDS[0], IDS[1]) == house_a
+    assert (await MatchRepository(pool).get(IDS[0], IDS[1]))["status"] == "active"
+    assert await _dwelling(pool, IDS[1]) == house_a
+
+
+async def test_a_refused_merge_keeps_the_match_and_the_houses_apart(pool, monkeypatch, caplog):
+    await _scraped(pool, IDS[0], "ITEST-M-ROMANS", building="Itest Tyle Road", ago=timedelta(days=30))
+    older = await _dwelling(pool, IDS[0])
+    await DwellingRepository(pool).set_details(older, source="VIEWING", paon="14", postcode="RG30 4TF")
+    await _scraped(pool, IDS[1], "ITEST-M-DAVIS", building="14 Itest Tyle Rd", bedrooms="4", lat=None, lon=None)
+    newer = await _dwelling(pool, IDS[1])
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE dwellings SET postcode = 'RG30 4TF' WHERE id = $1", newer)
+
+    async def refuse(self, listing_a, listing_b, allow_different_numbers=False):
+        raise MarkedNeighbours("Dwellings are neighbours", (listing_a, listing_b))
+
+    monkeypatch.setattr(DwellingRepository, "merge_listings", refuse)
+    with caplog.at_level("WARNING", logger="db.matching"):
+        results = await match_new_listing(pool, IDS[1])
+
+    assert [(r.confidence, r.basis, r.dwelling_id) for r in results] == [("MATCH", "ADDRESS", None)]
+    assert await _dwelling(pool, IDS[1]) == newer
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == ["Match not merged"]
+
+
+async def test_ac45_house_view_email_card_and_push_name_the_neighbour(pool, capsys):
+    await _scraped(pool, IDS[0], "ITEST-M-ROMANS", ago=timedelta(days=2))
+    await _scraped(pool, IDS[1], "ITEST-M-DAVIS", lat=51.45010, status="SOLD STC", price=345000,
+                   ago=timedelta(days=2))
+    repo = DwellingRepository(pool)
+    await repo.mark_neighbours(IDS[0], IDS[1])
+    # The neighbour listed by a second agent: both its listings show.
+    await _scraped(pool, IDS[2], "ITEST-M-ROMANS", lat=51.45011, price=350000, ago=timedelta(days=1))
+    neighbour = await repo.confirm(IDS[1], IDS[2])
+
+    assert await cli.show(pool, IDS[0]) == 0
+    out = capsys.readouterr().out
+    assert f"  Neighbours, marked by hand:\n    House {neighbour}: Itest Heron Way\n" in out
+    assert [line.split() for line in out.splitlines() if line.startswith("      ")][:2] == [
+        [IDS[1], "Davis", "Tate,", "Reading", "£345,000", "SOLD", "STC"],
+        [IDS[2], "Romans,", "Reading", "£350,000", "available"],
+    ]
+    assert f"{IDS[0]} ~ {IDS[1]}   POSSIBLE by MANUAL, neighbour since" in out
+
+    cards = await _emailed(pool, IDS[0], IDS[1])
+    assert [(x["listing_id"], x["price"], x["status"]) for x in cards[IDS[0]].neighbours[0]["listings"]] == [
+        (IDS[1], 345000, "SOLD STC"), (IDS[2], 350000, None)]
+    assert [x["listing_id"] for x in cards[IDS[1]].neighbours[0]["listings"]] == [IDS[0]]
+
+    # A possible match with the watched house: the push names the neighbour.
+    await _watch(pool, IDS[0])
+    await _scraped(pool, IDS[3], "ITEST-M-DAVIS", lat=51.45002, price=355000)
+    await MatchRepository(pool).record(IDS[3], IDS[0], "POSSIBLE", "LOCATION")
+    ntfy = FakeNtfy()
+    await run_push_step(SETTINGS, ntfy)
+    [push] = [c for c in ntfy.calls if "possible second listing" in c["title"]]
+    lines = push["message"].splitlines()
+    at = lines.index("Neighbour, as a comparable:")
+    assert lines[at + 1:at + 3] == ["- Davis Tate, Reading: £345,000, Sold STC", "- Romans, Reading: £350,000, available"]
+    assert lines[-1] == f"Same house? manage_dwellings.py confirm {IDS[0]} {IDS[3]}, reject {IDS[0]} {IDS[3]}, " \
+                        f"or neighbours {IDS[0]} {IDS[3]}"
+
+
+async def test_cli_neighbours(pool, capsys):
+    await _scraped(pool, IDS[0], "ITEST-M-ROMANS")
+    await _scraped(pool, IDS[1], "ITEST-M-DAVIS", lat=51.45010)
+    houses = [await _dwelling(pool, x) for x in IDS[:2]]
+
+    assert await cli.neighbours(pool, IDS[1], IDS[0]) == 0
+    assert capsys.readouterr().out == (
+        f"Marked as neighbours: {IDS[0]} is in house {houses[0]}, {IDS[1]} in house {houses[1]}. "
+        "They will not be matched again, no match merges their houses, "
+        "and each house shows the other as a comparable.\n")
+    with pytest.raises(cli.UsageError):
+        await cli.neighbours(pool, IDS[0], IDS[0])
 
 
 # ---------------------------------------------------------------------------

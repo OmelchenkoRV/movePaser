@@ -9,8 +9,9 @@ Membership changes here, one at a time under an advisory lock:
   it lacks; the newer is marked merged_into the older. A watch on the
   newer moves across unless the older is already watched, and so does a
   verdict (FR-8.14).
-- split (FR-4.8, FR-1.7): a rejected match rebuilds the dwelling from the
-  MATCH rows still active between its listings. The group holding the
+- split (FR-4.8, FR-1.7): a rejected match, or a pair marked as
+  neighbours (FR-4.13), rebuilds the dwelling from the MATCH rows still
+  active between its listings. The group holding the
   oldest listing keeps the dwelling and its details; every other group
   gets back the dwelling it was merged from when that is unambiguous, or
   a new one. The watch follows the listing it was added through, and the
@@ -26,6 +27,7 @@ import asyncpg
 
 from db.repositories.listings import LATEST_ADDRESS_SQL
 from db.repositories.matches import MATCH, ordered_pair
+from db.repositories.neighbours import NEIGHBOUR
 from db.repositories.verdicts import SPLIT_VERDICT_SQL, merge_verdicts
 from db.repositories.watchlist import MERGE_WATCH_SQL, SPLIT_WATCH_SQL
 from utils.address_parts import normalise_house_number, split_house_number
@@ -41,8 +43,36 @@ ADDRESS_SOURCES = ("VIEWING", "PHOTO", "EPC", "LAND_REGISTRY", "OTHER")
 _DETAIL_FIELDS = ("paon", "saon", "street", "postcode", "uprn", "notes")
 
 
-class HouseNumbersDiffer(ValueError):
+class MergeRefused(ValueError):
+    """Two dwellings that must not be merged."""
+
+
+class HouseNumbersDiffer(MergeRefused):
     """Two dwellings with different known house numbers (FR-8.5)."""
+
+
+class MarkedNeighbours(MergeRefused):
+    """Two dwellings with a pair of listings marked as neighbours
+    (FR-4.13). pair is that pair, as (listing_id_a, listing_id_b)."""
+
+    def __init__(self, message: str, pair: tuple):
+        super().__init__(message)
+        self.pair = pair
+
+
+# FR-4.13: a neighbour mark between listings of dwellings $1 and $2, other
+# than the pair ($3, $4) being merged.
+_NEIGHBOUR_MARK_SQL = """
+    SELECT m.listing_id_a, m.listing_id_b
+    FROM listing_matches m
+    JOIN listings la ON la.listing_id = m.listing_id_a
+    JOIN listings lb ON lb.listing_id = m.listing_id_b
+    WHERE m.status = 'neighbour'
+      AND ((la.dwelling_id = $1 AND lb.dwelling_id = $2) OR (la.dwelling_id = $2 AND lb.dwelling_id = $1))
+      AND NOT (m.listing_id_a = $3 AND m.listing_id_b = $4)
+    ORDER BY m.listing_id_a, m.listing_id_b
+    LIMIT 1
+"""
 
 
 class DwellingRepository:
@@ -131,7 +161,8 @@ class DwellingRepository:
 
         Raises HouseNumbersDiffer when both dwellings have a house number
         and they differ, unless allow_different_numbers (a person
-        confirming by hand) is set (FR-8.5).
+        confirming by hand) is set (FR-8.5), and MarkedNeighbours when
+        another pair of their listings is marked as neighbours (FR-4.13).
         """
         async with self.pool.acquire() as conn:
             async with conn.transaction():
@@ -177,6 +208,13 @@ class DwellingRepository:
                 f"Dwellings {older['id']} and {newer['id']} have different house numbers "
                 f"({older['paon']} and {newer['paon']})"
             )
+        mark = await conn.fetchrow(_NEIGHBOUR_MARK_SQL, older["id"], newer["id"], *ordered_pair(listing_a, listing_b))
+        if mark is not None:
+            raise MarkedNeighbours(
+                f"Dwellings {older['id']} and {newer['id']} are neighbours: listings "
+                f"{mark['listing_id_a']} and {mark['listing_id_b']} are marked so",
+                (mark["listing_id_a"], mark["listing_id_b"]),
+            )
         await _merge_dwellings(conn, older["id"], newer["id"])
         logger.info(
             "Dwellings merged",
@@ -192,16 +230,33 @@ class DwellingRepository:
         again) and, when both listings share a dwelling, rebuild it from
         its remaining active MATCH rows. Returns {'dwelling_ids': [...]}:
         the dwellings that now hold the two listings."""
+        result = await self._set_apart(listing_a, listing_b, "rejected")
+        a, b = ordered_pair(listing_a, listing_b)
+        logger.info("Match rejected by hand", extra={"listing_id_a": a, "listing_id_b": b})
+        return result
+
+    async def mark_neighbours(self, listing_a: str, listing_b: str) -> Dict:
+        """FR-4.13: mark the pair as neighbours, two different houses next
+        to each other. As after a reject, the pair is not matched again and
+        a dwelling that holds both is rebuilt; besides, no merge joins
+        their two houses, and each shows the other as a comparable.
+        Returns {'dwelling_ids': [...]} as reject() does."""
+        result = await self._set_apart(listing_a, listing_b, NEIGHBOUR)
+        a, b = ordered_pair(listing_a, listing_b)
+        logger.info("Listings marked as neighbours by hand", extra={"listing_id_a": a, "listing_id_b": b})
+        return result
+
+    async def _set_apart(self, listing_a: str, listing_b: str, status: str) -> Dict:
         a, b = ordered_pair(listing_a, listing_b)
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 await conn.execute(_MEMBERSHIP_LOCK_SQL)
                 await conn.execute(
                     """INSERT INTO listing_matches (listing_id_a, listing_id_b, confidence, match_basis, status)
-                       VALUES ($1, $2, 'POSSIBLE', 'MANUAL', 'rejected')
+                       VALUES ($1, $2, 'POSSIBLE', 'MANUAL', $3)
                        ON CONFLICT (listing_id_a, listing_id_b) DO UPDATE
-                          SET status = 'rejected', updated_at = now()""",
-                    a, b,
+                          SET status = EXCLUDED.status, updated_at = now()""",
+                    a, b, status,
                 )
                 dwellings = await conn.fetch(
                     "SELECT listing_id, dwelling_id FROM listings WHERE listing_id = ANY($1::text[])", [a, b])
@@ -210,7 +265,6 @@ class DwellingRepository:
                     await _rebuild(conn, ids.pop())
                 after = await conn.fetch(
                     "SELECT dwelling_id FROM listings WHERE listing_id = ANY($1::text[]) ORDER BY listing_id", [a, b])
-        logger.info("Match rejected by hand", extra={"listing_id_a": a, "listing_id_b": b})
         return {"dwelling_ids": [r["dwelling_id"] for r in after]}
 
 
