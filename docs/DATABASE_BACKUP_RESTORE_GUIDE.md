@@ -2,6 +2,18 @@
 
 Complete guide for backing up local database and restoring to VPS production.
 
+> **Backing up and restoring the production database** is done with two scripts
+> on the VPS, from `/opt/movepaser`:
+>
+> - `./backup_database.sh` writes a compressed dump to `backups/` and keeps
+>   the newest 10. Every deploy runs it before it changes anything.
+> - `./restore_database.sh` lists the backups; with a file, it backs up the
+>   database as it is, restores the dump, runs the migrations and restarts the
+>   worker and the API.
+>
+> This guide covers the one-off move of a local database to the VPS. The password
+> in its commands is `DB_PASSWORD` in `.env.prod` on the VPS.
+
 ---
 
 ## Manual Process
@@ -56,17 +68,17 @@ git pull
 docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml down
 
 # Drop and recreate database
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres << EOF
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres << EOF
 DROP DATABASE IF EXISTS rightmove_scraper;
 CREATE DATABASE rightmove_scraper;
 \q
 EOF
 
 # Restore from backup
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper < rightmove_backup.sql
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper < rightmove_backup.sql
 
 # Verify
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper -c "SELECT COUNT(*) FROM properties;"
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper -c "SELECT COUNT(*) FROM properties;"
 
 # Start containers
 docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml up -d
@@ -141,7 +153,7 @@ echo "================================================"
 echo ""
 
 # Configuration
-DB_PASSWORD="Rostik_1980*"
+DB_PASSWORD="<DB_PASSWORD from .env.prod>"
 DB_NAME="rightmove_scraper"
 DB_USER="postgres"
 BACKUP_FILE="/opt/movepaser/rightmove_backup.sql"
@@ -377,7 +389,7 @@ nano /opt/movepaser/.env.prod
 sudo systemctl status postgresql
 
 # Check database exists
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -c "\l" | grep rightmove_scraper
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -c "\l" | grep rightmove_scraper
 
 # Restart containers
 docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml restart
@@ -439,7 +451,7 @@ cd /opt/movepaser
 ### Check Everything Works
 ```bash
 # Database
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper -c "SELECT COUNT(*) FROM properties;"
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper -c "SELECT COUNT(*) FROM properties;"
 
 # Containers
 docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml ps

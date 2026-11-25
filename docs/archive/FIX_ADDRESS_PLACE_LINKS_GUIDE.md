@@ -111,10 +111,10 @@ ssh root@your_vps_ip
 cd /opt/movepaser
 
 # Run migration
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper -f db/migrate_fix_address_place_links.sql
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper -f db/migrate_fix_address_place_links.sql
 
 # Queue geocoding manually
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << EOF
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << EOF
 INSERT INTO task_queue (channel, payload, status, created_at)
 VALUES ('task_geocoding', '{"action": "build_hierarchy"}', 'pending', NOW());
 NOTIFY task_geocoding;
@@ -128,7 +128,7 @@ EOF
 **Step-by-step SQL approach:**
 
 ```bash
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << 'EOF'
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << 'EOF'
 
 -- 1. Check current status
 SELECT
@@ -172,7 +172,7 @@ EOF
 **After running the fix:**
 
 ```bash
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << EOF
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << EOF
 
 -- Overall status
 SELECT
@@ -251,7 +251,7 @@ docker compose \
 **Check that postcodes now have parent_id:**
 
 ```bash
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << EOF
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << EOF
 
 -- Check hierarchy completeness
 SELECT
@@ -298,7 +298,7 @@ EOF
 
 ```bash
 # Find addresses with NULL place_id
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << EOF
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << EOF
 SELECT
     id,
     full_address,
@@ -318,7 +318,7 @@ EOF
 **Solution:**
 ```bash
 # Fix postcode formatting and retry
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << EOF
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << EOF
 
 -- Standardize postcodes (uppercase, trim spaces)
 UPDATE addresses
@@ -343,7 +343,7 @@ EOF
 **Check task queue:**
 
 ```bash
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << EOF
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << EOF
 SELECT * FROM task_queue
 WHERE channel = 'task_geocoding'
 ORDER BY created_at DESC
@@ -358,7 +358,7 @@ EOF
 docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml logs postgres_worker | grep "Listening on channel: task_geocoding"
 
 # Manually notify
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper -c "NOTIFY task_geocoding;"
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper -c "NOTIFY task_geocoding;"
 
 # Restart worker
 docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml restart postgres_worker
@@ -375,7 +375,7 @@ Look in `workers/geocoding.py` for hierarchy building logic. If missing, postcod
 **Temporary workaround** (manual hierarchy from existing data):
 
 ```bash
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << EOF
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << EOF
 
 -- Link postcodes to existing localities
 UPDATE places p_postcode
@@ -431,10 +431,10 @@ If something goes wrong:
 
 ```bash
 # Restore from backup
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper < backup_before_fix.sql
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper < backup_before_fix.sql
 
 # Or manually clear place_id
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << EOF
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << EOF
 UPDATE addresses SET place_id = NULL;
 DELETE FROM places WHERE place_type = 'postcode' AND created_at > '2026-03-09';
 EOF

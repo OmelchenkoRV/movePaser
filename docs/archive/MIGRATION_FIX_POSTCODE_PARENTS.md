@@ -197,7 +197,7 @@ GROUP BY task_type, status;
 docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml logs -f postgres_worker | grep -i geocod
 
 # Check completion
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << EOF
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << EOF
 SELECT
     CASE
         WHEN parent.place_type = 'town' THEN 'town'
@@ -288,7 +288,7 @@ Run targeted update now - safe and immediate improvement:
 ```bash
 ssh root@185.249.74.151
 
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << 'EOF'
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << 'EOF'
 -- Run Option 1 migration script here
 EOF
 ```
@@ -301,10 +301,10 @@ Queue re-geocoding task to fix remaining postcodes:
 ssh root@185.249.74.151
 
 # Backup first
-PGPASSWORD="Rostik_1980*" pg_dump -h localhost -U postgres rightmove_scraper > backup_before_regeocoding.sql
+PGPASSWORD="<DB_PASSWORD from .env.prod>" pg_dump -h localhost -U postgres rightmove_scraper > backup_before_regeocoding.sql
 
 # Queue re-geocoding
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << 'EOF'
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << 'EOF'
 -- Run Option 2 script here
 EOF
 ```
@@ -319,7 +319,7 @@ EOF
 ssh root@185.249.74.151
 
 # Check current state
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << 'EOF'
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << 'EOF'
 SELECT
     parent.place_type as parent_type,
     COUNT(*) as postcode_count
@@ -335,7 +335,7 @@ EOF
 ### 2. Backup Database
 
 ```bash
-PGPASSWORD="Rostik_1980*" pg_dump -h localhost -U postgres rightmove_scraper > backup_before_migration_$(date +%Y%m%d_%H%M%S).sql
+PGPASSWORD="<DB_PASSWORD from .env.prod>" pg_dump -h localhost -U postgres rightmove_scraper > backup_before_migration_$(date +%Y%m%d_%H%M%S).sql
 ```
 
 ### 3. Run Migration (Option 1)
@@ -348,13 +348,13 @@ cat > /opt/movepaser/migrate_postcode_parents.sql << 'EOF'
 EOF
 
 # Execute
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper -f /opt/movepaser/migrate_postcode_parents.sql
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper -f /opt/movepaser/migrate_postcode_parents.sql
 ```
 
 ### 4. Verify Results
 
 ```bash
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << 'EOF'
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << 'EOF'
 -- Check how many were updated
 SELECT
     parent.place_type,
@@ -380,7 +380,7 @@ EOF
 ### 5. Queue Re-geocoding (Option 2)
 
 ```bash
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper << 'EOF'
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper << 'EOF'
 -- Run Option 2 script
 EOF
 
@@ -398,13 +398,13 @@ If migration causes issues:
 ssh root@185.249.74.151
 
 # Restore from backup
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres << EOF
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres << EOF
 DROP DATABASE rightmove_scraper;
 CREATE DATABASE rightmove_scraper;
 \q
 EOF
 
-PGPASSWORD="Rostik_1980*" psql -h localhost -U postgres -d rightmove_scraper < backup_before_migration_YYYYMMDD_HHMMSS.sql
+PGPASSWORD="<DB_PASSWORD from .env.prod>" psql -h localhost -U postgres -d rightmove_scraper < backup_before_migration_YYYYMMDD_HHMMSS.sql
 ```
 
 ---

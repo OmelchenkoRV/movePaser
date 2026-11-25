@@ -51,10 +51,11 @@ jobs:
       - name: Create backup
         run: |
           ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
+            # A failed backup stops the deploy before anything changes.
+            set -e
             cd /opt/movepaser
-            if [ -f scripts/backup_database.sh ]; then
-              ./scripts/backup_database.sh
-              echo "Backup created"
+            if [ -f backup_database.sh ]; then
+              bash backup_database.sh
             else
               echo "Backup script not found, skipping"
             fi
