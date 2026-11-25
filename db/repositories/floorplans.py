@@ -1,0 +1,59 @@
+"""
+Stored floorplans (FR-7.15): listing_floorplans, one row per plan the
+floorplan task stored in MinIO, with the URL it came from.
+"""
+from typing import List, Optional, Sequence, Set, Tuple
+
+import asyncpg
+
+# FR-7.15: listings whose floorplans the backfill reads, as photo matching
+# would compare them (FR-4.2, FR-7.7): live, off the market for at most 90
+# days, or of a watched house, and with no floorplan stored yet. $1 limits
+# the count, oldest listing first.
+BACKFILL_SQL = """
+    SELECT l.listing_id
+    FROM listings l
+    JOIN v_listing_latest v  ON v.listing_id = l.listing_id
+    LEFT JOIN statuses st    ON st.id = v.status_id
+    WHERE NOT EXISTS (SELECT 1 FROM listing_floorplans f WHERE f.listing_id = l.listing_id)
+      AND (COALESCE(UPPER(st.name), '') <> 'OFF THE MARKET'
+           OR v.created_at > now() - interval '90 days'
+           OR EXISTS (SELECT 1 FROM watchlist w WHERE w.active AND w.dwelling_id = l.dwelling_id))
+    ORDER BY l.listing_id
+    LIMIT $1
+"""
+
+
+async def stored_urls(conn: asyncpg.Connection, listing_id: str) -> Set[str]:
+    """The URLs of the listing's stored floorplans."""
+    rows = await conn.fetch("SELECT source_url FROM listing_floorplans WHERE listing_id = $1", listing_id)
+    return {r["source_url"] for r in rows}
+
+
+async def new_urls(conn: asyncpg.Connection, listing_id: str, urls: Sequence[str]) -> List[str]:
+    """The URLs of these that the listing has no stored floorplan for, in
+    the order given."""
+    if not urls:
+        return []
+    stored = await stored_urls(conn, listing_id)
+    return [u for u in urls if u not in stored]
+
+
+async def record(conn: asyncpg.Connection, listing_id: str, rows: Sequence[Tuple[str, str]]) -> int:
+    """Store (image_key, source_url) rows; a key stored before keeps its
+    row. Returns the rows added."""
+    added = 0
+    for key, url in rows:
+        result = await conn.execute(
+            """INSERT INTO listing_floorplans (listing_id, image_key, source_url) VALUES ($1, $2, $3)
+               ON CONFLICT (listing_id, image_key) DO NOTHING""",
+            listing_id, key, url,
+        )
+        added += result.endswith(" 1")
+    return added
+
+
+async def to_backfill(conn: asyncpg.Connection, limit: Optional[int] = None) -> List[str]:
+    """Listings to read the floorplans of (BACKFILL_SQL)."""
+    rows = await conn.fetch(BACKFILL_SQL, limit)
+    return [r["listing_id"] for r in rows]

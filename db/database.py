@@ -16,7 +16,7 @@ the ~40 existing call sites keep their import and method surface.
 import logging
 
 import asyncpg
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 from db.app_settings import AppSettings
 from db.config import DB_CONFIG
 from db.places import PlaceRepository
@@ -227,6 +227,13 @@ class DatabaseConnector:
         stored matches (db.matching.MatchResult)."""
         from db.matching import match_new_listing
         return await match_new_listing(self.pool, listing_id, self.settings)
+
+    async def new_floorplan_urls(self, listing_id: str, urls: List[str]) -> List[str]:
+        """FR-7.15: the floorplan URLs of these that the listing has no
+        stored floorplan for."""
+        from db.repositories.floorplans import new_urls
+        async with self.pool.acquire() as conn:
+            return await new_urls(conn, listing_id, urls)
 
     async def stored_gallery_size(self, listing_id: str) -> Optional[int]:
         """The gallery size the listing's last image task saw, or None when

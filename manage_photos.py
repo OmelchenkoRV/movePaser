@@ -1,5 +1,5 @@
 """
-Photo Matching CLI (FR-7.2, FR-7.13, phase 7)
+Photo Matching CLI (FR-7.2, FR-7.13, FR-7.15, phases 7 and 8)
 
 Usage:
     python manage_photos.py backfill [--listing ID ...] [--all] [--limit N]
@@ -8,6 +8,7 @@ Usage:
     python manage_photos.py report
     python manage_photos.py match [--listing ID ...] [--apply]
     python manage_photos.py low-share
+    python manage_photos.py floorplans [--listing ID ...] [--limit N] [--dry-run]
 
 backfill  fingerprint the photos already in MinIO: a perceptual hash and
           the share of near-white pixels per image. Every object under
@@ -33,6 +34,16 @@ low-share photo matches that merged two houses on a share of matching
           that share held such matches back, and that nobody has confirmed
           since. Confirm each with manage_dwellings.py confirm, or split it
           with reject.
+floorplans  read the floorplans of listings scraped before the scraper read
+          them (FR-7.15), from each listing's page, one page every 2 to 4
+          seconds, and queue a floorplan task for those not stored yet. By
+          default the listings photo matching compares with no floorplan
+          stored: live, off the market for at most 90 days, or of a
+          watched house. Live listings also get theirs from the daily
+          freshness audit, so run this after an audit has passed to read
+          mostly the others. A removed listing's page, served with HTTP
+          410, still lists its floorplans. --dry-run reads and queues
+          nothing.
 match     run photo matching on every listing with hashes, or on the given
           ones. A dry run unless --apply: --apply stores the matches and
           merges the houses. Ends with the candidate pairs and matches by
@@ -45,6 +56,7 @@ import argparse
 import asyncio
 import json
 import os
+import random
 import re
 import sys
 from collections import Counter
@@ -58,6 +70,7 @@ from db.config import DB_CONFIG
 from db.photo_matching import (
     LOW_SHARE, NEAR, WIDE, compare_listings, match_photos, photo_pairs, photo_settings, usable_photos,
 )
+from db.repositories.floorplans import new_urls, to_backfill
 from db.repositories.matches import MatchRepository
 from db.repositories.photos import PhotoRepository, frequent_hashes, hashes_for, share_text
 from manage_watchlist import UsageError, fmt_price, fmt_time, parse_listing_id
@@ -308,6 +321,90 @@ async def match(pool, listing_ids: Optional[List[str]], apply: bool) -> int:
     return 0
 
 
+FLOORPLAN_PAUSE_SECONDS = (2.0, 4.0)
+# What a page fetch for the floorplans found.
+READ, NOT_READ = "read", "not_read"
+
+
+async def _page_floorplans(session, listing_id: str) -> Tuple[str, Optional[List[str]]]:
+    """(outcome, floorplan URLs) from the listing's page: READ with the
+    URLs ([] for none), or NOT_READ with the reason and None. A removed
+    listing's page comes with HTTP 410 and is read too."""
+    import aiohttp
+
+    from workers.freshness_audit import read_listing_page
+    url = f"https://www.rightmove.co.uk/properties/{listing_id}"
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=20)) as response:
+            if response.status not in (200, 410):
+                return f"HTTP {response.status}", None
+            html = await response.text()
+    except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+        return type(e).__name__, None
+    page = read_listing_page(html)
+    if page is None or page.floorplans is None:
+        return "no floorplan list on the page", None
+    return READ, page.floorplans
+
+
+async def floorplans(pool, listing_ids: Optional[List[str]], limit: Optional[int], dry_run: bool,
+                     fetch=None, pause: Tuple[float, float] = FLOORPLAN_PAUSE_SECONDS) -> int:
+    """FR-7.15: read listings' floorplans from their pages and queue a
+    floorplan task for those not stored. fetch(listing_id) returns what
+    _page_floorplans() does; tests pass their own."""
+    from workers.task_queue import trigger_floorplan_download
+
+    async with pool.acquire() as conn:
+        ids = listing_ids or await to_backfill(conn, limit)
+    if not ids:
+        print("No listing is waiting for its floorplans.")
+        return 0
+    print(f"Reading the floorplans of {len(ids)} listing(s){' (dry run)' if dry_run else ''}:")
+
+    async def run_all(fetch):
+        counts = Counter()
+        for n, listing_id in enumerate(ids):
+            if n and pause[1] > 0:
+                await asyncio.sleep(random.uniform(*pause))
+            outcome, urls = await fetch(listing_id)
+            if outcome != READ:
+                counts["not read"] += 1
+                print(f"  {listing_id:<11} not read: {outcome}")
+                continue
+            if not urls:
+                counts["no floorplan"] += 1
+                print(f"  {listing_id:<11} no floorplan")
+                continue
+            async with pool.acquire() as conn:
+                new = await new_urls(conn, listing_id, urls)
+            if not new:
+                counts["stored already"] += 1
+                print(f"  {listing_id:<11} {len(urls)} floorplan(s), stored already")
+                continue
+            if not dry_run:
+                await trigger_floorplan_download(listing_id, new)
+            counts["queued"] += 1
+            print(f"  {listing_id:<11} {len(new)} floorplan(s) {'to queue' if dry_run else 'queued'}")
+        return counts
+
+    if fetch is None:
+        import aiohttp
+
+        from workers.freshness_audit import BROWSER_UA
+        headers = {"User-Agent": BROWSER_UA, "Accept": "text/html,application/xhtml+xml"}
+        async with aiohttp.ClientSession(headers=headers) as session:
+            counts = await run_all(lambda listing_id: _page_floorplans(session, listing_id))
+    else:
+        counts = await run_all(fetch)
+
+    queued = "to queue" if dry_run else "queued"
+    print(f"\nListings: {counts['queued']} {queued}, {counts['stored already']} stored already, "
+          f"{counts['no floorplan']} with no floorplan, {counts['not read']} not read.")
+    if counts["queued"] and not dry_run:
+        print("The worker stores them as it takes the tasks: listing_floorplans shows them.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -332,6 +429,11 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--apply", action="store_true", help="store the matches and merge the houses")
 
     sub.add_parser("low-share", help="photo merges below the share now needed, to review")
+
+    f = sub.add_parser("floorplans", help="read the floorplans of listings scraped before they were read")
+    f.add_argument("--listing", action="append", help="only this listing; may be repeated")
+    f.add_argument("--limit", type=int, help="at most this many listings")
+    f.add_argument("--dry-run", action="store_true", help="read the pages, queue nothing")
     return parser
 
 
@@ -351,6 +453,10 @@ async def run(args) -> int:
             return await report(pool)
         if args.command == "low-share":
             return await low_share(pool)
+        if args.command == "floorplans":
+            if args.limit is not None and args.limit < 1:
+                raise UsageError("--limit must be at least 1")
+            return await floorplans(pool, listings, args.limit, args.dry_run)
         return await match(pool, listings, args.apply)
     finally:
         await pool.close()

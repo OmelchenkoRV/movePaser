@@ -18,6 +18,7 @@ from scraper.extractors.attributes import (
 from scraper.extractors.coordinates import extract_coordinates
 from scraper.extractors.dates import extract_added_on, extract_reduced_on
 from scraper.extractors.description import extract_description
+from scraper.extractors.floorplans import extract_floorplans
 from scraper.extractors.images import extract_images
 from scraper.extractors.info_reel import (
     extract_bathrooms,
@@ -74,6 +75,7 @@ async def extract_property_details(page, url):
     data["tenure"] = await extract_tenure(page, listing_id)
     data["council_tax_band"] = await extract_council_tax_band(page, listing_id)
     data["images"] = await extract_images(page, listing_id)
+    data["floorplans"] = await extract_floorplans(page, listing_id)
     data["agent"] = await extract_agent(page, listing_id)
 
     return data

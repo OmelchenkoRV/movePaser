@@ -715,3 +715,47 @@ class TestImagesFetchedAgainWhenTheGalleryGrew:
             await service._queue_images_if_gallery_grew("100", self._data(18))
         service._queue_images.assert_not_awaited()
         assert any("stored gallery size" in r.getMessage() for r in caplog.records)
+
+
+class TestNewFloorplansQueued:
+    """FR-7.15: at every full scrape, the page's floorplans not stored yet
+    get a floorplan task; a failure never fails the scrape."""
+
+    PLANS = ["https://media/plan-a.png", "https://media/plan-b.jpeg"]
+
+    @pytest.fixture
+    def service(self, monkeypatch):
+        from unittest.mock import MagicMock
+        import workers.task_queue as task_queue
+        db = MagicMock()
+        db.new_floorplan_urls = AsyncMock(side_effect=lambda listing_id, urls: urls[1:])
+        trigger = AsyncMock(return_value=7)
+        monkeypatch.setattr(task_queue, "trigger_floorplan_download", trigger)
+        service = ScraperService(search_page=MagicMock(), detail_page=MagicMock(), db=db,
+                                 state_service=MagicMock(), scrapes_service=MagicMock())
+        service.trigger = trigger
+        return service
+
+    async def test_only_new_floorplans_are_queued(self, service):
+        await service._queue_new_floorplans("100", {"floorplans": self.PLANS})
+        service.db.new_floorplan_urls.assert_awaited_once_with("100", self.PLANS)
+        service.trigger.assert_awaited_once_with("100", self.PLANS[1:])
+
+    @pytest.mark.parametrize("plans", [None, []])
+    async def test_a_page_without_floorplans_queues_nothing(self, service, plans):
+        await service._queue_new_floorplans("100", {"floorplans": plans})
+        service.db.new_floorplan_urls.assert_not_awaited()
+        service.trigger.assert_not_awaited()
+
+    async def test_all_stored_queues_nothing(self, service):
+        service.db.new_floorplan_urls.side_effect = None
+        service.db.new_floorplan_urls.return_value = []
+        await service._queue_new_floorplans("100", {"floorplans": self.PLANS})
+        service.trigger.assert_not_awaited()
+
+    async def test_a_failure_is_logged_not_raised(self, service, caplog):
+        import logging
+        service.db.new_floorplan_urls.side_effect = RuntimeError("db down")
+        with caplog.at_level(logging.WARNING):
+            await service._queue_new_floorplans("100", {"floorplans": self.PLANS})
+        assert any("Could not queue the floorplans" in r.getMessage() for r in caplog.records)
