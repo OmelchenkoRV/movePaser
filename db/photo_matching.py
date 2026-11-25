@@ -46,7 +46,7 @@ import asyncpg
 
 from db.matching import blocked
 from db.repositories.app_settings import load_app_settings
-from db.repositories.dwellings import DwellingRepository, HouseNumbersDiffer
+from db.repositories.dwellings import DwellingRepository, MergeRefused
 from db.repositories.matches import LATITUDE_TOLERANCE, LONGITUDE_TOLERANCE, MATCH, POSSIBLE, MatchRepository
 from db.repositories.photos import (
     FREQUENT_HASH_DWELLINGS, MAX_HASH_DISTANCE, MERGE_MIN_SHARE, MIN_PHOTO_PAIRS, WHITE_CANVAS_SHARE,
@@ -292,14 +292,14 @@ async def match_photos(
 
         stored = await matches.record(listing_id, other_id, result.confidence, PHOTO_HASH, len(pairs), compared)
         if stored is None:
-            logger.info("Photo match left rejected", extra={"listing_id": listing_id, "other_listing_id": other_id})
+            logger.info("Photo match left as set by hand", extra={"listing_id": listing_id, "other_listing_id": other_id})
             continue
         result.stored = True
         if stored["confidence"] == MATCH and not reason:
             try:
                 result.dwelling_id = await dwellings.merge_listings(listing_id, other_id)
-            except HouseNumbersDiffer as e:
-                logger.warning("Photo match not merged: different house numbers",
+            except MergeRefused as e:
+                logger.warning("Photo match not merged",
                                extra={"listing_id": listing_id, "other_listing_id": other_id, "error": str(e)})
         logger.info(
             "Photo match stored",

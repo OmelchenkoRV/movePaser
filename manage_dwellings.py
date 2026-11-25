@@ -1,5 +1,5 @@
 """
-Dwelling Management CLI (FR-8.3, FR-8.9, FR-4.8)
+Dwelling Management CLI (FR-8.3, FR-8.9, FR-4.8, FR-4.13)
 
 A dwelling is the house; each listing is one agent's advert of it. Any
 listing ID of the house, or its Rightmove URL, addresses the dwelling.
@@ -10,6 +10,7 @@ Usage:
                                    [--postcode "RG30 4TF"] [--uprn 310012345] [--notes TEXT] [--source VIEWING]
     python manage_dwellings.py confirm <listing_id> <other_listing_id> [--force]
     python manage_dwellings.py reject <listing_id> <other_listing_id>
+    python manage_dwellings.py neighbours <listing_id> <other_listing_id>
     python manage_dwellings.py possible
     python manage_dwellings.py verdict <listing_id> [REJECT [--reason TEXT] | --clear]
 
@@ -21,6 +22,10 @@ confirm   the two listings are one house: stores a MANUAL match and merges
           unless --force.
 reject    they are different houses: the pair is never matched again, and
           a dwelling that holds both is split back.
+neighbours  they are different houses next to each other: as reject, and
+          besides no match merges the two houses, and each house shows the
+          other's listings with their price and status, as a comparable.
+          confirm on the same pair lifts the mark.
 possible  possible matches waiting for confirm or reject.
 verdict   a judgement on the house, shown on every listing of it, including
           one matched to it later (FR-8.12 to FR-8.15). REJECT leaves the
@@ -37,8 +42,9 @@ from typing import Optional
 import asyncpg
 
 from db.config import DB_CONFIG
-from db.repositories.dwellings import ADDRESS_SOURCES, DwellingRepository, HouseNumbersDiffer
+from db.repositories.dwellings import ADDRESS_SOURCES, DwellingRepository, HouseNumbersDiffer, MarkedNeighbours
 from db.repositories.matches import MatchRepository
+from db.repositories.neighbours import neighbours_of_dwellings
 from db.repositories.photos import share_text
 from db.repositories.relations import DUPLICATE_LISTING, POSSIBLE_MATCH, RELISTED, relations_for
 from db.repositories.verdicts import CHANGED, CLEARED, NO_DWELLING, VERDICTS, VerdictRepository
@@ -80,6 +86,7 @@ async def show(pool, listing_id: str) -> int:
     ids = [m["listing_id"] for m in members]
     async with pool.acquire() as conn:
         relations = await relations_for(conn, ids)
+        neighbours = (await neighbours_of_dwellings(conn, [d["id"]])).get(d["id"], [])
     matches = await MatchRepository(pool).for_listings(ids)
     watch = await WatchlistRepository(pool).get(d["id"])
     verdict = await VerdictRepository(pool).for_listing(listing_id)
@@ -106,6 +113,14 @@ async def show(pool, listing_id: str) -> int:
               f"{fmt_price(m['price']):>10}  {status:<14} first seen {fmt_time(m['first_seen'])}"
               + (f"   {tags}" if tags else ""))
 
+    if neighbours:
+        print("  Neighbours, marked by hand:")
+        for house in neighbours:
+            print(f"    House {house['dwelling_id']}: {fmt_dwelling(house)}")
+            for x in house["listings"]:
+                print(f"      {x['listing_id']:<11} {(x.get('agent') or '(agent not recorded)'):<32.32} "
+                      f"{fmt_price(x.get('price')):>10}  {_status_text(x)}")
+
     if matches:
         print("  Matches:")
         for m in matches:
@@ -115,6 +130,13 @@ async def show(pool, listing_id: str) -> int:
                   f"{m['status']} since {fmt_time(m['updated_at'])}")
     print()
     return 0
+
+
+def _status_text(listing: dict) -> str:
+    """A listing's status as the house view shows it."""
+    if not listing.get("live", True):
+        return "off the market"
+    return (listing.get("status") or "available") + (", auction" if listing.get("is_auction") else "")
 
 
 async def set_details(pool, listing_id: str, source: Optional[str], values: dict) -> int:
@@ -138,6 +160,10 @@ async def confirm(pool, listing_a: str, listing_b: str, force: bool) -> int:
     except HouseNumbersDiffer as e:
         print(f"Refused: {e}. If they really are one house, run again with --force.")
         return 1
+    except MarkedNeighbours as e:
+        a, b = e.pair
+        print(f"Refused: {e}. If they really are one house, confirm {a} {b} first: that lifts the mark.")
+        return 1
     if survivor is None:
         print("Refused: both listings need a dwelling; a listing gets one at its first live scrape.")
         return 1
@@ -158,6 +184,19 @@ async def reject(pool, listing_a: str, listing_b: str) -> int:
     return 0
 
 
+async def neighbours(pool, listing_a: str, listing_b: str) -> int:
+    if listing_a == listing_b:
+        raise UsageError("Give two different listings")
+    result = await DwellingRepository(pool).mark_neighbours(listing_a, listing_b)
+    houses = result["dwelling_ids"]
+    a, b = sorted((listing_a, listing_b))
+    where = (f"{a} is in house {houses[0]}, {b} in house {houses[1]}. "
+             if len(houses) == 2 and houses[0] != houses[1] else "")
+    print(f"Marked as neighbours: {where}They will not be matched again, no match merges their houses, "
+          f"and each house shows the other as a comparable.")
+    return 0
+
+
 async def possible(pool) -> int:
     rows = await MatchRepository(pool).possible()
     if not rows:
@@ -174,7 +213,7 @@ async def possible(pool) -> int:
             print(f"    {listing_id:<11} {(side.get('building') or '-'):<28.28} {side.get('bedrooms') or '?'} bed  "
                   f"{fmt_price(side.get('price')):>10}  {(side.get('status') or 'available'):<14} "
                   f"{side.get('agent') or '(agent not recorded)'} (house {side.get('dwelling_id')})")
-    print(f"\nTotal: {len(rows)}. Decide with: confirm <id> <id>, or reject <id> <id>")
+    print(f"\nTotal: {len(rows)}. Decide with: confirm <id> <id>, reject <id> <id>, or neighbours <id> <id>")
     return 0
 
 
@@ -246,6 +285,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("listing_id")
     r.add_argument("other_listing_id")
 
+    n = sub.add_parser("neighbours", help="the two listings are different houses next to each other")
+    n.add_argument("listing_id")
+    n.add_argument("other_listing_id")
+
     sub.add_parser("possible", help="possible matches waiting for a decision")
 
     v = sub.add_parser("verdict", help="show, set or clear the verdict on the house")
@@ -276,6 +319,8 @@ async def run(args) -> int:
         other = parse_listing_id(args.other_listing_id)
         if args.command == "confirm":
             return await confirm(pool, listing_id, other, args.force)
+        if args.command == "neighbours":
+            return await neighbours(pool, listing_id, other)
         return await reject(pool, listing_id, other)
     finally:
         await pool.close()

@@ -216,6 +216,14 @@ def _listing_line(listing: Dict[str, Any]) -> str:
             f"{status_label(listing.get('status'))}{_auction(listing)}")
 
 
+def _comparable_line(listing: Dict[str, Any]) -> str:
+    """FR-4.13: a neighbour's listing, with its last price even when it
+    is off the market."""
+    status = "off the market" if status_key(listing.get("status")) == OFF_THE_MARKET \
+        else status_label(listing.get("status")) + _auction(listing)
+    return f"- {_agent(listing)}: {format_price(listing.get('price'))}, {status}"
+
+
 def lowest_live(house_listings: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """FR-5.4: the live listing with the lowest asking price."""
     live = [x for x in house_listings if x.get("live") and isinstance(x.get("price"), int)]
@@ -317,7 +325,8 @@ def other_side(event: Dict[str, Any]) -> Dict[str, Any]:
 
 def build_match_push(event: Dict[str, Any]) -> PushMessage:
     """FR-5.8: a new match, possible or confirmed, involving a watched
-    house. event is a row of the match events query."""
+    house. event is a row of the match events query, with the house's
+    neighbours (FR-4.13), each with its dwelling_id and listings."""
     other = other_side(event)
     possible = event["confidence"] == "POSSIBLE"
     who = f"{other.get('agent') or 'agent not known'}, {format_price(other.get('price'))}"
@@ -343,9 +352,15 @@ def build_match_push(event: Dict[str, Any]) -> PushMessage:
     lowest = lowest_live([*house, other_live])
     if lowest is not None:
         lines.append(f"Lowest live price: {format_price(lowest['price'])} ({_agent(lowest)}{_auction(lowest)})")
+    neighbours = event.get("neighbours") or []
+    if any(h.get("dwelling_id") == other.get("dwelling_id") for h in neighbours):
+        lines.append("The other listing is of a house marked as a neighbour.")
+    for house in neighbours:
+        lines.append("Neighbour, as a comparable:")
+        lines.extend(_comparable_line(x) for x in house.get("listings") or [])
     if possible:
         a, b = event["listing_id_a"], event["listing_id_b"]
-        lines.append(f"Same house? manage_dwellings.py confirm {a} {b}, or reject {a} {b}")
+        lines.append(f"Same house? manage_dwellings.py confirm {a} {b}, reject {a} {b}, or neighbours {a} {b}")
 
     return PushMessage(
         title=title,

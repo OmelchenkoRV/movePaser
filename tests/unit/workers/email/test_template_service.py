@@ -401,6 +401,23 @@ class TestEmailAdditions:
         assert "<strong>Possible match to a rejected house:</strong>" in html
         assert 'properties/94000001" style="color: #0066cc;">94000001</a>' in html
 
+    def test_fr413_the_neighbour_is_named_with_its_price_and_status(self, svc):
+        snapshot = _snapshot()
+        snapshot.neighbours = [{"dwelling_id": 7, "listings": [
+            {"listing_id": "91000001", "agent": "Haslams, Reading", "price": 340000, "status": "Sold STC",
+             "live": True, "is_auction": False},
+            {"listing_id": "91000002", "agent": None, "price": 330000, "status": "OFF THE MARKET",
+             "live": False, "is_auction": False},
+        ]}]
+        html = " ".join(svc.render_property_updates_email("R", [snapshot]).split())
+        assert "<strong>Neighbour:</strong>" in html
+        assert ('properties/91000001" style="color: #0066cc;">Haslams, Reading</a>: £340,000, Sold STC' in html)
+        assert ('properties/91000002" style="color: #0066cc;">Agent not recorded</a>: £330,000, off the market'
+                in html)
+
+    def test_no_neighbour_line_without_neighbours(self, svc):
+        assert "Neighbour" not in svc.render_property_updates_email("R", [_snapshot()])
+
     def test_fr813_other_verdicts_show_on_the_card(self, svc):
         snapshot = _snapshot()
         snapshot.verdict = "SHORTLIST"

@@ -12,6 +12,7 @@ from typing import Dict, List
 from datetime import datetime, timedelta
 
 from db.repositories.app_settings import load_app_settings
+from db.repositories.neighbours import neighbours_of_listings
 from db.repositories.relations import POSSIBLE_MATCH, relations_for
 from db.repositories.verdicts import REJECT, rejected_possible_matches, verdicts_for
 from db.repositories.watchlist import CHECK_FAILING_AFTER, FAILING_CHECKS_SQL, WATCHED_LISTINGS_SQL
@@ -142,6 +143,7 @@ class PropertyRepository:
         snapshots = await self._apply_verdicts(snapshots)
         await self._mark_watched(snapshots)
         await self._mark_relations(snapshots)
+        await self._mark_neighbours(snapshots)
         return order_for_email(snapshots)
 
     async def _apply_verdicts(self, snapshots: List[PropertySnapshot]) -> List[PropertySnapshot]:
@@ -187,6 +189,16 @@ class PropertyRepository:
         rejected = await rejected_possible_matches(self.conn, possible) if possible else {}
         for snapshot in new:
             snapshot.rejected_matches = rejected.get(snapshot.listing_id, [])
+
+    async def _mark_neighbours(self, snapshots: List[PropertySnapshot]) -> None:
+        """FR-4.13: on the card of a house marked as a neighbour of
+        another, that house's listings with their price and status, as a
+        comparable."""
+        if not snapshots:
+            return
+        found = await neighbours_of_listings(self.conn, [s.listing_id for s in snapshots])
+        for snapshot in snapshots:
+            snapshot.neighbours = found.get(snapshot.listing_id, [])
 
     async def _mark_watched(self, snapshots: List[PropertySnapshot]) -> None:
         """

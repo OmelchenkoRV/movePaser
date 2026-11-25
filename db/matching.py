@@ -18,7 +18,8 @@ days, and every listing of a watched house (FR-4.2). For each candidate:
   (FR-4.6).
 
 A MATCH merges the two dwellings; a POSSIBLE only stores the evidence.
-A pair rejected by hand is never matched again by the matcher.
+A pair rejected or marked as neighbours by hand is never matched again by
+the matcher, and no MATCH merges two houses marked as neighbours (FR-4.13).
 
 The two position tolerances are settings (location.latitude_tolerance
 and location.longitude_tolerance, db/app_settings.py, FR-10.4): the
@@ -35,7 +36,7 @@ import asyncpg
 
 from db.app_settings import AppSettings
 from db.repositories.app_settings import load_app_settings
-from db.repositories.dwellings import DwellingRepository, HouseNumbersDiffer
+from db.repositories.dwellings import DwellingRepository, MergeRefused
 from db.repositories.matches import (
     LATITUDE_TOLERANCE, LONGITUDE_TOLERANCE, MATCH, POSSIBLE, MatchRepository,
 )
@@ -174,14 +175,15 @@ async def match_new_listing(pool: asyncpg.Pool, listing_id: str,
         confidence, basis = verdict
         stored = await matches.record(listing_id, other_id, confidence, basis)
         if stored is None:
-            logger.info("Listing match left rejected", extra={"listing_id": listing_id, "other_listing_id": other_id})
+            logger.info("Listing match left as set by hand",
+                        extra={"listing_id": listing_id, "other_listing_id": other_id})
             continue
         result = MatchResult(listing_id, other_id, stored["confidence"], stored["match_basis"], stored["inserted"])
         if stored["confidence"] == MATCH:
             try:
                 result.dwelling_id = await dwellings.merge_listings(listing_id, other_id)
-            except HouseNumbersDiffer as e:
-                logger.warning("Match not merged: different house numbers",
+            except MergeRefused as e:
+                logger.warning("Match not merged",
                                extra={"listing_id": listing_id, "other_listing_id": other_id, "error": str(e)})
         results.append(result)
         logger.info(
