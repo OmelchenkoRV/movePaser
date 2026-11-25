@@ -6,8 +6,8 @@ FR-7.7, FR-7.13).
 import pytest
 
 from db.photo_matching import (
-    NEAR, WIDE, PhotoMatch, PhotoSettings, box_degrees, closest_misses, distance_band, metres_apart, photo_pairs,
-    usable_photos, wide_candidate,
+    LOW_SHARE, NEAR, WIDE, PhotoMatch, PhotoSettings, box_degrees, closest_misses, distance_band, held_back,
+    metres_apart, photo_pairs, usable_photos, wide_candidate,
 )
 from db.repositories.photos import gallery_size, share_text
 
@@ -125,3 +125,32 @@ class TestGallerySize:
     def test_older_values_count_the_photos_stored(self):
         assert gallery_size('{"keys": ["k0", "k1"], "count": 2}') == 2
         assert gallery_size(["k0"]) == 1
+
+
+class TestHeldBack:
+    """FR-7.6: below the share, a photo match goes to review, until tier 2
+    checks the rooms (FR-7.20)."""
+    S = PhotoSettings()
+
+    def test_the_default_share_is_half(self):
+        assert self.S.merge_min_share == 0.5
+
+    @pytest.mark.parametrize("pairs, compared, reason", [
+        (2, 19, LOW_SHARE),         # two neighbours sharing two aerial shots: 11%
+        (4, 9, LOW_SHARE),          # 44%
+        (2, 4, None),               # exactly half merges
+        (10, 12, None),             # a relist reusing its gallery
+        (2, 2, None),
+        (2, 0, LOW_SHARE),          # nothing compared: never merge on that
+    ])
+    def test_the_share_decides(self, pairs, compared, reason):
+        assert held_back(None, pairs, compared, self.S) == reason
+
+    @pytest.mark.parametrize("block", ["same_agent", "different_house_numbers"])
+    def test_a_block_keeps_its_own_reason(self, block):
+        assert held_back(block, 10, 12, self.S) == block
+        assert held_back(block, 2, 19, self.S) == block
+
+    def test_the_share_is_a_setting(self):
+        assert held_back(None, 2, 19, PhotoSettings(merge_min_share=0.1)) is None
+        assert held_back(None, 10, 12, PhotoSettings(merge_min_share=0.9)) == LOW_SHARE

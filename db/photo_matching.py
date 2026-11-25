@@ -25,7 +25,12 @@ only, never with every listing:
   error: their photo match is stored as POSSIBLE for review and nothing
   merges. Two live listings of one agent never merge either (FR-4.4),
   but shared photos are evidence of a relist the agent left up, so they
-  are stored as POSSIBLE for review too.
+  are stored as POSSIBLE for review too;
+- a pair whose matching photos are fewer than half of those compared is
+  stored as POSSIBLE for review too, until tier 2 checks the rooms
+  (FR-7.6, FR-7.20). Wide shots of a street are reused across
+  neighbours, and the share alone cannot tell them from one house whose
+  photos were taken again: both cases have matched 2 of 19.
 
 The numbers above are the defaults. They are settings (photo.* and
 location.* in db/app_settings.py, FR-10.4): match_photos() and
@@ -44,8 +49,8 @@ from db.repositories.app_settings import load_app_settings
 from db.repositories.dwellings import DwellingRepository, HouseNumbersDiffer
 from db.repositories.matches import LATITUDE_TOLERANCE, LONGITUDE_TOLERANCE, MATCH, POSSIBLE, MatchRepository
 from db.repositories.photos import (
-    FREQUENT_HASH_DWELLINGS, MAX_HASH_DISTANCE, MIN_PHOTO_PAIRS, WHITE_CANVAS_SHARE, WIDE_CANDIDATE_METRES,
-    frequent_hashes, hashes_for,
+    FREQUENT_HASH_DWELLINGS, MAX_HASH_DISTANCE, MERGE_MIN_SHARE, MIN_PHOTO_PAIRS, WHITE_CANVAS_SHARE,
+    WIDE_CANDIDATE_METRES, frequent_hashes, hashes_for,
 )
 from db.repositories.watchlist import WatchlistRepository
 from utils.address_parts import normalise_street
@@ -69,6 +74,7 @@ class PhotoSettings:
     frequent_after: int = FREQUENT_HASH_DWELLINGS
     white_canvas: float = WHITE_CANVAS_SHARE
     wide_metres: float = WIDE_CANDIDATE_METRES
+    merge_min_share: float = MERGE_MIN_SHARE            # FR-7.6
     latitude_tolerance: float = LATITUDE_TOLERANCE      # the NEAR band, as in FR-4.3
     longitude_tolerance: float = LONGITUDE_TOLERANCE
 
@@ -78,7 +84,8 @@ class PhotoSettings:
         return cls(
             max_distance=values.max_hash_distance, min_pairs=values.min_photo_pairs,
             frequent_after=values.frequent_hash_dwellings, white_canvas=values.white_canvas_share,
-            wide_metres=values.wide_candidate_metres, latitude_tolerance=values.latitude_tolerance,
+            wide_metres=values.wide_candidate_metres, merge_min_share=values.merge_min_share,
+            latitude_tolerance=values.latitude_tolerance,
             longitude_tolerance=values.longitude_tolerance,
         )
 
@@ -105,11 +112,27 @@ class PhotoMatch:
     compared: int = 0                       # usable photos on the smaller side
     stored: bool = False                    # False on a dry run, or for a rejected pair
     dwelling_id: Optional[int] = None       # the surviving dwelling after a merge
-    reason: Optional[str] = None            # why it is POSSIBLE: same_agent, different_house_numbers
+    reason: Optional[str] = None            # why it is POSSIBLE: same_agent, different_house_numbers, low_share
 
     @property
     def share(self) -> float:
         return len(self.pairs) / self.compared if self.compared else 0.0
+
+
+# FR-7.6: too few of the photos match to merge on photos alone.
+LOW_SHARE = "low_share"
+
+
+def held_back(blocked_reason: Optional[str], pairs: int, compared: int, settings: PhotoSettings) -> Optional[str]:
+    """Why a photo match of `pairs` matching photos, of `compared` on the
+    smaller side, is stored as POSSIBLE rather than merged, or None to
+    merge. A blocked pair keeps its own reason; otherwise a share below
+    settings.merge_min_share holds it back (FR-7.6)."""
+    if blocked_reason:
+        return blocked_reason
+    if not compared or pairs / compared < settings.merge_min_share:
+        return LOW_SHARE
+    return None
 
 
 def usable_photos(hashes: Sequence[Dict], frequent: Set[int], settings: PhotoSettings) -> Usable:
@@ -260,6 +283,7 @@ async def match_photos(
         if len(pairs) < settings.min_pairs:
             continue
         compared = min(len(mine.photos), len(theirs.photos))
+        reason = held_back(reason, len(pairs), compared, settings)
         result = PhotoMatch(listing_id, other_id, pairs, POSSIBLE if reason else MATCH, compared=compared,
                             reason=reason)
         found.append(result)
@@ -302,6 +326,7 @@ class Comparison:
     usable: Tuple[int, int] = (0, 0)    # photos that take part, per side
     misses: Tuple[List, List] = ([], [])    # per side: (key, closest other key, bits), see closest_misses
     settings: PhotoSettings = PhotoSettings()   # the settings it was compared with
+    reason: Optional[str] = None        # why would_store is POSSIBLE: the block, or LOW_SHARE
 
     @property
     def compared(self) -> int:
@@ -327,16 +352,17 @@ async def compare_listings(pool: asyncpg.Pool, listing_id: str, other_id: str,
     pairs = photo_pairs(mine.photos, theirs.photos, settings.max_distance)
     same_kind = a["bedrooms"] == b["bedrooms"] and a["property_type_id"] == b["property_type_id"]
     candidate = same_kind and wide_candidate(a, b, settings.wide_metres)
-    reason = blocked(a, b)
-    would = None
+    block = blocked(a, b)
+    would = reason = None
     if candidate and len(pairs) >= settings.min_pairs:
+        reason = held_back(block, len(pairs), min(len(mine.photos), len(theirs.photos)), settings)
         would = POSSIBLE if reason else MATCH
     return Comparison(
-        listing_id, other_id, candidate, reason, metres_apart(a, b),
+        listing_id, other_id, candidate, block, metres_apart(a, b),
         (len(hashes.get(listing_id, [])), len(hashes.get(other_id, []))),
         (mine.white_canvas, theirs.white_canvas), (mine.frequent, theirs.frequent), pairs, would,
         (len(mine.photos), len(theirs.photos)),
         (closest_misses(mine.photos, theirs.photos, pairs),
          closest_misses(theirs.photos, mine.photos, [(p[1], p[0], p[2]) for p in pairs])),
-        settings,
+        settings, reason,
     )

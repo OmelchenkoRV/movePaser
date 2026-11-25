@@ -9,13 +9,15 @@ The photos are synthetic (tests/fixtures/photos.py) and fingerprinted
 with the real hash, except where a test needs two hashes a set number of
 bits apart.
 """
+import random
 from datetime import timedelta
 
 import asyncpg
 import pytest
 
 from db.config import DB_CONFIG
-from db.photo_matching import PHOTO_HASH, compare_listings, match_photos
+from db.photo_matching import LOW_SHARE, PHOTO_HASH, compare_listings, match_photos
+from db.repositories.app_settings import AppSettingsRepository
 from db.repositories.dwellings import DwellingRepository
 from db.repositories.listings import ListingRepository
 from db.repositories.matches import MatchRepository
@@ -431,3 +433,88 @@ async def test_backfill_whitest_compare_report_and_match(pool, monkeypatch, caps
     await cli.report(pool)
     out = capsys.readouterr().out
     assert "MATCH by PHOTO_HASH" in out
+
+
+# ---------------------------------------------------------------------------
+# A low share goes to review (FR-7.6, AC-44)
+# ---------------------------------------------------------------------------
+
+AERIAL_1, AERIAL_2 = 0x0F0F_3C3C_5A5A_6969, 0x3333_5555_0F0F_7777
+
+
+def _gallery(seed, count):
+    """Photos of a house: hashes far from any other house's."""
+    rng = random.Random(seed)
+    return [rng.getrandbits(62) for _ in range(count)]
+
+
+async def _neighbours(pool):
+    """Two terraced houses 8 m apart whose adverts share two identical
+    aerial shots and nothing else: 2 of 19 photos (11%)."""
+    a, b = IDS[0], IDS[1]
+    await _scraped(pool, a, "ITEST-P-ROMANS")
+    await _scraped(pool, b, "ITEST-P-DAVIS", metres_north=8)
+    await _rows(pool, a, [(h, 0.1) for h in _gallery(1, 34) + [AERIAL_1, AERIAL_2]])
+    rooms = _gallery(2, 17)
+    await _rows(pool, b, [(h, 0.1) for h in [rooms[0], AERIAL_1, *rooms[1:], AERIAL_2]])
+    return a, b
+
+
+async def test_ac44_neighbours_sharing_two_aerial_shots_go_to_review(pool):
+    a, b = await _neighbours(pool)
+    [found] = await match_photos(pool, b)
+    assert (found.other_listing_id, len(found.pairs), found.compared) == (a, 2, 19)
+    assert (found.confidence, found.reason, found.dwelling_id) == ("POSSIBLE", LOW_SHARE, None)
+    assert await _dwelling(pool, a) != await _dwelling(pool, b)
+    stored = await MatchRepository(pool).get(a, b)
+    assert (stored["confidence"], stored["match_basis"], stored["photo_matches"], stored["photos_compared"]) == (
+        "POSSIBLE", PHOTO_HASH, 2, 19)
+
+    compared = await compare_listings(pool, a, b)
+    assert (compared.would_store, compared.reason, compared.blocked) == ("POSSIBLE", LOW_SHARE, None)
+
+
+async def test_the_share_is_a_setting(pool):
+    a, b = await _neighbours(pool)
+    await AppSettingsRepository(pool).set("photo.merge_min_share", 0.1)
+    try:
+        [found] = await match_photos(pool, b)
+    finally:
+        await AppSettingsRepository(pool).reset("photo.merge_min_share")
+    assert (found.confidence, found.reason) == ("MATCH", None)
+    assert await _dwelling(pool, a) == await _dwelling(pool, b)
+
+
+async def test_a_relist_that_reuses_its_gallery_still_merges(pool):
+    a, b = IDS[0], IDS[1]
+    await _scraped(pool, a, "ITEST-P-ROMANS")
+    await _scraped(pool, b, "ITEST-P-DAVIS", metres_north=8)
+    photos = _gallery(4, 12)
+    await _rows(pool, a, [(h, 0.1) for h in photos])
+    await _rows(pool, b, [(h, 0.1) for h in photos[:10] + _gallery(5, 2)])
+    [found] = await match_photos(pool, b)
+    assert (len(found.pairs), found.compared, found.confidence) == (10, 12, "MATCH")
+    assert await _dwelling(pool, a) == await _dwelling(pool, b)
+
+
+async def test_merges_below_the_share_are_listed_until_confirmed(pool, capsys):
+    import manage_photos as cli
+    a, b = await _neighbours(pool)
+    c = IDS[2]
+    await _scraped(pool, c, "ITEST-P-ROMANS", building="Itest Other Road")
+    matches = MatchRepository(pool)
+    # Merged before the share held such matches back.
+    await matches.record(a, b, "MATCH", PHOTO_HASH, 2, 19)
+    await DwellingRepository(pool).merge_listings(a, b)
+    await matches.record(a, c, "MATCH", PHOTO_HASH, 10, 12)
+
+    assert [(r["listing_id_a"], r["listing_id_b"]) for r in await matches.low_share_merges(0.5)] == [(a, b)]
+    await cli.low_share(pool)
+    out = capsys.readouterr().out
+    assert f"{a} ~ {b}   2 of 19 photos match (11%)" in out and "Total: 1." in out
+
+    await DwellingRepository(pool).confirm(a, b)
+    assert (await matches.get(a, b))["match_basis"] == "MANUAL"
+    assert await matches.low_share_merges(0.5) == []
+    await cli.low_share(pool)
+    assert "No photo merge below 50%" in capsys.readouterr().out

@@ -38,6 +38,12 @@ FREQUENT_HASH_DWELLINGS = 5     # FR-7.3: a hash in more dwellings is ignored
 # drawings, so 0.50 stays.
 WHITE_CANVAS_SHARE = 0.50
 WIDE_CANDIDATE_METRES = 200     # FR-7.7: pins this far apart, same street
+# FR-7.6: below this share of matching photos (of those compared on the
+# smaller side) a photo match is stored as POSSIBLE for review and merges
+# nothing, until tier 2 checks the rooms (FR-7.20). Wide shots of a street
+# are reused across neighbours: two terraced houses 8 m apart shared two
+# identical aerial photos and nothing else, 2 of 19, and merged.
+MERGE_MIN_SHARE = 0.5
 
 # (image_key, phash, white_ratio)
 HashRow = Tuple[str, int, float]
