@@ -17,7 +17,7 @@ import pytest
 import manage_photos as cli
 import workers.task_queue as task_queue
 from db.repositories.floorplans import (
-    areas_for, record, stored_urls, to_backfill, to_map, to_read, walls_for,
+    areas_for, measured_sizes, record, stored_urls, to_backfill, to_map, to_read, walls_for,
 )
 from db.repositories.matches import MatchRepository
 from tests.fixtures.floorplans import HOUSE_B, ROOMS_SQFT, encoded, plan, printed_plan
@@ -213,16 +213,22 @@ async def test_fr719_the_task_stores_each_plan_s_floor_area(db, monkeypatch):
         assert await areas_for(conn, [IDS[0]]) == {IDS[0]: [(key, 874, "TOTAL")]}
 
 
-async def test_fr414_the_matcher_takes_the_largest_printed_total(db):
+@pytest.mark.parametrize("plans, measured", [
+    ([(874, "TOTAL")], 874),                                    # one plan
+    ([(874, "TOTAL"), (880, "TOTAL")], 880),                    # one total, printed twice
+    ([(541, "TOTAL"), (385, "TOTAL")], None),                   # one floor each (GIRAFFE360)
+    ([(874, "TOTAL"), (950, "ROOMS")], None),                   # a plan without a total
+    ([(874, "TOTAL"), (None, None)], None),                     # a plan that gave nothing
+    ([(950, "ROOMS")], None),
+])
+async def test_fr414_a_listing_s_plans_give_its_size_when_every_one_prints_the_same_total(db, plans, measured):
     await _scraped(db, IDS[0], "ITEST-M-ROMANS", size=1020)
     async with db.acquire() as conn:
-        await record(conn, IDS[0], [
-            (f"floorplans/{IDS[0]}/a.png", "https://media/a", None, 874, "TOTAL"),
-            (f"floorplans/{IDS[0]}/b.png", "https://media/b", None, 880, "TOTAL"),
-            (f"floorplans/{IDS[0]}/c.png", "https://media/c", None, 950, "ROOMS"),     # a rooms' sum is not used
-        ])
+        await record(conn, IDS[0], [(f"floorplans/{IDS[0]}/{n}.png", f"https://media/{n}", None, sqft, source)
+                                    for n, (sqft, source) in enumerate(plans)])
+        assert await measured_sizes(conn, [IDS[0]]) == {IDS[0]: measured}
     features = await MatchRepository(db).features(IDS[0])
-    assert (features["measured_size"], features["size"]) == (880, 1020)
+    assert (features["measured_size"], features["size"]) == (measured, 1020)
 
 
 @needs_tesseract
@@ -231,7 +237,12 @@ async def test_floorplan_areas_reads_the_plans_without_one(db, monkeypatch, caps
     images = {f"floorplans/{IDS[0]}/total.jpeg": encoded(printed_plan(), "JPEG"),
               f"floorplans/{IDS[1]}/rooms.jpeg": encoded(printed_plan(None), "JPEG"),
               f"floorplans/{IDS[2]}/neither.png": encoded(printed_plan(None, sizes=False)),
-              f"floorplans/{IDS[3]}/broken.png": b"not a picture"}
+              f"floorplans/{IDS[3]}/broken.png": b"not a picture",
+              # a house drawn one floor per image, each with its own total
+              f"floorplans/{IDS[5]}/floor0.jpeg": encoded(printed_plan(
+                  "TOTAL FLOOR AREA : 541 sq.ft. (50.3 sq.m.) approx."), "JPEG"),
+              f"floorplans/{IDS[5]}/floor1.jpeg": encoded(printed_plan(
+                  "TOTAL FLOOR AREA : 385 sq.ft. (35.8 sq.m.) approx."), "JPEG")}
     async with db.acquire() as conn:
         for key in images:
             await record(conn, key.split("/")[1], [(key, f"https://media/{key}", None)])
@@ -242,17 +253,20 @@ async def test_floorplan_areas_reads_the_plans_without_one(db, monkeypatch, caps
     assert await cli.floorplan_areas(db, everything=False, limit=None, dry_run=True) == 0
     assert "Dry run: nothing stored." in capsys.readouterr().out
     async with db.acquire() as conn:
-        assert len([x for x in await to_read(conn) if x[0] in IDS]) == 4
+        assert len([x for x in await to_read(conn) if x[0] in IDS]) == 6
 
     assert await cli.floorplan_areas(db, everything=False, limit=None, dry_run=False) == 0
     out = capsys.readouterr().out
     assert f"floorplans/{IDS[2]}/neither.png: no total printed, and 0 room size(s) read. OCR read:" in out
     assert f"floorplans/{IDS[3]}/broken.png: could not be read" in out
-    assert ("Read 4 floorplan(s): 1 printed a total, 1 gave their rooms' sum, 1 gave no floor area, "
+    assert ("Read 6 floorplan(s): 3 printed a total, 1 gave their rooms' sum, 1 gave no floor area, "
             "1 could not be read.") in out
-    assert ("Listings with a printed total: 1. With an agent's size too: 1, of which 0 within 5% and "
-            "1 further apart; 0 with no agent's size") in out
+    assert ("Listings with a printed total: 2. Their plans give the size of 1, every plan printing one total; "
+            "1 give none") in out
+    assert ("Of the 1, with an agent's size too: 1, of which 0 within 5% and 1 further apart; "
+            "0 with no agent's size") in out
     assert f"  {IDS[0]}: plan 874 sq ft, agent 1,020 sq ft (14% apart)" in out
+    assert f"  {IDS[5]}: no size from its plans: 541 sq ft printed; 385 sq ft printed" in out
     async with db.acquire() as conn:
         areas = await areas_for(conn, IDS[:5])
         assert [x for x in await to_read(conn) if x[0] in IDS] == [

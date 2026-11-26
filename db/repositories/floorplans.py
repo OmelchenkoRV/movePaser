@@ -150,6 +150,37 @@ async def areas_for(conn: asyncpg.Connection,
     return result
 
 
+# FR-4.14, FR-7.19: the size a listing's plans give it, which the
+# location rule prefers to the agent's figure. A plan's total is its own
+# drawing's: GIRAFFE360 draws a house one floor per image, each with its
+# own "Approximate total area", so the largest total of a listing can be
+# one floor. A listing's plans give a size only when every one of them
+# printed a total and they agree within SIZE_AGREE (one drawing, or one
+# total repeated); else the agent's size counts. Measured on 26 November
+# 2026: six listings had a floor's area taken for the house's, 344 to 541
+# sq ft against agents' 721 to 1,279.
+SIZE_AGREE = 0.02
+
+
+def measured_size_sql(alias: str = "f") -> str:
+    """The aggregate that gives a listing's measured size over its rows of
+    listing_floorplans (named alias), or NULL."""
+    f = alias
+    return (f"CASE WHEN count(*) = count(*) FILTER (WHERE {f}.area_source = 'TOTAL') "
+            f"AND max({f}.area_sqft) <= min({f}.area_sqft) * {1 + SIZE_AGREE} THEN max({f}.area_sqft) END")
+
+
+async def measured_sizes(conn: asyncpg.Connection, listing_ids: Sequence[str]) -> Dict[str, Optional[int]]:
+    """{listing_id: the size its plans give, or None} for the listings with
+    a stored plan (measured_size_sql)."""
+    rows = await conn.fetch(
+        f"""SELECT f.listing_id, {measured_size_sql()} AS measured FROM listing_floorplans f
+            WHERE f.listing_id = ANY($1::text[]) GROUP BY f.listing_id""",
+        list(listing_ids),
+    )
+    return {r["listing_id"]: r["measured"] for r in rows}
+
+
 def area_text(area_sqft: Optional[int], area_source: Optional[str]) -> str:
     """'874 sq ft printed', '612 sq ft from its rooms', or 'no floor area'."""
     if area_sqft is None:
