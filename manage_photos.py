@@ -10,7 +10,7 @@ Usage:
     python manage_photos.py low-share
     python manage_photos.py floorplans [--listing ID ...] [--limit N] [--dry-run]
     python manage_photos.py floorplan-walls [--all] [--limit N]
-    python manage_photos.py floorplan-areas [--all] [--limit N] [--dry-run]
+    python manage_photos.py floorplan-areas [--all | --without-total] [--limit N] [--dry-run]
     python manage_photos.py floorplan-match [--listing ID ...] [--apply]
     python manage_photos.py floorplan-report [--top N] [--no-colours]
 
@@ -63,8 +63,9 @@ match     run photo matching on every listing with hashes, or on the given
 floorplan-areas  read the floor area of each stored floorplan that has none
           (FR-7.19, utils/floorplan_area.py): the total printed on it, or
           the sum of its rooms. Plans stored before the floorplan task read
-          them, and plans that gave none, are read; --all reads every plan
-          again, after a change to how areas are read. Lists the plans that
+          them, and plans that gave none, are read; --without-total also
+          reads again those that gave only their rooms' sum, and --all
+          every plan, after a change to how areas are read. Lists the plans that
           gave no figure, with what OCR read about an area, and ends with
           how the printed totals compare with the agents' sizes. --dry-run
           stores nothing.
@@ -342,13 +343,15 @@ UNREAD_SHOWN = 20
 SIZES_AGREE = 0.05
 
 
-async def floorplan_areas(pool, everything: bool, limit: Optional[int], dry_run: bool) -> int:
-    """FR-7.19: read the floor area of stored plans without one, or of
-    every plan, and compare the printed totals with the agents' sizes."""
+async def floorplan_areas(pool, everything: bool, limit: Optional[int], dry_run: bool,
+                          without_total: bool = False) -> int:
+    """FR-7.19: read the floor area of stored plans without one (with
+    without_total, also those with only their rooms' sum), or of every
+    plan, and compare the printed totals with the agents' sizes."""
     from db.repositories.floorplans import set_area, to_read
     from utils.floorplan_area import TOTAL, read_area
     async with pool.acquire() as conn:
-        todo = await to_read(conn, everything, limit)
+        todo = await to_read(conn, everything, limit, without_total)
     if not todo:
         print("No stored floorplan is waiting for its floor area.")
         return 0
@@ -751,7 +754,10 @@ def build_parser() -> argparse.ArgumentParser:
     fw.add_argument("--limit", type=int, help="at most this many plans")
 
     fa = sub.add_parser("floorplan-areas", help="read the floor area of stored floorplans")
-    fa.add_argument("--all", action="store_true", help="read every plan again")
+    which = fa.add_mutually_exclusive_group()
+    which.add_argument("--all", action="store_true", help="read every plan again")
+    which.add_argument("--without-total", action="store_true",
+                       help="read again the plans that gave no total, only their rooms' sum or nothing")
     fa.add_argument("--limit", type=int, help="at most this many plans")
     fa.add_argument("--dry-run", action="store_true", help="read the plans, store nothing")
 
@@ -793,7 +799,7 @@ async def run(args) -> int:
         if args.command == "floorplan-areas":
             if args.limit is not None and args.limit < 1:
                 raise UsageError("--limit must be at least 1")
-            return await floorplan_areas(pool, args.all, args.limit, args.dry_run)
+            return await floorplan_areas(pool, args.all, args.limit, args.dry_run, args.without_total)
         if args.command == "floorplan-match":
             return await floorplan_match(pool, listings, args.apply)
         if args.command == "floorplan-report":

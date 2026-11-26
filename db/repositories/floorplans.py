@@ -112,15 +112,16 @@ async def set_walls(conn: asyncpg.Connection, listing_id: str, image_key: str, w
 
 
 async def to_read(conn: asyncpg.Connection, everything: bool = False,
-                  limit: Optional[int] = None) -> List[Tuple[str, str]]:
-    """(listing_id, image_key) of the plans without a floor area, or of
-    every plan (FR-7.19)."""
+                  limit: Optional[int] = None, without_total: bool = False) -> List[Tuple[str, str]]:
+    """(listing_id, image_key) of the plans without a floor area, with
+    without_total also those with only their rooms' sum, or of every plan
+    (FR-7.19)."""
     rows = await conn.fetch(
         """SELECT listing_id, image_key FROM listing_floorplans
-           WHERE $1 OR area_sqft IS NULL
+           WHERE $1 OR area_sqft IS NULL OR ($3 AND area_source = 'ROOMS')
            ORDER BY listing_id, image_key
            LIMIT $2""",
-        everything, limit,
+        everything, limit, without_total,
     )
     return [(r["listing_id"], r["image_key"]) for r in rows]
 
