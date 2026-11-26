@@ -322,6 +322,29 @@ ntfy (`binwiederhier/ntfy`) and Caddy run beside the worker in production (`dock
 
 Until step 4, every scrape logs `Watchlist pushes are off: NTFY_TOPIC is not set` and sends nothing. Once the topic is set, the first push step sends the changes of the last 7 days that were never pushed.
 
+### Preparing the server for tier 2 photo matching
+
+Tier 2 compares photos by embeddings from a small image model, stored with pgvector in PostgreSQL. PostgreSQL runs on the VPS itself, not in a container, so both one-time steps are taken there (NFR-12):
+
+1. A swap file, so a memory peak while the model runs slows the VPS down instead of killing a process. The VPS has 7.7 GiB of memory, and the swap file is 4 GiB, used only under pressure:
+
+   ```bash
+   fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+   grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+   echo 'vm.swappiness=10' > /etc/sysctl.d/99-movepaser-swap.conf && sysctl -p /etc/sysctl.d/99-movepaser-swap.conf
+   ```
+
+2. pgvector for the server's PostgreSQL major version (`postgresql-17-pgvector` from the PostgreSQL apt repository, 0.8.7 in November 2026), and the extension created in the movePaser database by the `postgres` superuser. Revisions that add vector columns then find it there, whatever rights the application's own database user has:
+
+   ```bash
+   apt-get install -y postgresql-17-pgvector
+   cd /opt/movepaser && DB=$(grep -E '^DB_NAME=' .env.prod | cut -d= -f2- | tr -d '"\r')
+   sudo -u postgres psql -d "$DB" -Atc "CREATE EXTENSION IF NOT EXISTS vector" \
+     -c "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
+   ```
+
+CI runs its PostgreSQL from `pgvector/pgvector:0.8.7-pg17`, the same versions, and `tests/integration/test_pgvector.py` checks the extension: cosine distance, and an HNSW index on 384-dimension vectors. After an upgrade of the package, `ALTER EXTENSION vector UPDATE` in the movePaser database moves the extension to the new version.
+
 ### Management API
 
 A small FastAPI app (`api/`, started by `run_api.py`) runs as a second container from the worker's image (`api` in `docker-compose.prod.yml`) and calls the same repositories as the CLIs. It publishes no port: Caddy serves it over HTTPS at `https://<NTFY_DOMAIN>/api/`, beside ntfy. Every route but the health check needs the bearer token from `API_TOKEN`, each client address gets 30 requests a minute (then 429 with `Retry-After`), listing IDs must be digits only, and every write is logged with its route and outcome (`logger: api.audit` in Loki). The watchlist routes run the same commands as `manage_watchlist.py` (`db/watchlist_commands.py`), so they follow the same rules and limits.

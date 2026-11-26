@@ -91,7 +91,8 @@ jobs:
 
     services:
       postgres:
-        image: postgres:17
+        # PostgreSQL 17 with pgvector 0.8.7, as on the VPS (#167, NFR-12)
+        image: pgvector/pgvector:0.8.7-pg17
         env:
           POSTGRES_DB: rightmove_test
           POSTGRES_USER: postgres
@@ -165,7 +166,8 @@ jobs:
 
     services:
       postgres:
-        image: postgres:17
+        # PostgreSQL 17 with pgvector 0.8.7, as on the VPS (#167, NFR-12)
+        image: pgvector/pgvector:0.8.7-pg17
         env:
           POSTGRES_DB: rightmove_test
           POSTGRES_USER: postgres
