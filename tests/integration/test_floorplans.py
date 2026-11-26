@@ -260,6 +260,9 @@ async def test_floorplan_areas_reads_the_plans_without_one(db, monkeypatch, caps
     assert areas[IDS[0]][0][1:] == (874, "TOTAL")
     assert areas[IDS[1]][0][1:] == (ROOMS_SQFT, "ROOMS")
     assert areas[IDS[4]][0][1:] == (900, "TOTAL")                       # read before: not read again
+    async with db.acquire() as conn:
+        again = [x[0] for x in await to_read(conn, without_total=True) if x[0] in IDS]
+    assert again == [IDS[1], IDS[2], IDS[3]]                           # the rooms' sum, and the two without any
 
 
 async def test_compare_shows_each_listing_s_floor_area(db, capsys):

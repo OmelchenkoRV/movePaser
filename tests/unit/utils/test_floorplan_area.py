@@ -9,7 +9,7 @@ import shutil
 import pytest
 
 from tests.fixtures.floorplans import AC47_TOTAL, ROOMS_SQFT, encoded, printed_plan
-from utils.floorplan_area import ROOMS, TOTAL, area_from_text, read_area
+from utils.floorplan_area import PASSES, ROOMS, TOTAL, FloorArea, area_from_text, best_of, ocr_text, read_area
 
 pytestmark = pytest.mark.unit
 
@@ -40,6 +40,36 @@ def test_reads_the_printed_total(text, sqft):
     assert (area.sqft, area.source, area.problem) == (sqft, TOTAL, None)
 
 
+# OCR text of production plans (GIRAFFE360, Matterport, Metropix), 26 November 2026.
+@pytest.mark.parametrize("text, sqft, confirmed", [
+    # a unit lost: the pair 998 and 92.7 (x 10.764) is the total; the balconies after it are not
+    ("Approximate total area\u201d\n\n998\n\n92.7 m?\n\nBalconies and terraces\n\n310 ft?\n\n28.8 m?", 998, True),
+    # bare "ft" and "m?", room sizes between them dropped
+    ("Approximate total area 13'4\" x 6'1\" 797 ft? 4.07 x 1.86 m 74 m? Reduced headroom 97 ft?", 797, True),
+    ("Approximate total area\n\n1128 ft\n\n104.7 m?\n\nReduced headroom\n\n15 ft?", 1128, True),
+    ("Approximate total area\u201d\n\n416 ft\n\nLiving Room", 416, False),         # one unit, no ²
+    ("Approximate total area\u201d\n\n788 ft*\n\nFloor 0", 788, False),            # ² read as "*"
+    ("Approximate total area 804 ft?\n74.6 m*", 804, True),
+    # the square feet misread out of bounds: the square metres give it
+    ("TOTAL FLOOR AREA\n4 sq.ft. (42.2 sq.m.) approx.", 454, False),
+    ("APPROX GROSS INTERNAL FLOOR AREA: 109 SQ.M /H70 SQ_FT", 1173, False),
+])
+def test_reads_totals_ocr_has_broken(text, sqft, confirmed):
+    area = area_from_text(text)
+    assert (area.sqft, area.source, area.confirmed) == (sqft, TOTAL, confirmed)
+
+
+def test_a_hyphenated_unit_misread_in_metres_gives_no_total():
+    # "1189 sq-ft. (120.4 sq.m.)": 120.4 is a misread of 110.4, so neither is kept
+    area = area_from_text("TOTAL FLOOR AREA : 1189 sq-ft. (120.4 sq.m.) approx.")
+    assert area.sqft is None
+    assert area.problem.startswith("the square feet and square metres of the total disagree")
+
+
+def test_the_figures_after_balconies_are_not_the_total():
+    assert area_from_text("Approximate total area\nBalconies and terraces\n310 ft?\n28.8 m?").sqft is None
+
+
 @pytest.mark.parametrize("text, problem", [
     ("TOTAL FLOOR AREA: 874 sq.ft. (61.2 sq.m.) approx.", "the square feet and square metres of the total disagree"),
     ("TOTAL FLOOR AREA: 87 sq.ft.", "the total is out of bounds"),
@@ -68,6 +98,45 @@ def test_a_matterport_total_with_no_figure_read_falls_back_to_the_rooms():
     assert (area.sqft, area.source) == (268, ROOMS)
 
 
+def test_a_garden_or_garage_is_no_room():
+    area = area_from_text("Garden 32'10\" x 17' (10.00 x 5.30m)\nKitchen 4.27m x 3.66m\nGarage 5.30 x 2.50m\n"
+                          "Bed 3.20m x 2.90m")
+    assert (area.sqft, area.source, area.rooms) == (268, ROOMS, 2)
+
+
+# ---------------------------------------------------------------------------
+# Over the OCR passes (best_of)
+# ---------------------------------------------------------------------------
+
+def _total(sqft, confirmed):
+    return FloorArea(sqft, TOTAL, confirmed=confirmed)
+
+
+def test_the_first_confirmed_total_ends_the_passes():
+    taken = []
+
+    def readings():
+        for area in (FloorArea(500, ROOMS, rooms=4), _total(874, True), _total(900, True)):
+            taken.append(area)
+            yield area
+    assert best_of(readings()).sqft == 874 and len(taken) == 2
+
+
+def test_a_total_in_one_unit_counts_when_the_passes_agree():
+    assert best_of(iter([_total(780, False), FloorArea(problem="no total printed"), _total(781, False)])).sqft == 780
+
+
+def test_passes_that_read_a_total_differently_give_the_rooms():
+    area = best_of(iter([FloorArea(664, ROOMS, rooms=5), _total(720, False), _total(780, False)]))
+    assert (area.sqft, area.source) == (664, ROOMS)
+    assert area.problem == "the passes read the total differently: 720, 780"
+
+
+def test_without_a_total_the_first_pass_with_rooms_counts():
+    area = best_of(iter([FloorArea(problem="no total printed"), FloorArea(562, ROOMS, rooms=4)]))
+    assert (area.sqft, area.source) == (562, ROOMS)
+
+
 def test_one_room_or_an_implausible_size_is_not_enough():
     assert area_from_text("Bedroom 3.20m x 2.90m").sqft is None
     assert area_from_text("Garden 32.0m x 12.0m\nBed 3.20m x 2.90m").rooms == 1     # a 32 m side is no room
@@ -83,6 +152,26 @@ def test_lines_show_what_ocr_read_about_an_area():
 def test_ac47_reads_the_total_printed_on_a_plan(variant):
     area = read_area(encoded(printed_plan(AC47_TOTAL, **variant), "JPEG"))
     assert (area.sqft, area.source) == (874, TOTAL)
+
+
+@needs_tesseract
+@pytest.mark.parametrize("read_pass", PASSES)
+def test_each_pass_reads_the_plan(read_pass):
+    assert "TOTAL FLOOR AREA" in ocr_text(encoded(printed_plan(AC47_TOTAL), "JPEG"), read_pass)
+
+
+def test_read_area_tries_the_later_passes_when_the_first_reads_no_total(monkeypatch):
+    # As on production plans with a small grey total: the first pass loses
+    # its digits, the enlarged pass reads them. OCR is stood in for.
+    import utils.floorplan_area as floorplan_area
+    texts = {PASSES[0]: "TOTAL FLOOR AREA / sq.ft. (7 / sq.m.) approx.",
+             PASSES[1]: "TOTAL FLOOR AREA : 782 sq.ft. (72.7 sq.m.) approx.",
+             PASSES[2]: "never read"}
+    read = []
+    monkeypatch.setattr(floorplan_area, "ocr_text", lambda data, read_pass: read.append(read_pass) or texts[read_pass])
+    area = floorplan_area.read_area(b"a plan")
+    assert (area.sqft, area.source, area.confirmed) == (782, TOTAL, True)
+    assert read == list(PASSES[:2])
 
 
 @needs_tesseract
