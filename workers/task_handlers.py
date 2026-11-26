@@ -330,6 +330,75 @@ async def _match_photos_after_images(listing_id: str, task_id: Optional[int]) ->
         return {'error': f"{type(e).__name__}: {e}"}
 
 
+async def _queue_embedding(listing_id: str) -> Dict[str, Any]:
+    """FR-7.8: queue the embedding task for the listing's new photos, when
+    the model is in place (the worker's image has it; a development
+    machine may not). Never raises: the photos are stored, and
+    manage_photos.py embed reaches any left out."""
+    try:
+        from utils.image_embedding import model_available
+        if not model_available():
+            return {'skipped': 'no_model'}
+        from workers.task_queue import trigger_embedding
+        return {'task_id': await trigger_embedding(listing_id)}
+    except Exception as e:
+        logger.warning("Could not queue the embedding task",
+                       extra={"listing_id": listing_id, "error": f"{type(e).__name__}: {e}"}, exc_info=True)
+        return {'error': f"{type(e).__name__}: {e}"}
+
+
+async def embedding_handler(payload: Dict[str, Any], task_id: Optional[int] = None) -> Dict[str, Any]:
+    """FR-7.8, FR-7.12, NFR-12: embed a listing's stored photos for tier 2
+    and record them in listing_image_embeddings. Payload: listing_id. The
+    photos are those tier 1 hashed, less white-canvas images (FR-7.13);
+    photos embedded before are skipped, so a task queued twice embeds each
+    once. The model runs in a child process (workers/embedding_tasks.py),
+    never in this one, which also runs the browser. Skips, without
+    failing, when the model file is missing; raises when the child fails,
+    so the task is retried."""
+    listing_id = payload.get('listing_id')
+    from utils.image_embedding import MODEL, model_available
+    if not model_available():
+        logger.warning("Embedding skipped: the model file is missing",
+                       extra={"task_id": task_id, "listing_id": listing_id})
+        return {'status': 'skipped', 'listing_id': listing_id, 'reason': 'no_model'}
+
+    from db.repositories.app_settings import load_app_settings
+    from db.repositories.embeddings import record, to_embed
+    from workers.embedding_tasks import embed_images, read_photos
+
+    conn = await asyncpg.connect(**DB_CONFIG)
+    try:
+        settings = await load_app_settings(conn)
+        keys = await to_embed(conn, listing_id, MODEL, settings.white_canvas_share)
+        photos: Dict[str, bytes] = {}
+        missing: List[str] = []
+        rows: List[Any] = []
+        if keys:
+            loop = asyncio.get_event_loop()
+            photos, missing = await loop.run_in_executor(None, lambda: read_photos(keys))
+            order = [key for key in keys if key in photos]
+            vectors = await embed_images([photos[key] for key in order])
+            rows = [(key, vector) for key, vector in zip(order, vectors) if vector is not None]
+            await record(conn, listing_id, MODEL, rows)
+    finally:
+        await conn.close()
+
+    if task_id:
+        from workers.scheduler import handle_task_completion
+        await handle_task_completion(task_id)
+
+    result = {
+        'status': 'success',
+        'listing_id': listing_id,
+        'embedded': len(rows),
+        'not_images': len(photos) - len(rows),
+        'unread': len(missing),
+    }
+    logger.info("Photos embedded", extra={"task_id": task_id, **result})
+    return result
+
+
 async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) -> Dict[str, Any]:
     """
     Handle image download tasks
@@ -337,7 +406,9 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
     Replaces: workers.image_tasks.download_property_images
 
     After the images are stored, the listing's photos are matched against
-    its candidates (FR-7.5); the result is under 'photos'.
+    its candidates (FR-7.5); the result is under 'photos'. When any were
+    hashed, the embedding task is queued for them (FR-7.8); its id is
+    under 'embedding'.
 
     Args:
         payload: Task payload with 'listing_id' and 'image_urls' keys
@@ -382,6 +453,8 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
         )
 
         photos = await _match_photos_after_images(listing_id, task_id)
+        hashed = result.get('images_hashed', 0) if isinstance(result, dict) else 0
+        embedding = await _queue_embedding(listing_id) if hashed else {'skipped': 'nothing_hashed'}
 
         # Trigger next task in chain if exists
         if task_id:
@@ -392,8 +465,9 @@ async def image_handler(payload: Dict[str, Any], task_id: Optional[int] = None) 
             'status': 'success',
             'listing_id': listing_id,
             'images_saved': images_saved,
-            'images_hashed': result.get('images_hashed', 0) if isinstance(result, dict) else 0,
+            'images_hashed': hashed,
             'photos': photos,
+            'embedding': embedding,
         }
 
     except Exception:
@@ -791,6 +865,7 @@ TASK_HANDLERS = {
     'email': email_handler,
     'image': image_handler,
     'floorplans': floorplans_handler,
+    'embedding': embedding_handler,
     'cleanup': cleanup_handler,
     'freshness_audit': freshness_audit_handler,
     'watchlist_check': watchlist_check_handler,
