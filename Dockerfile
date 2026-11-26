@@ -39,6 +39,18 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Install Playwright browsers (chromium only for efficiency)
 RUN playwright install chromium
 
+# Tier 2 photo matching (FR-7.8, NFR-12): DINOv2 ViT-S/14 as ONNX, the
+# export of facebook/dinov2-small published as onnx-community/dinov2-small,
+# pinned to its revision and checked by its SHA-256 (88.5 MB). Only the
+# embedding child process loads it (workers/embed_child.py).
+ARG DINOV2_URL=https://huggingface.co/onnx-community/dinov2-small/resolve/ef1fb1005bfd7768839d18080f7038b403506f87/onnx/model.onnx
+ARG DINOV2_SHA256=f22797eabf810a75e41de68d378541ebea372122b25c4ce3ef25ff618250c20a
+RUN mkdir -p /opt/models/dinov2-small \
+    && python -c "import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])" \
+       "${DINOV2_URL}" /opt/models/dinov2-small/model.onnx \
+    && echo "${DINOV2_SHA256}  /opt/models/dinov2-small/model.onnx" | sha256sum -c -
+ENV EMBEDDING_MODEL=/opt/models/dinov2-small/model.onnx
+
 # Copy application code
 COPY . .
 

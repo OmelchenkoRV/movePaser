@@ -14,6 +14,11 @@ python-json-logger==2.0.7
 # NumPy, SciPy and PyWavelets, about 100 MB installed (NFR-12).
 Pillow==10.4.0
 ImageHash==4.3.1
+# Photo matching, tier 2 (phase 8, FR-7.8): DINOv2 ViT-S/14 through ONNX
+# Runtime on CPU, about 50 MB installed (NFR-12). Only the embedding child
+# process imports it (workers/embed_child.py); the model file comes with
+# the Docker image.
+onnxruntime==1.32.0
 # Management API (phase 9, FR-10.1): one more process from this image,
 # run by run_api.py in its own container.
 fastapi==0.115.6

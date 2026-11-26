@@ -12,6 +12,7 @@ Usage:
     python manage_photos.py floorplan-walls [--all] [--limit N]
     python manage_photos.py floorplan-areas [--all | --without-total] [--limit N] [--dry-run]
     python manage_photos.py floorplan-match [--listing ID ...] [--apply]
+    python manage_photos.py embed [--listing ID ...] [--limit N] [--dry-run]
     python manage_photos.py floorplan-report [--top N] [--no-colours]
 
 backfill  fingerprint the photos already in MinIO: a perceptual hash and
@@ -70,6 +71,13 @@ floorplan-areas  read the floor area of each stored floorplan that has none
           how the sizes the plans give compare with the agents' sizes, and
           the listings whose plans give none (FR-4.14). --dry-run stores
           nothing, and compares nothing.
+embed     embed stored photos for tier 2 (FR-7.8), those the embedding
+          task has not: the photos stored before it, or any it left out.
+          The photos tier 1 hashed, less white-canvas images, of every
+          listing with any to embed, or of the given ones, most photos
+          first; --limit takes that many listings. The model runs in
+          child processes of 64 photos each (workers/embedding_tasks.py).
+          --dry-run counts them and embeds none.
 floorplan-match  run floorplan matching (FR-7.17, FR-7.18) on every listing
           with a wall map, or on the given ones: plans stored before the
           floorplan task matched them, or after the setting
@@ -336,6 +344,72 @@ async def floorplan_walls(pool, everything: bool, limit: Optional[int]) -> int:
         empty += wall_share(walls) == 0
     print(f"Mapped {mapped} of {len(todo)} floorplans; {unread} could not be read. "
           f"{empty} have no line dark enough to count as a wall, and match nothing.")
+    return 0
+
+
+# embed: a progress line every this many photos.
+EMBED_PROGRESS = 500
+
+
+async def embed(pool, listing_ids: Optional[List[str]], limit: Optional[int], dry_run: bool) -> int:
+    """FR-7.8: embed the stored photos the embedding task has not."""
+    from db.repositories.app_settings import load_app_settings
+    from db.repositories.embeddings import counts, listings_to_embed, record, to_embed
+    from utils.image_embedding import MODEL, MODEL_PATH, model_available
+    from workers.embedding_tasks import CHILD_BATCH, embed_images
+    settings = await load_app_settings(pool)
+    async with pool.acquire() as conn:
+        before = await counts(conn, MODEL, settings.white_canvas_share)
+        if listing_ids is None:
+            todo = await listings_to_embed(conn, MODEL, settings.white_canvas_share, limit)
+        else:
+            todo = [(x, len(await to_embed(conn, x, MODEL, settings.white_canvas_share))) for x in listing_ids]
+    todo = [(x, n) for x, n in todo if n]
+    photos = sum(n for _, n in todo)
+    print(f"Photos embedded with {MODEL}: {before['embedded']:,}; waiting: {before['waiting']:,}. "
+          f"This run: {photos:,} photo(s) of {len(todo):,} listing(s).")
+    if dry_run or not todo:
+        print("Dry run: nothing embedded." if dry_run else "Nothing to embed.")
+        return 0
+    if not model_available():
+        raise UsageError(f"The model file is missing: {MODEL_PATH} (EMBEDDING_MODEL)")
+
+    client, bucket = _minio()
+    batch: List[Tuple[str, str, bytes]] = []
+    done = {"embedded": 0, "not_images": 0, "unread": 0}
+
+    async def flush() -> None:
+        vectors = await embed_images([data for _, _, data in batch])
+        by_listing: Dict[str, List[Tuple[str, List[float]]]] = {}
+        for (listing_id, key, _), vector in zip(batch, vectors):
+            if vector is None:
+                done["not_images"] += 1
+            else:
+                by_listing.setdefault(listing_id, []).append((key, vector))
+        async with pool.acquire() as conn:
+            for listing_id, rows in by_listing.items():
+                done["embedded"] += await record(conn, listing_id, MODEL, rows)
+        batch.clear()
+
+    reported = 0
+    for listing_id, _ in todo:
+        async with pool.acquire() as conn:
+            keys = await to_embed(conn, listing_id, MODEL, settings.white_canvas_share)
+        for key in keys:
+            try:
+                batch.append((listing_id, key, _read_object(client, bucket, key)))
+            except Exception as e:
+                done["unread"] += 1
+                print(f"  {key}: could not be read ({type(e).__name__})")
+            if len(batch) >= CHILD_BATCH:
+                await flush()
+        if done["embedded"] - reported >= EMBED_PROGRESS:
+            reported = done["embedded"]
+            print(f"  {done['embedded']:,} of {photos:,} embedded")
+    if batch:
+        await flush()
+    print(f"Embedded {done['embedded']:,} photo(s); {done['not_images']} were not images, "
+          f"{done['unread']} could not be read.")
     return 0
 
 
@@ -763,6 +837,11 @@ def build_parser() -> argparse.ArgumentParser:
     fw.add_argument("--all", action="store_true", help="make every map again")
     fw.add_argument("--limit", type=int, help="at most this many plans")
 
+    em = sub.add_parser("embed", help="embed stored photos for tier 2 photo matching")
+    em.add_argument("--listing", action="append", help="only this listing; may be repeated")
+    em.add_argument("--limit", type=int, help="at most this many listings")
+    em.add_argument("--dry-run", action="store_true", help="count the photos, embed none")
+
     fa = sub.add_parser("floorplan-areas", help="read the floor area of stored floorplans")
     which = fa.add_mutually_exclusive_group()
     which.add_argument("--all", action="store_true", help="read every plan again")
@@ -806,6 +885,10 @@ async def run(args) -> int:
             if args.limit is not None and args.limit < 1:
                 raise UsageError("--limit must be at least 1")
             return await floorplan_walls(pool, args.all, args.limit)
+        if args.command == "embed":
+            if args.limit is not None and args.limit < 1:
+                raise UsageError("--limit must be at least 1")
+            return await embed(pool, listings, args.limit, args.dry_run)
         if args.command == "floorplan-areas":
             if args.limit is not None and args.limit < 1:
                 raise UsageError("--limit must be at least 1")

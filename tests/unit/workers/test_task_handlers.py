@@ -126,7 +126,7 @@ class TestGeocodingImportContract:
 class TestTaskHandlersRegistry:
     def test_all_expected_keys_present(self):
         assert set(TASK_HANDLERS.keys()) == {
-            "scraper", "geocoding", "email", "image", "floorplans", "cleanup",
+            "scraper", "geocoding", "email", "image", "floorplans", "embedding", "cleanup",
             "freshness_audit", "watchlist_check",
         }
 

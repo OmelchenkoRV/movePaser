@@ -414,6 +414,12 @@ async def trigger_floorplan_download(listing_id: str, floorplan_urls: List[str],
     )
 
 
+async def trigger_embedding(listing_id: str, priority: int = 0) -> Optional[int]:
+    """FR-7.8, FR-7.12: queue an embedding task for the listing's stored
+    photos. None when the same task is already waiting."""
+    return await enqueue_task('embedding', {'listing_id': listing_id}, priority=priority)
+
+
 async def trigger_image_download(listing_id: str, image_urls: List[str], priority: int = 0) -> int:
     """
     Trigger image download task
