@@ -45,8 +45,11 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 import asyncpg
 
 from db.matching import blocked
+from db.merge_check import LOW_SHARE, MIRRORED_PLANS, ROOMS_DIFFER, decide, rooms_between  # noqa: F401 (re-exported)
 from db.repositories.app_settings import load_app_settings
 from db.repositories.dwellings import DwellingRepository, MergeRefused
+from db.repositories.embeddings import MIN_SIMILARITY
+from db.repositories.floorplans import rooms_for
 from db.repositories.matches import LATITUDE_TOLERANCE, LONGITUDE_TOLERANCE, MATCH, POSSIBLE, MatchRepository
 from db.repositories.photos import (
     FREQUENT_HASH_DWELLINGS, MAX_HASH_DISTANCE, MERGE_MIN_SHARE, MIN_PHOTO_PAIRS, WHITE_CANVAS_SHARE,
@@ -55,6 +58,7 @@ from db.repositories.photos import (
 from db.repositories.watchlist import WatchlistRepository
 from utils.address_parts import normalise_street
 from utils.photo_fingerprint import hash_distance
+from utils.room_comparison import RoomComparison
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +79,7 @@ class PhotoSettings:
     white_canvas: float = WHITE_CANVAS_SHARE
     wide_metres: float = WIDE_CANDIDATE_METRES
     merge_min_share: float = MERGE_MIN_SHARE            # FR-7.6
+    min_similarity: float = MIN_SIMILARITY              # FR-7.10, FR-7.20: tier 2, photos of rooms
     latitude_tolerance: float = LATITUDE_TOLERANCE      # the NEAR band, as in FR-4.3
     longitude_tolerance: float = LONGITUDE_TOLERANCE
 
@@ -85,7 +90,7 @@ class PhotoSettings:
             max_distance=values.max_hash_distance, min_pairs=values.min_photo_pairs,
             frequent_after=values.frequent_hash_dwellings, white_canvas=values.white_canvas_share,
             wide_metres=values.wide_candidate_metres, merge_min_share=values.merge_min_share,
-            latitude_tolerance=values.latitude_tolerance,
+            min_similarity=values.min_embedding_similarity, latitude_tolerance=values.latitude_tolerance,
             longitude_tolerance=values.longitude_tolerance,
         )
 
@@ -112,7 +117,10 @@ class PhotoMatch:
     compared: int = 0                       # usable photos on the smaller side
     stored: bool = False                    # False on a dry run, or for a rejected pair
     dwelling_id: Optional[int] = None       # the surviving dwelling after a merge
-    reason: Optional[str] = None            # why it is POSSIBLE: same_agent, different_house_numbers, low_share
+    reason: Optional[str] = None            # why it is POSSIBLE: same_agent, different_house_numbers, low_share,
+                                            # rooms_differ or mirrored (db/merge_check.py)
+    rooms: Optional[RoomComparison] = None  # the plans compared by their rooms, when both have one (FR-7.22)
+    room_photos: Optional[float] = None     # tier 2's score of the photos tier 1 did not pair, when asked
 
     @property
     def share(self) -> float:
@@ -120,7 +128,6 @@ class PhotoMatch:
 
 
 # FR-7.6: too few of the photos match to merge on photos alone.
-LOW_SHARE = "low_share"
 
 
 def held_back(blocked_reason: Optional[str], pairs: int, compared: int, settings: PhotoSettings) -> Optional[str]:
@@ -269,6 +276,7 @@ async def match_photos(
             return []
         frequent = await frequent_hashes(
             conn, [p["phash"] for photos in hashes.values() for p in photos], settings.frequent_after)
+        rooms = await rooms_for(conn, [listing_id] + [c["listing_id"] for c in candidates])
     mine = usable_photos(hashes[listing_id], frequent, settings)
 
     found: List[PhotoMatch] = []
@@ -283,9 +291,11 @@ async def match_photos(
         if len(pairs) < settings.min_pairs:
             continue
         compared = min(len(mine.photos), len(theirs.photos))
-        reason = held_back(reason, len(pairs), compared, settings)
-        result = PhotoMatch(listing_id, other_id, pairs, POSSIBLE if reason else MATCH, compared=compared,
-                            reason=reason)
+        by_rooms = rooms_between(rooms, listing_id, other_id)
+        decision = await decide(pool, listing_id, other_id, reason, len(pairs), compared, by_rooms, settings)
+        reason = decision.reason
+        result = PhotoMatch(listing_id, other_id, pairs, MATCH if decision.merge else POSSIBLE, compared=compared,
+                            reason=reason, rooms=by_rooms, room_photos=decision.room_photos)
         found.append(result)
         if not apply:
             continue
@@ -295,7 +305,7 @@ async def match_photos(
             logger.info("Photo match left as set by hand", extra={"listing_id": listing_id, "other_listing_id": other_id})
             continue
         result.stored = True
-        if stored["confidence"] == MATCH and not reason:
+        if stored["confidence"] == MATCH and decision.merge:
             try:
                 result.dwelling_id = await dwellings.merge_listings(listing_id, other_id)
             except MergeRefused as e:
@@ -305,7 +315,9 @@ async def match_photos(
             "Photo match stored",
             extra={"listing_id": listing_id, "other_listing_id": other_id, "confidence": stored["confidence"],
                    "match_basis": stored["match_basis"], "photo_matches": len(pairs),
-                   "photos_compared": compared, "reason": reason, "dwelling_id": result.dwelling_id},
+                   "photos_compared": compared, "reason": reason, "dwelling_id": result.dwelling_id,
+                   "floorplan_rooms_verdict": by_rooms.verdict if by_rooms else None,
+                   "room_photos": decision.room_photos},
         )
     return found
 
@@ -326,7 +338,9 @@ class Comparison:
     usable: Tuple[int, int] = (0, 0)    # photos that take part, per side
     misses: Tuple[List, List] = ([], [])    # per side: (key, closest other key, bits), see closest_misses
     settings: PhotoSettings = PhotoSettings()   # the settings it was compared with
-    reason: Optional[str] = None        # why would_store is POSSIBLE: the block, or LOW_SHARE
+    reason: Optional[str] = None        # why would_store is POSSIBLE: the block, LOW_SHARE, ROOMS_DIFFER, mirrored
+    rooms: Optional[RoomComparison] = None      # the plans compared by their rooms, when both have one
+    room_photos: Optional[float] = None         # tier 2's score of the photos tier 1 did not pair, when asked
 
     @property
     def compared(self) -> int:
@@ -347,16 +361,20 @@ async def compare_listings(pool: asyncpg.Pool, listing_id: str, other_id: str,
         hashes = await hashes_for(conn, [listing_id, other_id])
         frequent = await frequent_hashes(
             conn, [p["phash"] for photos in hashes.values() for p in photos], settings.frequent_after)
+        rooms = await rooms_for(conn, [listing_id, other_id])
     mine = usable_photos(hashes.get(listing_id, []), frequent, settings)
     theirs = usable_photos(hashes.get(other_id, []), frequent, settings)
     pairs = photo_pairs(mine.photos, theirs.photos, settings.max_distance)
     same_kind = a["bedrooms"] == b["bedrooms"] and a["property_type_id"] == b["property_type_id"]
     candidate = same_kind and wide_candidate(a, b, settings.wide_metres)
     block = blocked(a, b)
-    would = reason = None
+    would = reason = room_photos = None
+    by_rooms = rooms_between(rooms, listing_id, other_id)
     if candidate and len(pairs) >= settings.min_pairs:
-        reason = held_back(block, len(pairs), min(len(mine.photos), len(theirs.photos)), settings)
-        would = POSSIBLE if reason else MATCH
+        decision = await decide(pool, listing_id, other_id, block, len(pairs),
+                                min(len(mine.photos), len(theirs.photos)), by_rooms, settings)
+        reason, room_photos = decision.reason, decision.room_photos
+        would = MATCH if decision.merge else POSSIBLE
     return Comparison(
         listing_id, other_id, candidate, block, metres_apart(a, b),
         (len(hashes.get(listing_id, [])), len(hashes.get(other_id, []))),
@@ -364,5 +382,5 @@ async def compare_listings(pool: asyncpg.Pool, listing_id: str, other_id: str,
         (len(mine.photos), len(theirs.photos)),
         (closest_misses(mine.photos, theirs.photos, pairs),
          closest_misses(theirs.photos, mine.photos, [(p[1], p[0], p[2]) for p in pairs])),
-        settings, reason,
+        settings, reason, by_rooms, room_photos,
     )

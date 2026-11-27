@@ -57,14 +57,17 @@ from db.repositories.matches import MatchRepository
 from db.repositories.photos import frequent_hashes, hashes_for
 from db.repositories.watchlist import WatchlistRepository
 from utils.floorplan_walls import overlay
-from utils.room_comparison import MIRRORED, SAME, RoomComparison, compare_rooms
+from db.merge_check import MIRRORED_PLANS as _MIRRORED_PLANS, decide, rooms_between
+from db.repositories.dwellings import DwellingRepository, MergeRefused
+from db.repositories.matches import MATCH, POSSIBLE
+from utils.room_comparison import MIRRORED, SAME, RoomComparison
 
 logger = logging.getLogger(__name__)
 
 FLOORPLAN = "FLOORPLAN"
 # FR-7.22: the reason a pair whose plans' rooms are mirror images is held
-# for review as likely neighbours.
-MIRRORED_PLANS = "mirrored"
+# for review as likely neighbours (db/merge_check.py).
+MIRRORED_PLANS = _MIRRORED_PLANS
 
 Plans = Sequence[Tuple[str, bytes]]     # (image_key, walls) of one listing
 
@@ -98,8 +101,12 @@ class FloorplanMatch:
     plans: Tuple[str, str]              # (key, other key): the plans that overlay best
     photo_matches: int = 0              # matching photo pairs from tier 1, however few
     photos_compared: int = 0            # usable photos on the smaller side
-    reason: Optional[str] = None        # blocked: same_agent or different_house_numbers; or mirrored
+    reason: Optional[str] = None        # why it is held back (db/merge_check.py): the block, low_share,
+                                        # rooms_differ or mirrored; None for a floorplan match alone
     rooms: Optional[RoomComparison] = None      # the plans compared by their rooms (FR-7.22)
+    merge: bool = False                 # the final check merges the pair (FR-7.20)
+    room_photos: Optional[float] = None         # tier 2's score of the photos tier 1 did not pair, when asked
+    dwelling_id: Optional[int] = None   # the dwelling both are in, once merged
     stored: bool = False                # False on a dry run, or for a pair set apart by hand
     confidence: Optional[str] = None    # as stored: POSSIBLE, or MATCH when it was one before
     basis: Optional[str] = None         # as stored
@@ -174,7 +181,6 @@ async def match_floorplans(
     mine = plans.get(listing_id)
     if not mine:
         return []
-    my_rooms = [plan_rooms for _, plan_rooms in rooms.get(listing_id, [])]
 
     found: List[FloorplanMatch] = []
     for candidate in sorted(others, key=lambda c: c["listing_id"]):
@@ -184,35 +190,49 @@ async def match_floorplans(
             continue
         score, key, other_key = best
         reason = blocked(target, candidate)
-        by_rooms = compare_rooms(my_rooms, [plan_rooms for _, plan_rooms in rooms.get(other_id, [])])
+        by_rooms = rooms_between(rooms, listing_id, other_id)
         scores[tuple(sorted((listing_id, other_id)))] = Scored(
             score, {listing_id: key, other_id: other_key}, reason, by_rooms)
-        if score >= settings.min_floorplan_overlay or by_rooms.verdict in (SAME, MIRRORED):
-            if by_rooms.verdict == MIRRORED and reason is None:
-                reason = MIRRORED_PLANS
+        verdict = by_rooms.verdict if by_rooms else None
+        if score >= settings.min_floorplan_overlay or verdict in (SAME, MIRRORED):
             found.append(FloorplanMatch(listing_id, other_id, score, (key, other_key), reason=reason, rooms=by_rooms))
     if not found:
         return []
     await _count_photo_pairs(pool, listing_id, found, settings)
+    photo = PhotoSettings.from_app(settings)
+    for m in found:                     # FR-7.20: the final check
+        decision = await decide(pool, listing_id, m.other_listing_id, m.reason, m.photo_matches, m.photos_compared,
+                                m.rooms, photo)
+        m.merge, m.reason, m.room_photos = decision.merge, decision.reason, decision.room_photos
     if not apply:
         return found
 
+    dwellings = DwellingRepository(pool)
     for m in found:
         photos = m.photo_matches or None
         stored = await matches.record_floorplan(listing_id, m.other_listing_id, m.score, photos,
                                                 m.photos_compared if photos else None,
-                                                m.rooms.rooms if m.rooms else None, m.rooms.verdict if m.rooms else None)
+                                                m.rooms.rooms if m.rooms else None, m.rooms.verdict if m.rooms else None,
+                                                MATCH if m.merge else POSSIBLE)
         if stored is None:
             logger.info("Floorplan match left as set by hand",
                         extra={"listing_id": listing_id, "other_listing_id": m.other_listing_id})
             continue
         m.stored, m.confidence, m.basis = True, stored["confidence"], stored["match_basis"]
+        if m.merge and m.confidence == MATCH:
+            try:
+                m.dwelling_id = await dwellings.merge_listings(listing_id, m.other_listing_id)
+            except MergeRefused as e:
+                logger.warning("Floorplan match not merged",
+                               extra={"listing_id": listing_id, "other_listing_id": m.other_listing_id,
+                                      "error": str(e)})
         logger.info(
             "Floorplan match stored",
             extra={"listing_id": listing_id, "other_listing_id": m.other_listing_id, "confidence": m.confidence,
                    "match_basis": m.basis, "floorplan_score": m.score, "photo_matches": m.photo_matches,
                    "floorplan_rooms": m.rooms.rooms if m.rooms else None,
                    "floorplan_rooms_verdict": m.rooms.verdict if m.rooms else None,
-                   "photos_compared": m.photos_compared, "reason": m.reason, "inserted": stored["inserted"]},
+                   "room_photos": m.room_photos, "photos_compared": m.photos_compared, "reason": m.reason,
+                   "dwelling_id": m.dwelling_id, "inserted": stored["inserted"]},
         )
     return found

@@ -173,3 +173,24 @@ async def test_embed_backfills_the_photos_the_task_has_not(pool, monkeypatch, ca
 
     assert await cli.embed(pool, [IDS[0]], None, dry_run=False) == 0
     assert "Nothing to embed." in capsys.readouterr().out
+
+
+async def test_fr720_new_vectors_run_photo_and_floorplan_matching_again(pool, monkeypatch):
+    """The final check before a merge asks tier 2, so the listing is matched
+    again once its photos have their vectors; not when nothing was new."""
+    from workers import task_handlers
+    photos_again = AsyncMock(return_value={"photo_matches": 0})
+    plans_again = AsyncMock(return_value={"floorplan_matches": 1, "merged": 1})
+    monkeypatch.setattr(task_handlers, "_match_photos_after_images", photos_again)
+    monkeypatch.setattr(task_handlers, "_match_floorplans_after_plans", plans_again)
+    await _photos(pool, IDS[4], [jpeg(photo(1)), jpeg(photo(2))])
+
+    result = await task_handlers.embedding_handler({"listing_id": IDS[4]})
+    assert result["embedded"] == 2
+    assert (result["photo_matching"], result["floorplan_matching"]) == (
+        {"photo_matches": 0}, {"floorplan_matches": 1, "merged": 1})
+    photos_again.assert_awaited_once_with(IDS[4], None)
+    plans_again.assert_awaited_once_with(IDS[4], None)
+
+    again = await task_handlers.embedding_handler({"listing_id": IDS[4]})
+    assert "floorplan_matching" not in again and plans_again.await_count == 1

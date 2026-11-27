@@ -9,6 +9,7 @@ owns, stored in app_settings (Alembic 031) when changed.
     photo.wide_candidate_metres    pin distance of a photo candidate on the same street (FR-7.7)
     photo.merge_min_share          share of matching photos a merge needs; below it, review (FR-7.6)
     floorplan.min_overlay          wall-line overlay of two plans that is a floorplan match (FR-7.17)
+    embedding.min_similarity       tier 2 similarity at which the photos of rooms agree (FR-7.10, FR-7.20)
     location.latitude_tolerance    degrees of latitude of a location match (FR-4.3)
     location.longitude_tolerance   degrees of longitude of a location match (FR-4.3)
     flags.phrases                  the flag phrases of a description (FR-3.5)
@@ -34,6 +35,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
+from db.repositories.embeddings import MIN_SIMILARITY
 from db.repositories.floorplans import MIN_OVERLAY
 from db.repositories.matches import LATITUDE_TOLERANCE, LONGITUDE_TOLERANCE
 from db.repositories.photos import (
@@ -56,6 +58,7 @@ class AppSettings:
     wide_candidate_metres: float = WIDE_CANDIDATE_METRES
     merge_min_share: float = MERGE_MIN_SHARE
     min_floorplan_overlay: float = MIN_OVERLAY
+    min_embedding_similarity: float = MIN_SIMILARITY
     latitude_tolerance: float = LATITUDE_TOLERANCE
     longitude_tolerance: float = LONGITUDE_TOLERANCE
     flag_phrases: FlagPhrases = DEFAULT_FLAGS
@@ -149,6 +152,10 @@ SETTINGS: Dict[str, Setting] = {s.key: s for s in (
             "How well the wall lines of two candidates' floorplans must overlay, 1 being the same drawing, "
             "for a floorplan match. A floorplan match is stored as POSSIBLE for review (FR-7.17, FR-7.18).",
             above(0, 1)),
+    Setting("embedding.min_similarity", "min_embedding_similarity",
+            "Cosine similarity, 1 being the same photo, that the second pair of two listings' photos tier 1 "
+            "did not pair must reach for tier 2 to say the photos of their rooms agree. With plans whose rooms "
+            "agree, that merges the two houses (FR-7.10, FR-7.20).", above(0, 1)),
     Setting("location.latitude_tolerance", "latitude_tolerance",
             "Degrees of latitude within which two pins count as one position for a location "
             "match: 0.0003 is about 33 m (FR-4.3).", above(0, 0.005)),

@@ -392,28 +392,39 @@ def room_comparison_text(found) -> str:
             f"layout {layout} ({orders}). By rooms: {ROOMS_VERDICT_TEXT[found.verdict]}.")
 
 
+# compare: why floorplan matching holds a pair for review (db/merge_check.py).
+FLOORPLAN_HELD_TEXT = {"same_agent": "one agent has both live", "different_house_numbers": "the house numbers differ",
+                       "mirrored": "the plans are mirror images, likely neighbours",
+                       "rooms_differ": "their rooms differ"}
+
+
 async def _floorplan_verdict(pool, listing_a: str, listing_b: str, score: float, by_rooms=None) -> str:
-    """FR-7.17, FR-7.18, FR-7.22: what floorplan matching would store for
-    a pair."""
-    from db.floorplan_matching import is_candidate
-    from db.matching import blocked
+    """FR-7.17, FR-7.18, FR-7.20, FR-7.22: what floorplan matching would
+    store for a pair, after the final check before a merge."""
+    from db.floorplan_matching import is_candidate, match_floorplans
     from db.repositories.app_settings import load_app_settings
-    from utils.room_comparison import MIRRORED, SAME
     settings = await load_app_settings(pool)
     matches = MatchRepository(pool)
     a, b = await matches.features(listing_a), await matches.features(listing_b)
-    threshold = settings.min_floorplan_overlay
-    verdict = by_rooms.verdict if by_rooms else None
     if not is_candidate(a, b, settings):
         return "Floorplan matching would not compare them: not a candidate (street, bedrooms, type or distance)."
-    if score < threshold and verdict not in (SAME, MIRRORED):
-        return (f"Floorplan matching would store nothing: the best overlay is under {threshold:.2f}, "
-                "and the rooms do not show one plan.")
-    why = {"same_agent": ": one agent has both live",
-           "different_house_numbers": ": the house numbers differ"}.get(blocked(a, b), "")
-    if not why and verdict == MIRRORED:
-        why = ": the plans are mirror images, likely neighbours"
-    return f"Floorplan matching would store a POSSIBLE by FLOORPLAN for review{why}. Nothing merges on floorplans."
+    m = {f.other_listing_id: f for f in await match_floorplans(pool, listing_a, settings, apply=False)}.get(listing_b)
+    if m is None:
+        return (f"Floorplan matching would store nothing: the best overlay is under "
+                f"{settings.min_floorplan_overlay:.2f}, and the rooms do not show one plan.")
+    tier2 = "" if m.room_photos is None else f"; tier 2 scores the photos tier 1 did not pair {m.room_photos:.2f}"
+    if m.merge:
+        how = (f"tier 2 pairs the photos of the rooms ({m.room_photos:.2f})" if m.room_photos is not None
+               else f"{share_text(m.photo_matches, m.photos_compared)} by tier 1")
+        return f"Floorplan matching would store a MATCH by FLOORPLAN and merge the houses: {how} (FR-7.20)."
+    if m.reason in FLOORPLAN_HELD_TEXT:
+        return f"Floorplan matching would store a POSSIBLE by FLOORPLAN for review: {FLOORPLAN_HELD_TEXT[m.reason]}{tier2}."
+    if m.rooms is not None and m.rooms.verdict == "same":
+        need = f"tier 2 must reach {settings.min_embedding_similarity:.2f} on the photos of the rooms"
+        return (f"Floorplan matching would store a POSSIBLE by FLOORPLAN for review: the rooms agree, but {need}"
+                + (tier2 or "; their photos have no tier 2 score yet") + ".")
+    return ("Floorplan matching would store a POSSIBLE by FLOORPLAN for review. A floorplan merges only with rooms "
+            f"that agree and photos of the rooms that agree{tier2}.")
 
 
 async def floorplan_walls(pool, everything: bool, limit: Optional[int]) -> int:
@@ -648,7 +659,8 @@ async def _totals_against_agents(pool, listing_ids: Sequence[str]) -> None:
 
 
 async def floorplan_match(pool, listing_ids: Optional[List[str]], apply: bool) -> int:
-    """FR-7.17, FR-7.18: floorplan matching on listings with a wall map."""
+    """FR-7.17, FR-7.18, FR-7.20: floorplan matching on listings with a
+    wall map, and the final check before a merge."""
     from db.floorplan_matching import match_floorplans
     from db.repositories.app_settings import load_app_settings
     from db.repositories.floorplans import overlay_text, with_walls
@@ -670,19 +682,21 @@ async def floorplan_match(pool, listing_ids: Optional[List[str]], apply: bool) -
             if not apply:
                 done = ""
             elif m.stored:
-                done = f", stored: {m.confidence} by {m.basis}"
+                done = f", stored: {m.confidence} by {m.basis}" + (f", house {m.dwelling_id}" if m.dwelling_id else "")
             else:
                 done = ", left alone: set apart by hand"
             rooms = rooms_text(m.rooms.rooms, m.rooms.verdict) if m.rooms else ""
-            print(f"  {pair[0]} ~ {pair[1]}: {overlay_text(m.score)}{'; ' + rooms if rooms else ''}; {photos} "
-                  f"-> POSSIBLE{note}{done}")
+            tier2 = f"; tier 2 {m.room_photos:.2f}" if m.room_photos is not None else ""
+            print(f"  {pair[0]} ~ {pair[1]}: {overlay_text(m.score)}{'; ' + rooms if rooms else ''}; {photos}{tier2} "
+                  f"-> {'MATCH' if m.merge else 'POSSIBLE'}{note}{done}")
     scores = stats.get("scores", {})
     overlaid = sum(1 for m in seen.values() if m.score >= settings.min_floorplan_overlay)
     by_rooms = Counter(m.rooms.verdict for m in seen.values() if m.rooms and m.rooms.verdict in (SAME, MIRRORED))
     print(f"\n{len(listing_ids)} listing(s) compared: {len(scores)} candidate pair(s) with plans on both sides, "
           f"{len(seen)} floorplan match(es): {overlaid} overlaying at {settings.min_floorplan_overlay:.2f} or more; "
-          f"{by_rooms[SAME]} with the same rooms, {by_rooms[MIRRORED]} with their rooms mirrored."
-          + ("" if apply else " Dry run: nothing stored; add --apply to store them as POSSIBLE for review."))
+          f"{by_rooms[SAME]} with the same rooms, {by_rooms[MIRRORED]} with their rooms mirrored; "
+          f"{sum(1 for m in seen.values() if m.merge)} pass the final check before a merge (FR-7.20)."
+          + ("" if apply else " Dry run: nothing stored; add --apply to store them, merging those that pass."))
     return 0
 
 
@@ -939,11 +953,16 @@ async def _agents(pool, listing_ids) -> Dict[str, Optional[str]]:
 
 
 def held_back_text(c) -> str:
+    """Why photo matching holds a pair for review (db/merge_check.py)."""
     if c.reason == "same_agent":
         return "one agent has both live"
     if c.reason == LOW_SHARE:
-        return (f"under {c.settings.merge_min_share:.0%} of the photos match, too few to merge on photos alone "
-                "until tier 2 checks the rooms")
+        return (f"under {c.settings.merge_min_share:.0%} of the photos match, too few to merge on photos alone, "
+                "and no plans whose rooms agree with photos of the rooms that agree")
+    if c.reason == "rooms_differ":
+        return "their plans' rooms differ"
+    if c.reason == "mirrored":
+        return "their plans' rooms agree only mirrored: likely neighbours"
     return "the house numbers differ"
 
 
