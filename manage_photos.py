@@ -1,5 +1,5 @@
 """
-Photo Matching CLI (FR-7.2, FR-7.13, FR-7.15 to FR-7.19, phases 7 and 8)
+Photo Matching CLI (FR-7.2, FR-7.8 to FR-7.10, FR-7.13, FR-7.15 to FR-7.19, phases 7 and 8)
 
 Usage:
     python manage_photos.py backfill [--listing ID ...] [--all] [--limit N]
@@ -14,6 +14,7 @@ Usage:
     python manage_photos.py floorplan-match [--listing ID ...] [--apply]
     python manage_photos.py embed [--listing ID ...] [--limit N] [--dry-run]
     python manage_photos.py floorplan-report [--top N] [--no-colours]
+    python manage_photos.py embed-report [--top N]
 
 backfill  fingerprint the photos already in MinIO: a perceptual hash and
           the share of near-white pixels per image. Every object under
@@ -32,7 +33,9 @@ whitest   the images with the highest white share, and how many images
 compare   two listings' photos side by side: the matching pairs, the share
           of photos they make up, how close the other photos come, what
           was left out, and what photo matching would store for the pair;
-          then the floor area read from each listing's floorplans
+          then tier 2's photo pairs by the similarity of their embeddings
+          (FR-7.9) and the second pair, which decides (FR-7.10); then the
+          floor area read from each listing's floorplans
           (FR-7.19), how well their wall lines overlay (FR-7.16), and what
           floorplan matching would store (FR-7.17).
 report    the share of matched pairs (listing_matches) that photos
@@ -94,6 +97,19 @@ floorplan-report  how well the plans of labelled pairs overlay, to set the
           closely are listed with their agents, to measure identical
           neighbouring houses drawn by one firm (AC-43). --no-colours
           skips reading the plans from MinIO.
+embed-report  how similar the photos of labelled pairs are by their
+          embeddings, to set the threshold of tier 2 (FR-7.10). Two
+          listings match on embeddings when 2 photo pairs pass it, so each
+          pair of listings scores the cosine similarity of its second
+          photo pair, the photos paired most similar first, each in one
+          pair; scored for all the photos tier 1 compares, and for those
+          tier 1 did not pair, taken again or edited. The pairs: known to
+          be one house (in one dwelling), split by whether tier 1 merges
+          them; set apart by hand (rejected or neighbours); candidates
+          whose house numbers differ; and the candidates not labelled.
+          Lists the one-house pairs tier 1 is short on that score lowest,
+          and the different houses and unlabelled candidates that score
+          highest. Stores nothing.
 
 Run inside the worker container on the VPS, where MinIO is reachable:
     dc run --rm --no-deps postgres_worker python manage_photos.py backfill
@@ -114,7 +130,7 @@ import asyncpg
 
 from db.config import DB_CONFIG
 from db.photo_matching import (
-    LOW_SHARE, NEAR, WIDE, compare_listings, match_photos, photo_pairs, photo_settings, usable_photos,
+    LOW_SHARE, NEAR, WIDE, PhotoSettings, compare_listings, match_photos, photo_pairs, photo_settings, usable_photos,
 )
 from db.repositories.floorplans import new_urls, to_backfill
 from db.repositories.matches import MatchRepository
@@ -268,9 +284,44 @@ async def compare(pool, listing_a: str, listing_b: str) -> int:
         print(f"  Photo matching would store a POSSIBLE by PHOTO_HASH for review: {held_back_text(c)}.")
     else:
         print("  Photo matching would store nothing for this pair.")
+    await _compare_embeddings(pool, listing_a, listing_b, c.settings)
     await _compare_floorplans(pool, listing_a, listing_b)
     print()
     return 0
+
+
+# compare: photo pairs of tier 2 on one line.
+PAIRS_A_LINE = 5
+
+
+def _score_text(value: Optional[float]) -> str:
+    """A similarity to 2 places, never '-0.00'; '-' for none."""
+    return "-" if value is None else f"{round(value, 2) + 0.0:.2f}"
+
+
+async def _compare_embeddings(pool, listing_a: str, listing_b: str, settings: PhotoSettings) -> None:
+    """FR-7.9, FR-7.10: the two listings' photos paired by the cosine
+    similarity of their embeddings, and the second pair, which decides."""
+    from db.embedding_matching import compare_embeddings
+    from db.repositories.embeddings import embedded_keys
+    from utils.image_embedding import MODEL
+    found = (await compare_embeddings(pool, listing_a, [listing_b], settings)).get(listing_b)
+    if found is None:
+        async with pool.acquire() as conn:
+            keys = await embedded_keys(conn, [listing_a, listing_b], MODEL)
+        lacking = " and ".join(x for x in (listing_a, listing_b) if not keys.get(x))
+        print(f"  Tier 2 ({MODEL}): " + (f"no photo of {lacking} has an embedding." if lacking
+                                        else "no photo with an embedding is left to compare on one side."))
+        return
+    tier1 = {(a, b) for a, b, _ in found.tier1}
+    print(f"  Tier 2 ({MODEL}): {found.photos[0]} and {found.photos[1]} photos compared; "
+          "pairs by cosine similarity, each photo in one pair (* tier 1 pairs them too):")
+    entries = [f"{_score_text(value)} {Path(a).name}~{Path(b).name}{'*' if (a, b) in tier1 else ''}"
+               for a, b, value in found.pairs]
+    for start in range(0, len(entries), PAIRS_A_LINE):
+        print("    " + ", ".join(entries[start:start + PAIRS_A_LINE]))
+    print(f"  Second pair: {_score_text(found.score)} of all photos, {_score_text(found.fresh_score)} of the photos "
+          "tier 1 did not pair. No threshold is set yet, so tier 2 stores nothing (FR-7.10).")
 
 
 async def _compare_floorplans(pool, listing_a: str, listing_b: str) -> None:
@@ -620,6 +671,105 @@ async def floorplan_report(pool, top: int, colours_wanted: bool) -> int:
     return 0
 
 
+# embed-report: the similarities it counts pairs from.
+EMBED_STEPS = (0.70, 0.75, 0.80, 0.85, 0.90, 0.95)
+
+
+async def embed_report(pool, top: int) -> int:
+    """FR-7.10: the second photo pair of labelled pairs by the similarity
+    of their embeddings, to set the threshold."""
+    from db.embedding_matching import candidate_pairs, compare_pairs
+    from db.photo_matching import held_back
+    from db.repositories.app_settings import load_app_settings
+    from db.repositories.embeddings import embedded_listings, marked_apart, same_house_pairs
+    from utils.image_embedding import MODEL
+    app = await load_app_settings(pool)
+    settings = PhotoSettings.from_app(app)
+    async with pool.acquire() as conn:
+        targets = await embedded_listings(conn, MODEL)
+        same, apart = await same_house_pairs(conn, MODEL), await marked_apart(conn, MODEL)
+    if not targets:
+        print("No photo has an embedding yet: run embed.")
+        return 0
+    found = await candidate_pairs(pool, targets, app)
+    compared = await compare_pairs(pool, {*same, *apart, *found}, settings)
+
+    def tier1_merges(c) -> bool:
+        n = len(c.tier1)
+        return n >= settings.min_pairs and held_back(None, n, c.tier1_compared, settings) is None
+
+    one_house = {p: compared[p] for p in same if p in compared}
+    set_apart = {p: compared[p] for p in apart if p in compared and p not in one_house}
+    numbers_differ = {p: compared[p] for p, why in found.items()
+                      if why == "different_house_numbers" and p in compared and p not in apart}
+    unlabelled = {p: compared[p] for p in found
+                  if p in compared and p not in apart and p not in numbers_differ and p not in one_house}
+    merges = {p: c for p, c in one_house.items() if tier1_merges(c)}
+    short = {p: c for p, c in one_house.items() if p not in merges}
+    groups = (("One house, tier 1 merges", merges), ("One house, tier 1 short", short),
+              ("Set apart by hand", set_apart), ("Candidates, numbers differ", numbers_differ),
+              ("Candidates, not labelled", unlabelled))
+
+    print(f"\nThe second photo pair of each pair of listings by cosine similarity, {len(targets):,} listing(s) "
+          f"with embeddings ({MODEL}).\nTwo listings match on embeddings when {settings.min_pairs} photo pairs "
+          "pass the threshold (FR-7.10), so the second pair decides.\n'Tier 1 short': fewer than "
+          f"{settings.min_pairs} matching pairs, or under {settings.merge_min_share:.0%} of the photos, "
+          "so tier 1 does not merge them.")
+    for title, value in (("All photos compared", lambda c: c.score),
+                         ("Photos tier 1 did not pair: taken again, edited or staged", lambda c: c.fresh_score)):
+        print(f"\n{title}\n{'Pairs':<28} {'count':>5} " + " ".join(f"{'>=' + format(x, '.2f'):>6}" for x in EMBED_STEPS)
+              + f" {'median':>7}")
+        for label, pairs in groups:
+            values = sorted(v for v in (value(c) for c in pairs.values()) if v is not None)
+            median = f"{values[len(values) // 2]:.2f}" if values else "-"
+            print(f"{label:<28} {len(values):>5} " + " ".join(f"{sum(v >= x for v in values):>6}" for x in EMBED_STEPS)
+                  + f" {median:>7}")
+
+    different = {**set_apart, **numbers_differ}
+    agents = await _agents(pool, {x for pair in different for x in pair})
+
+    def line(pair, c, extra: str = "") -> str:
+        return (f"  {pair[0]} ~ {pair[1]}: {_score_text(c.score)} / {_score_text(c.fresh_score)}  "
+                f"tier 1 {len(c.tier1)} of {c.tier1_compared}{extra}")
+
+    def apart_text(pair) -> str:
+        firms = " / ".join(agents.get(x) or "agent not known" for x in pair)
+        return f"  {apart.get(pair, 'numbers differ')}; {firms}"
+
+    def ranked(pairs, value, highest=True):
+        scored = [p for p, c in pairs.items() if value(c) is not None]
+        return sorted(scored, key=lambda p: (-value(pairs[p]) if highest else value(pairs[p]), p))
+
+    print("\nEach line: the second pair of all photos / of the photos tier 1 did not pair; "
+          "tier 1's matching pairs of the photos it compares on the smaller side.")
+    print(f"\nOne house, tier 1 short, lowest second pair (tier 2 would miss these): {len(short)} pair(s)")
+    for pair in ranked(short, lambda c: c.score, highest=False)[:top]:
+        print(line(pair, short[pair]))
+    print(f"\nDifferent houses (set apart by hand, or numbers differ), highest second pair of all photos: "
+          f"{len(different)} pair(s)")
+    for pair in ranked(different, lambda c: c.score)[:top]:
+        print(line(pair, different[pair], apart_text(pair)))
+    print("\nDifferent houses, highest second pair of the photos tier 1 did not pair:")
+    for pair in ranked(different, lambda c: c.fresh_score)[:top]:
+        print(line(pair, different[pair], apart_text(pair)))
+    print(f"\nCandidates not labelled, highest second pair of all photos: {len(unlabelled)} pair(s)")
+    for pair in ranked(unlabelled, lambda c: c.score)[:top]:
+        why = found.get(pair)
+        print(line(pair, unlabelled[pair], f"  ({why})" if why else ""))
+
+    print()
+    for name, value in (("all photos", lambda c: c.score), ("the photos tier 1 did not pair", lambda c: c.fresh_score)):
+        highest = max((v for v in (value(c) for c in different.values()) if v is not None), default=None)
+        scored = [v for v in (value(c) for c in short.values()) if v is not None]
+        if highest is None:
+            print(f"No pair of different houses has a second pair of {name} yet.")
+        else:
+            print(f"Highest pair of different houses, {name}: {highest:.2f}; one-house pairs tier 1 is short on "
+                  f"above it: {sum(v > highest for v in scored)} of {len(scored)}.")
+    print("Nothing is stored. Look at a pair with: compare <id> <id>.\n")
+    return 0
+
+
 async def _agents(pool, listing_ids) -> Dict[str, Optional[str]]:
     """{listing: its agent's name}."""
     async with pool.acquire() as conn:
@@ -858,6 +1008,9 @@ def build_parser() -> argparse.ArgumentParser:
     fr.add_argument("--top", type=int, default=15, help="pairs listed in each section")
     fr.add_argument("--no-colours", action="store_true", help="do not read the plans to tell colour from b/w")
 
+    er = sub.add_parser("embed-report", help="how similar the photos of labelled pairs are, for tier 2")
+    er.add_argument("--top", type=int, default=15, help="pairs listed in each section")
+
     f = sub.add_parser("floorplans", help="read the floorplans of listings scraped before they were read")
     f.add_argument("--listing", action="append", help="only this listing; may be repeated")
     f.add_argument("--limit", type=int, help="at most this many listings")
@@ -899,6 +1052,10 @@ async def run(args) -> int:
             if args.top < 1:
                 raise UsageError("--top must be at least 1")
             return await floorplan_report(pool, args.top, not args.no_colours)
+        if args.command == "embed-report":
+            if args.top < 1:
+                raise UsageError("--top must be at least 1")
+            return await embed_report(pool, args.top)
         if args.command == "floorplans":
             if args.limit is not None and args.limit < 1:
                 raise UsageError("--limit must be at least 1")
