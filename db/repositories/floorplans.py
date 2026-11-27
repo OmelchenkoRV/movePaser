@@ -2,11 +2,13 @@
 Stored floorplans (FR-7.15, FR-7.16, FR-7.19): listing_floorplans, one row
 per plan the floorplan task stored in MinIO, with the URL it came from,
 the map of its wall lines (utils/floorplan_walls.py; NULL until made, and
-for a file that is not an image) and the floor area printed on it or
+for a file that is not an image), the floor area printed on it or
 summed from its rooms (utils/floorplan_area.py; NULL until read, and when
-the plan gives none).
+the plan gives none), and its rooms (FR-7.21, utils/floorplan_rooms.py; a
+JSON array, NULL until read, [] when the plan names none).
 """
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+import json
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import asyncpg
 
@@ -59,17 +61,19 @@ async def new_urls(conn: asyncpg.Connection, listing_id: str, urls: Sequence[str
 
 async def record(conn: asyncpg.Connection, listing_id: str, rows: Sequence[Sequence]) -> int:
     """Store plans: StoredPlan rows, or tuples in its order (image_key,
-    source_url, walls, area_sqft, area_source) that may stop after any
-    field from walls on. A key stored before keeps its row. Returns the
-    rows added."""
+    source_url, walls, area_sqft, area_source, rooms) that may stop after
+    any field from walls on. A key stored before keeps its row. Returns
+    the rows added."""
     added = 0
     for row in rows:
         plan = StoredPlan(*row)
         result = await conn.execute(
-            """INSERT INTO listing_floorplans (listing_id, image_key, source_url, walls, area_sqft, area_source)
-               VALUES ($1, $2, $3, $4, $5, $6)
+            """INSERT INTO listing_floorplans (listing_id, image_key, source_url, walls, area_sqft, area_source,
+                                               rooms)
+               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
                ON CONFLICT (listing_id, image_key) DO NOTHING""",
             listing_id, plan.image_key, plan.source_url, plan.walls, plan.area_sqft, plan.area_source,
+            None if plan.rooms is None else json.dumps(plan.rooms),
         )
         added += result.endswith(" 1")
     return added
@@ -147,6 +151,46 @@ async def areas_for(conn: asyncpg.Connection,
     result: Dict[str, List[Tuple[str, Optional[int], Optional[str]]]] = {}
     for r in rows:
         result.setdefault(r["listing_id"], []).append((r["image_key"], r["area_sqft"], r["area_source"]))
+    return result
+
+
+async def rooms_to_read(conn: asyncpg.Connection, everything: bool = False,
+                        limit: Optional[int] = None) -> List[Tuple[str, str]]:
+    """(listing_id, image_key) of the plans whose rooms are not read yet,
+    or of every plan (FR-7.21)."""
+    rows = await conn.fetch(
+        """SELECT listing_id, image_key FROM listing_floorplans
+           WHERE $1 OR rooms IS NULL
+           ORDER BY listing_id, image_key
+           LIMIT $2""",
+        everything, limit,
+    )
+    return [(r["listing_id"], r["image_key"]) for r in rows]
+
+
+async def set_rooms(conn: asyncpg.Connection, listing_id: str, image_key: str,
+                    rooms: Optional[List[Dict[str, Any]]]) -> None:
+    """Store a plan's rooms as JSON objects; [] when it names none."""
+    await conn.execute(
+        "UPDATE listing_floorplans SET rooms = $3::jsonb WHERE listing_id = $1 AND image_key = $2",
+        listing_id, image_key, None if rooms is None else json.dumps(rooms),
+    )
+
+
+async def rooms_for(conn: asyncpg.Connection,
+                    listing_ids: Sequence[str]) -> Dict[str, List[Tuple[str, Optional[List[Dict[str, Any]]]]]]:
+    """{listing_id: [(image_key, rooms or None), ...]} for every stored plan
+    of these listings, read or not, in key order."""
+    rows = await conn.fetch(
+        """SELECT listing_id, image_key, rooms::text AS rooms FROM listing_floorplans
+           WHERE listing_id = ANY($1::text[])
+           ORDER BY listing_id, image_key""",
+        list(listing_ids),
+    )
+    result: Dict[str, List[Tuple[str, Optional[List[Dict[str, Any]]]]]] = {}
+    for r in rows:
+        result.setdefault(r["listing_id"], []).append(
+            (r["image_key"], None if r["rooms"] is None else json.loads(r["rooms"])))
     return result
 
 

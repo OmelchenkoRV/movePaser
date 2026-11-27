@@ -14,7 +14,7 @@ apart from the photos under properties/<listing_id>/, so no photo code
 reads it as a photo.
 """
 import re
-from typing import Any, Iterable, List, NamedTuple, Optional
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional
 from urllib.parse import urlparse
 
 FLOORPLAN_PREFIX = "floorplans"
@@ -22,13 +22,16 @@ IMAGE = "IMAGE"
 
 class StoredPlan(NamedTuple):
     """A plan the floorplan task stored, as listing_floorplans records it:
-    its wall map (FR-7.16) and its floor area (FR-7.19), each None when
-    the plan gave none."""
+    its wall map (FR-7.16), its floor area (FR-7.19), each None when the
+    plan gave none, and its rooms (FR-7.21): a list of the rooms' JSON
+    objects (utils/floorplan_rooms.py), [] when it gave none, None when
+    it could not be read."""
     image_key: str
     source_url: str
     walls: Optional[bytes] = None
     area_sqft: Optional[int] = None
     area_source: Optional[str] = None           # TOTAL or ROOMS
+    rooms: Optional[List[Dict[str, Any]]] = None
 
 
 # A file name safe as the last part of an object key.

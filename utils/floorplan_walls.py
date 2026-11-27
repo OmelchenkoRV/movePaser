@@ -53,11 +53,19 @@ def wall_map(data: bytes) -> bytes:
     with Image.open(io.BytesIO(data)) as image:
         image.load()
         grey = on_white(image).convert("L")
-    box = _drawing_box(grey) or grey.point(lambda v: 255 if v < CANVAS else 0).getbbox()
+    box = drawing_box(grey)
     if box:
         grey = grey.crop(box)
     small = grey.resize((SIZE, SIZE), Image.LANCZOS)
     return np.packbits(np.asarray(small) < WALL).tobytes()
+
+
+def drawing_box(grey: Image.Image):
+    """(left, top, right, bottom) of what wall_map() keeps of a greyscale
+    plan: its large shapes of wall lines, or else everything inside its
+    white margin; None for a blank image. The room reader places rooms
+    in this box (utils/floorplan_rooms.py)."""
+    return _drawing_box(grey) or grey.point(lambda v: 255 if v < CANVAS else 0).getbbox()
 
 
 def _drawing_box(grey: Image.Image):

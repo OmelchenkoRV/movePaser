@@ -4,7 +4,7 @@ walls and labels, in colour or in black and white, with the variations
 one plan gets from different exports: another size, JPEG, a wider or
 transparent margin, an agent's logo in a corner. printed_plan() draws a
 larger plan with room names, sizes and a printed total in a real font,
-for the floor area tests (FR-7.19).
+for the floor area and room tests (FR-7.19, FR-7.21).
 """
 import io
 from typing import Optional, Sequence, Tuple
@@ -61,13 +61,17 @@ AC47_TOTAL = "TOTAL FLOOR AREA : 874 sq.ft. (81.2 sq.m.) approx."
 
 
 def printed_plan(total: Optional[str] = AC47_TOTAL, colour: bool = True, sizes: bool = True,
-                 scale: float = 1.0) -> Image.Image:
+                 scale: float = 1.0, heading: Optional[str] = None, mirrored: bool = False) -> Image.Image:
     """A plan 1200 x 900 with each room's name and, unless sizes is False,
-    its size; and the total under the drawing, unless total is None."""
+    its size; the total under the drawing, unless total is None; and a
+    floor heading over it. mirrored draws the rooms as the house next door
+    built as its mirror image, the words read as ever (FR-7.21, FR-7.22)."""
     image = Image.new("RGB", (1200, 900), "white")
     draw = ImageDraw.Draw(image)
     font, large = ImageFont.load_default(size=18), ImageFont.load_default(size=24)
     for (x0, y0, x1, y1), fill, name, metric, imperial in PRINTED_ROOMS:
+        if mirrored:
+            x0, x1 = 1200 - x1, 1200 - x0
         draw.rectangle((x0, y0, x1, y1), fill=fill if colour else "white", outline=(20, 20, 20), width=8)
         lines = (name, metric, imperial) if sizes else (name,)
         for i, line in enumerate(lines):
@@ -75,6 +79,8 @@ def printed_plan(total: Optional[str] = AC47_TOTAL, colour: bool = True, sizes: 
                       anchor="mm")
     if total:
         draw.text((600, 830), total, fill=(0, 0, 0), font=large, anchor="mm")
+    if heading:
+        draw.text((600, 40), heading, fill=(0, 0, 0), font=large, anchor="mm")
     if scale != 1.0:
         image = image.resize((round(1200 * scale), round(900 * scale)), Image.LANCZOS)
     return image

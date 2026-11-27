@@ -507,8 +507,8 @@ async def _match_floorplans_after_plans(listing_id: str, task_id: Optional[int])
 
 async def floorplans_handler(payload: Dict[str, Any], task_id: Optional[int] = None) -> Dict[str, Any]:
     """FR-7.15: store a listing's floorplans in MinIO and record them in
-    listing_floorplans, with their wall maps and floor areas (FR-7.16,
-    FR-7.19). Payload: listing_id and floorplan_urls. URLs whose
+    listing_floorplans, with their wall maps, floor areas and rooms
+    (FR-7.16, FR-7.19, FR-7.21). Payload: listing_id and floorplan_urls. URLs whose
     plan is stored already are skipped, so a task queued twice stores each
     plan once. Raises when none of the new plans could be stored, so the
     task is retried. When a plan with a wall map was added, the listing's
@@ -536,6 +536,7 @@ async def floorplans_handler(payload: Dict[str, Any], task_id: Optional[int] = N
         "Floorplans stored",
         extra={"task_id": task_id, "listing_id": listing_id, "floorplans_stored": added,
                "floor_areas_read": sum(1 for plan in rows if plan.area_sqft is not None),
+               "rooms_read": sum(len(plan.rooms or []) for plan in rows),
                "floorplans_failed": failed, "already_stored": len(urls) - len(todo)},
     )
     if todo and not rows:
@@ -553,6 +554,7 @@ async def floorplans_handler(payload: Dict[str, Any], task_id: Optional[int] = N
         'listing_id': listing_id,
         'floorplans_stored': added,
         'floor_areas_read': sum(1 for plan in rows if plan.area_sqft is not None),
+        'rooms_read': sum(len(plan.rooms or []) for plan in rows),
         'floorplans_failed': failed,
         'already_stored': len(urls) - len(todo),
         'matching': matching,

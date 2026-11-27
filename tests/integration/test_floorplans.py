@@ -1,11 +1,12 @@
 """
-Floorplans against the test database (FR-7.15, FR-7.16, FR-7.19): the
-floorplan task records each plan once with its wall map and floor area,
-the backfill picks the listings photo matching compares, manage_photos.py
-floorplans queues only plans not stored yet, floorplan-walls maps the
-plans stored without one, floorplan-areas reads their floor areas, the
-matcher's features carry the printed area, and compare shows the areas
-and how well two listings' plans overlay. MinIO and Rightmove are stood
+Floorplans against the test database (FR-7.15, FR-7.16, FR-7.19, FR-7.21):
+the floorplan task records each plan once with its wall map, floor area
+and rooms, the backfill picks the listings photo matching compares,
+manage_photos.py floorplans queues only plans not stored yet,
+floorplan-walls maps the plans stored without one, floorplan-areas reads
+their floor areas and floorplan-rooms their rooms, the matcher's features
+carry the printed area, and compare shows the areas, the rooms and how
+well two listings' plans overlay. MinIO and Rightmove are stood
 in for: the download, the object reads and the page fetch are replaced.
 """
 import shutil
@@ -13,11 +14,13 @@ from datetime import timedelta
 from unittest.mock import AsyncMock
 
 import pytest
+from PIL import Image
 
 import manage_photos as cli
 import workers.task_queue as task_queue
 from db.repositories.floorplans import (
-    areas_for, measured_sizes, record, stored_urls, to_backfill, to_map, to_read, walls_for,
+    areas_for, measured_sizes, record, rooms_for, rooms_to_read, set_rooms, stored_urls, to_backfill, to_map,
+    to_read, walls_for,
 )
 from db.repositories.matches import MatchRepository
 from tests.fixtures.floorplans import HOUSE_B, ROOMS_SQFT, encoded, plan, printed_plan
@@ -290,3 +293,78 @@ async def test_compare_shows_each_listing_s_floor_area(db, capsys):
 
     assert (f"  Floor area read from the floorplans: {IDS[0]}: 874 sq ft printed, 512 sq ft from its rooms; "
             f"{IDS[1]}: no floorplan stored") in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Rooms (FR-7.21)
+# ---------------------------------------------------------------------------
+
+KITCHEN = {"name": "Kitchen", "kind": "kitchen", "x": 0.25, "y": 0.22, "number": None, "size_m": [4.27, 3.66],
+           "floor": "ground"}
+
+
+async def test_fr721_a_plan_s_rooms_are_stored_as_json(db):
+    async with db.acquire() as conn:
+        await record(conn, IDS[0], [StoredPlan(f"floorplans/{IDS[0]}/a.png", "https://media/1", WALLS, 874, "TOTAL",
+                                               [KITCHEN]),
+                                    StoredPlan(f"floorplans/{IDS[0]}/b.png", "https://media/2", WALLS, None, None, []),
+                                    StoredPlan(f"floorplans/{IDS[0]}/c.png", "https://media/3", WALLS)])
+        assert (await rooms_for(conn, [IDS[0]]))[IDS[0]] == [
+            (f"floorplans/{IDS[0]}/a.png", [KITCHEN]), (f"floorplans/{IDS[0]}/b.png", []),
+            (f"floorplans/{IDS[0]}/c.png", None)]
+        assert [x for x in await rooms_to_read(conn) if x[0] == IDS[0]] == [(IDS[0], f"floorplans/{IDS[0]}/c.png")]
+        await set_rooms(conn, IDS[0], f"floorplans/{IDS[0]}/c.png", [])
+        assert [x for x in await rooms_to_read(conn) if x[0] == IDS[0]] == []
+        assert len([x for x in await rooms_to_read(conn, everything=True) if x[0] == IDS[0]]) == 3
+        with pytest.raises(Exception):                                  # an array, or nothing
+            await conn.execute("UPDATE listing_floorplans SET rooms = '{}'::jsonb WHERE listing_id = $1", IDS[0])
+
+
+@pytest.mark.skipif(shutil.which("tesseract") is None, reason="Tesseract is not installed")
+async def test_floorplan_rooms_reads_the_plans_whose_rooms_are_not_read(db, monkeypatch, capsys):
+    images = {f"floorplans/{IDS[0]}/rooms.jpeg": encoded(printed_plan(heading="GROUND FLOOR"), "JPEG"),
+              f"floorplans/{IDS[1]}/blank.png": encoded(Image.new("RGB", (800, 600), "white")),
+              f"floorplans/{IDS[2]}/broken.png": b"not a picture"}
+    async with db.acquire() as conn:
+        for key in images:
+            await record(conn, key.split("/")[1], [(key, f"https://media/{key}", None)])
+        await record(conn, IDS[3], [StoredPlan(f"floorplans/{IDS[3]}/read.png", "https://media/d", None, None, None,
+                                               [KITCHEN])])
+    monkeypatch.setattr(cli, "_minio", lambda: (None, "bucket"))
+    monkeypatch.setattr(cli, "_read_object", lambda client, bucket, key: images[key])
+
+    assert await cli.floorplan_rooms(db, everything=False, limit=None, dry_run=True) == 0
+    assert "Dry run: nothing stored." in capsys.readouterr().out
+    async with db.acquire() as conn:
+        assert len([x for x in await rooms_to_read(conn) if x[0] in IDS]) == 3
+
+    assert await cli.floorplan_rooms(db, everything=False, limit=None, dry_run=False) == 0
+    out = capsys.readouterr().out
+    assert f"floorplans/{IDS[1]}/blank.png: OCR read no text" in out
+    assert f"floorplans/{IDS[2]}/broken.png: could not be read" in out
+    assert "Read 2 floorplan(s): 1 named two rooms or more, 0 one, 1 none; 1 could not be read." in out
+    assert "Rooms: 4, 4 of them with their dimensions; floor headings on 1 plan(s)." in out
+    assert "By kind: bedroom 2, kitchen 1, living 1" in out
+    async with db.acquire() as conn:
+        rooms = await rooms_for(conn, IDS[:4])
+    assert sorted((r["name"], tuple(r["size_m"]), r["floor"]) for r in rooms[IDS[0]][0][1]) == [
+        ("Bedroom", (3.2, 2.9), "ground"), ("Bedroom 2", (3.05, 2.74), "ground"),
+        ("Kitchen", (4.27, 3.66), "ground"), ("Living Room", (5.18, 3.66), "ground")]
+    assert rooms[IDS[1]][0][1] == [] and rooms[IDS[2]][0][1] is None
+    assert rooms[IDS[3]][0][1] == [KITCHEN]                         # read before: not read again
+
+
+async def test_compare_shows_the_rooms_of_each_plan(db, capsys):
+    await _scraped(db, IDS[0], "ITEST-M-ROMANS")
+    await _scraped(db, IDS[1], "ITEST-M-DAVIS", lat=51.45010)
+    bedroom = {**KITCHEN, "name": "Bedroom 2", "kind": "bedroom", "number": 2, "size_m": None, "floor": "first"}
+    async with db.acquire() as conn:
+        await record(conn, IDS[0], [StoredPlan(f"floorplans/{IDS[0]}/a.png", "https://media/1", WALLS, None, None,
+                                               [KITCHEN, bedroom])])
+        await record(conn, IDS[1], [StoredPlan(f"floorplans/{IDS[1]}/b.png", "https://media/2", WALLS)])
+
+    await cli.compare(db, IDS[0], IDS[1])
+
+    out = capsys.readouterr().out
+    assert f"  Rooms on {IDS[0]}'s a.png: ground: Kitchen 4.27 x 3.66; first: Bedroom 2" in out
+    assert f"  Rooms on {IDS[1]}'s b.png: not read yet (floorplan-rooms)" in out
