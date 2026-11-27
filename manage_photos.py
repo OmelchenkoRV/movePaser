@@ -1,5 +1,5 @@
 """
-Photo Matching CLI (FR-7.2, FR-7.8 to FR-7.10, FR-7.13, FR-7.15 to FR-7.19, phases 7 and 8)
+Photo Matching CLI (FR-7.2, FR-7.8 to FR-7.10, FR-7.13, FR-7.15 to FR-7.19, FR-7.21, phases 7 and 8)
 
 Usage:
     python manage_photos.py backfill [--listing ID ...] [--all] [--limit N]
@@ -11,6 +11,7 @@ Usage:
     python manage_photos.py floorplans [--listing ID ...] [--limit N] [--dry-run]
     python manage_photos.py floorplan-walls [--all] [--limit N]
     python manage_photos.py floorplan-areas [--all | --without-total] [--limit N] [--dry-run]
+    python manage_photos.py floorplan-rooms [--all] [--limit N] [--dry-run]
     python manage_photos.py floorplan-match [--listing ID ...] [--apply]
     python manage_photos.py embed [--listing ID ...] [--limit N] [--dry-run]
     python manage_photos.py floorplan-report [--top N] [--no-colours]
@@ -35,7 +36,7 @@ compare   two listings' photos side by side: the matching pairs, the share
           was left out, and what photo matching would store for the pair;
           then tier 2's photo pairs by the similarity of their embeddings
           (FR-7.9) and the second pair, which decides (FR-7.10); then the
-          floor area read from each listing's floorplans
+          floor area and the rooms read from each listing's floorplans
           (FR-7.19), how well their wall lines overlay (FR-7.16), and what
           floorplan matching would store (FR-7.17).
 report    the share of matched pairs (listing_matches) that photos
@@ -74,6 +75,14 @@ floorplan-areas  read the floor area of each stored floorplan that has none
           how the sizes the plans give compare with the agents' sizes, and
           the listings whose plans give none (FR-4.14). --dry-run stores
           nothing, and compares nothing.
+floorplan-rooms  read the rooms of each stored floorplan whose rooms are
+          not read yet (FR-7.21, utils/floorplan_rooms.py): each room's
+          name, kind, dimensions in metres when printed, place on the
+          drawing and floor. Plans stored before the floorplan task read
+          them; --all reads every plan again, after a change to how rooms
+          are read. Lists the plans that named no room and ends with how
+          many rooms were read, how many with their dimensions, and by
+          kind. --dry-run stores nothing.
 embed     embed stored photos for tier 2 (FR-7.8), those the embedding
           task has not: the photos stored before it, or any it left out.
           The photos tier 1 hashed, less white-canvas images, of every
@@ -329,16 +338,20 @@ async def _compare_floorplans(pool, listing_a: str, listing_b: str) -> None:
     well each plan of one listing overlays each of the other's, by their
     wall lines: 1.00 is the same drawing."""
     from db.floorplan_matching import best_overlay
-    from db.repositories.floorplans import area_text, areas_for, walls_for
+    from db.repositories.floorplans import area_text, areas_for, rooms_for, walls_for
     from utils.floorplan_walls import overlay, wall_share
     async with pool.acquire() as conn:
         plans = await walls_for(conn, [listing_a, listing_b])
         areas = await areas_for(conn, [listing_a, listing_b])
+        rooms = await rooms_for(conn, [listing_a, listing_b])
     if areas:
         print("  Floor area read from the floorplans: " + "; ".join(
             f"{x}: " + (", ".join(area_text(sqft, source) for _, sqft, source in areas[x]) if x in areas
                         else "no floorplan stored")
             for x in (listing_a, listing_b)))
+    for listing_id in (listing_a, listing_b):
+        for key, plan_rooms in rooms.get(listing_id, []):
+            print(f"  Rooms on {listing_id}'s {Path(key).name}: {rooms_text(plan_rooms)}")
     mine, theirs = plans.get(listing_a, []), plans.get(listing_b, [])
     if not mine or not theirs:
         lacking = " and ".join(x for x, p in ((listing_a, mine), (listing_b, theirs)) if not p)
@@ -507,6 +520,68 @@ async def floorplan_areas(pool, everything: bool, limit: Optional[int], dry_run:
     if totals and not dry_run:      # the sizes come from the stored areas
         await _totals_against_agents(pool, sorted(totals))
     return 0
+
+
+# floorplan-rooms: a progress line every this many plans.
+ROOMS_PROGRESS = 200
+
+
+async def floorplan_rooms(pool, everything: bool, limit: Optional[int], dry_run: bool) -> int:
+    """FR-7.21: read the rooms of the stored plans whose rooms are not read
+    yet, or of every plan."""
+    from db.repositories.floorplans import rooms_to_read, set_rooms
+    from utils.floorplan_rooms import read_rooms
+    async with pool.acquire() as conn:
+        todo = await rooms_to_read(conn, everything, limit)
+    if not todo:
+        print("Every stored floorplan has its rooms read.")
+        return 0
+    client, bucket = _minio()
+    counts, kinds, shown = Counter(), Counter(), 0
+    for n, (listing_id, key) in enumerate(todo, start=1):
+        try:
+            found = read_rooms(_read_object(client, bucket, key))
+        except Exception as e:
+            counts["unread"] += 1
+            print(f"  {key}: could not be read ({type(e).__name__}: {e})")
+            continue
+        counts["plans"] += 1
+        counts["rooms"] += len(found.rooms)
+        counts["sized"] += found.sized
+        counts[min(len(found.rooms), 2)] += 1
+        counts["floors"] += bool(found.floors)
+        kinds.update(room.kind for room in found.rooms)
+        if not found.rooms and shown < UNREAD_SHOWN:
+            shown += 1
+            print(f"  {key}: {found.problem}")
+        if not dry_run:
+            async with pool.acquire() as conn:
+                await set_rooms(conn, listing_id, key, [room.as_json() for room in found.rooms])
+        if n % ROOMS_PROGRESS == 0:
+            print(f"  {n:,} of {len(todo):,} floorplans read")
+    print(f"\nRead {counts['plans']:,} floorplan(s): {counts[2]:,} named two rooms or more, {counts[1]:,} one, "
+          f"{counts[0]:,} none; {counts['unread']} could not be read."
+          + (" Dry run: nothing stored." if dry_run else ""))
+    print(f"Rooms: {counts['rooms']:,}, {counts['sized']:,} of them with their dimensions; "
+          f"floor headings on {counts['floors']:,} plan(s).")
+    if kinds:
+        print("By kind: " + ", ".join(f"{kind} {count:,}" for kind, count in kinds.most_common()))
+    return 0
+
+
+def rooms_text(rooms: Optional[List[Dict]]) -> str:
+    """A plan's rooms on one line, floor by floor: 'ground: Kitchen
+    3.44 x 3.40, Lounge; first: Bedroom 1 3.81 x 3.00'."""
+    if rooms is None:
+        return "not read yet (floorplan-rooms)"
+    if not rooms:
+        return "none read"
+    floors: Dict[Optional[str], List[str]] = {}
+    for room in rooms:
+        size = room.get("size_m")
+        floors.setdefault(room.get("floor"), []).append(
+            room["name"] + (f" {size[0]:.2f} x {size[1]:.2f}" if size else ""))
+    return "; ".join((f"{floor}: " if floor else "") + ", ".join(names) for floor, names in floors.items())
 
 
 async def _totals_against_agents(pool, listing_ids: Sequence[str]) -> None:
@@ -992,6 +1067,11 @@ def build_parser() -> argparse.ArgumentParser:
     em.add_argument("--limit", type=int, help="at most this many listings")
     em.add_argument("--dry-run", action="store_true", help="count the photos, embed none")
 
+    fo = sub.add_parser("floorplan-rooms", help="read the rooms of stored floorplans")
+    fo.add_argument("--all", action="store_true", help="read every plan again")
+    fo.add_argument("--limit", type=int, help="at most this many plans")
+    fo.add_argument("--dry-run", action="store_true", help="read the plans, store nothing")
+
     fa = sub.add_parser("floorplan-areas", help="read the floor area of stored floorplans")
     which = fa.add_mutually_exclusive_group()
     which.add_argument("--all", action="store_true", help="read every plan again")
@@ -1046,6 +1126,10 @@ async def run(args) -> int:
             if args.limit is not None and args.limit < 1:
                 raise UsageError("--limit must be at least 1")
             return await floorplan_areas(pool, args.all, args.limit, args.dry_run, args.without_total)
+        if args.command == "floorplan-rooms":
+            if args.limit is not None and args.limit < 1:
+                raise UsageError("--limit must be at least 1")
+            return await floorplan_rooms(pool, args.all, args.limit, args.dry_run)
         if args.command == "floorplan-match":
             return await floorplan_match(pool, listings, args.apply)
         if args.command == "floorplan-report":
