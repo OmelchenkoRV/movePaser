@@ -4,8 +4,10 @@ one 384-dimension unit vector per stored photo and model (Alembic 038),
 made by the embedding task (workers/task_handlers.py). The photos are
 those tier 1 hashed (listing_image_hashes), less white-canvas images
 such as plans, maps and cards, which FR-7.13 leaves out of both tiers.
+Two photos compare by the cosine similarity of their vectors, which
+pgvector computes (similarities(), db/embedding_matching.py).
 """
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import asyncpg
 
@@ -78,6 +80,80 @@ async def vectors_for(conn: asyncpg.Connection, listing_ids: Sequence[str],
     for r in rows:
         result.setdefault(r["listing_id"], []).append((r["image_key"], parse_vector(r["embedding"])))
     return result
+
+
+# FR-7.9: every photo of $1 against every photo of each listing in $2, by
+# the cosine similarity of their vectors under model $3, 1.00 for the same
+# photo. pgvector's <=> is the cosine distance.
+_SIMILARITIES_SQL = """
+    SELECT b.listing_id, a.image_key AS key_a, b.image_key AS key_b,
+           1 - (a.embedding <=> b.embedding) AS similarity
+    FROM listing_image_embeddings a
+    JOIN listing_image_embeddings b ON b.model = a.model AND b.listing_id = ANY($2::text[])
+    WHERE a.listing_id = $1 AND a.model = $3
+"""
+
+# Pairs of listings with vectors under model $1 on both sides, in ID order:
+# those known to be one house, because they are in one dwelling...
+_SAME_HOUSE_PAIRS_SQL = """
+    SELECT a.listing_id AS listing_id_a, b.listing_id AS listing_id_b
+    FROM listings a
+    JOIN listings b ON b.dwelling_id = a.dwelling_id AND b.listing_id > a.listing_id
+    WHERE EXISTS (SELECT 1 FROM listing_image_embeddings e WHERE e.listing_id = a.listing_id AND e.model = $1)
+      AND EXISTS (SELECT 1 FROM listing_image_embeddings e WHERE e.listing_id = b.listing_id AND e.model = $1)
+    ORDER BY 1, 2
+"""
+
+# ...and those rejected or marked as neighbours by hand: different houses.
+_MARKED_APART_SQL = """
+    SELECT m.listing_id_a, m.listing_id_b, m.status
+    FROM listing_matches m
+    WHERE m.status <> 'active'
+      AND EXISTS (SELECT 1 FROM listing_image_embeddings e WHERE e.listing_id = m.listing_id_a AND e.model = $1)
+      AND EXISTS (SELECT 1 FROM listing_image_embeddings e WHERE e.listing_id = m.listing_id_b AND e.model = $1)
+    ORDER BY 1, 2
+"""
+
+
+async def similarities(conn: asyncpg.Connection, listing_id: str, others: Sequence[str],
+                       model: str) -> Dict[str, List[Tuple[str, str, float]]]:
+    """{other listing: [(key, other key, similarity), ...]}: each photo of
+    listing_id with a vector against each photo of the other listing."""
+    result: Dict[str, List[Tuple[str, str, float]]] = {}
+    if not others:
+        return result
+    for r in await conn.fetch(_SIMILARITIES_SQL, listing_id, list(others), model):
+        result.setdefault(r["listing_id"], []).append((r["key_a"], r["key_b"], float(r["similarity"])))
+    return result
+
+
+async def embedded_keys(conn: asyncpg.Connection, listing_ids: Sequence[str], model: str) -> Dict[str, Set[str]]:
+    """{listing_id: the keys of its photos with a vector under the model}."""
+    rows = await conn.fetch(
+        "SELECT listing_id, image_key FROM listing_image_embeddings WHERE listing_id = ANY($1::text[]) AND model = $2",
+        list(listing_ids), model)
+    result: Dict[str, Set[str]] = {}
+    for r in rows:
+        result.setdefault(r["listing_id"], set()).add(r["image_key"])
+    return result
+
+
+async def embedded_listings(conn: asyncpg.Connection, model: str) -> List[str]:
+    """The listings with at least one photo embedded with the model."""
+    rows = await conn.fetch(
+        "SELECT DISTINCT listing_id FROM listing_image_embeddings WHERE model = $1 ORDER BY listing_id", model)
+    return [r["listing_id"] for r in rows]
+
+
+async def same_house_pairs(conn: asyncpg.Connection, model: str) -> List[Tuple[str, str]]:
+    """Pairs of one dwelling's listings, each with vectors under the model."""
+    return [(r["listing_id_a"], r["listing_id_b"]) for r in await conn.fetch(_SAME_HOUSE_PAIRS_SQL, model)]
+
+
+async def marked_apart(conn: asyncpg.Connection, model: str) -> Dict[Tuple[str, str], str]:
+    """{(listing, listing): 'rejected' or 'neighbour'} for pairs set apart
+    by hand, each listing with vectors under the model."""
+    return {(r["listing_id_a"], r["listing_id_b"]): r["status"] for r in await conn.fetch(_MARKED_APART_SQL, model)}
 
 
 async def counts(conn: asyncpg.Connection, model: str, white_share: float) -> Dict[str, int]:
