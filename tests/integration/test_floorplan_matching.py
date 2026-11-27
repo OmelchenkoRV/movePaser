@@ -1,8 +1,8 @@
 """
-Floorplan matching against the test database (FR-7.17, FR-7.18): AC-41
-to AC-43, how a floorplan match updates a pair stored before, the
-threshold setting, the push, the floorplan task's hook, and
-manage_photos.py floorplan-match, floorplan-report and compare.
+Floorplan matching against the test database (FR-7.17, FR-7.18, FR-7.22):
+AC-41 to AC-43, AC-48 and AC-49, how a floorplan match updates a pair
+stored before, the threshold setting, the push, the floorplan task's hook,
+and manage_photos.py floorplan-match, floorplan-report and compare.
 
 The plans are synthetic (tests/fixtures/floorplans.py) and mapped with the
 real wall map: one plan exported again overlays its first export at about
@@ -14,17 +14,19 @@ import pytest
 
 import manage_dwellings
 import manage_photos as cli
-from db.floorplan_matching import FLOORPLAN, match_floorplans
+from db.floorplan_matching import FLOORPLAN, MIRRORED_PLANS, match_floorplans
 from db.repositories.app_settings import AppSettingsRepository
 from db.repositories.dwellings import DwellingRepository
 from db.repositories.floorplans import record
 from db.repositories.matches import MatchRepository
 from tests.fixtures.floorplans import HOUSE_B, encoded, plan
 from tests.fixtures.photos import jpeg, photo
+from tests.fixtures.rooms import HOUSE, mirrored, redrawn
 from tests.integration.test_photo_matching import (  # noqa: F401  (pool is a fixture)
     IDS, _dwelling, _Ntfy, _photos, _scraped, pool,
 )
 from utils.floorplan_walls import wall_map
+from utils.floorplans import StoredPlan
 from workers.push.step import PushSettings, run_push_step
 
 pytestmark = [pytest.mark.integration, pytest.mark.requires_db, pytest.mark.asyncio]
@@ -320,3 +322,102 @@ async def test_an_old_candidate_is_not_compared(db):
     await _plans(db, first, FIRST)
     await _plans(db, again, AGAIN)
     assert await match_floorplans(db, again) == []
+
+
+# ---------------------------------------------------------------------------
+# Plans compared by their rooms (FR-7.22): AC-48, AC-49
+# ---------------------------------------------------------------------------
+
+
+async def _plan_with_rooms(pool, listing_id, data, rooms):
+    """A plan stored with its wall map and the rooms read from it."""
+    key = f"floorplans/{listing_id}/0.png"
+    OBJECTS[key] = data
+    async with pool.acquire() as conn:
+        await record(conn, listing_id, [StoredPlan(key, f"https://media.rightmove.co.uk/floorplan/{listing_id}/0.png",
+                                                   wall_map(data), None, None, rooms)])
+
+
+async def test_ac49_a_plan_drawn_again_matches_by_its_rooms(db, capsys):
+    """One house relisted with its plan drawn again: the lines overlay
+    under the threshold, but the rooms agree, laid out the same way."""
+    first, again = IDS[0], IDS[1]
+    await _scraped(db, first, "ITEST-P-ROMANS")
+    await _scraped(db, again, "ITEST-P-DAVIS", metres_north=40)
+    await _plan_with_rooms(db, first, FIRST, HOUSE)
+    await _plan_with_rooms(db, again, OTHER, redrawn(HOUSE, drop=("Bathroom",)))
+
+    [found] = await match_floorplans(db, again)
+    assert found.score < 0.5 and (found.rooms.verdict, found.rooms.rooms, found.reason) == ("same", 6, None)
+    row = await MatchRepository(db).get(first, again)
+    assert (row["confidence"], row["match_basis"], row["floorplan_rooms"], row["floorplan_rooms_verdict"]) == (
+        "POSSIBLE", FLOORPLAN, 6, "same")
+    assert await _dwelling(db, first) != await _dwelling(db, again)            # nothing merges on floorplans
+
+    await manage_dwellings.possible(db)
+    assert "6 rooms agree" in capsys.readouterr().out
+    await cli.compare(db, first, again)
+    out = capsys.readouterr().out
+    assert "Rooms that agree (kind, floor, dimensions): 6 (" in out and "By rooms: the same plan." in out
+    assert "Floorplan matching would store a POSSIBLE by FLOORPLAN for review. Nothing merges" in out
+
+
+async def test_ac48_mirror_image_neighbours_are_held_as_likely_neighbours(db, capsys):
+    """A pair of semi-detached houses with no house number known: the same
+    rooms, laid out as a mirror image."""
+    left, right = IDS[0], IDS[1]
+    await _scraped(db, left, "ITEST-P-ROMANS")
+    await _scraped(db, right, "ITEST-P-DAVIS", metres_north=8)
+    await _plan_with_rooms(db, left, FIRST, HOUSE)
+    await _plan_with_rooms(db, right, OTHER, mirrored(HOUSE))
+
+    [found] = await match_floorplans(db, right)
+    assert (found.rooms.verdict, found.reason, found.confidence) == ("mirrored", MIRRORED_PLANS, "POSSIBLE")
+    row = await MatchRepository(db).get(left, right)
+    assert (row["floorplan_rooms"], row["floorplan_rooms_verdict"]) == (7, "mirrored")
+    assert await _dwelling(db, left) != await _dwelling(db, right)
+
+    await manage_dwellings.possible(db)
+    assert "plans are mirror images, 7 rooms agree: likely neighbours" in capsys.readouterr().out
+    await cli.compare(db, left, right)
+    out = capsys.readouterr().out
+    assert "By rooms: mirror images of one plan: likely neighbours." in out
+    assert "for review: the plans are mirror images, likely neighbours." in out
+
+
+async def test_plans_whose_rooms_differ_and_whose_lines_do_not_overlay_store_nothing(db):
+    a, b = IDS[0], IDS[1]
+    await _scraped(db, a, "ITEST-P-ROMANS")
+    await _scraped(db, b, "ITEST-P-DAVIS", metres_north=20)
+    other_house = [{**r, "size_m": [round(r["size_m"][0] + 0.7, 2), r["size_m"][1]] if r["size_m"] else None}
+                   for r in HOUSE]
+    await _plan_with_rooms(db, a, FIRST, HOUSE)
+    await _plan_with_rooms(db, b, OTHER, other_house)
+    stats = {}
+    assert await match_floorplans(db, b, stats=stats) == []
+    [scored] = stats["scores"].values()
+    assert scored.rooms.verdict == "different"
+
+
+async def test_floorplan_report_counts_the_labelled_pairs_by_their_rooms(db, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "_minio", lambda: (None, "bucket"))
+    monkeypatch.setattr(cli, "_read_object", lambda client, bucket, key: OBJECTS[key])
+    one, same_house, number_12, number_14 = IDS[:4]
+    await _scraped(db, one, "ITEST-P-ROMANS")
+    await _scraped(db, same_house, "ITEST-P-DAVIS", metres_north=5)
+    await _scraped(db, number_12, "ITEST-P-ROMANS", building="12 Itest Heron Way", metres_north=300)
+    await _scraped(db, number_14, "ITEST-P-DAVIS", building="14 Itest Heron Way", metres_north=306)
+    await DwellingRepository(db).merge_listings(one, same_house)
+    await _plan_with_rooms(db, one, FIRST, HOUSE)
+    await _plan_with_rooms(db, same_house, OTHER, redrawn(HOUSE))
+    await _plan_with_rooms(db, number_12, FIRST, HOUSE)
+    await _plan_with_rooms(db, number_14, encoded(plan(HOUSE_B), "JPEG"), mirrored(HOUSE))
+
+    await cli.floorplan_report(db, top=5, colours_wanted=False)
+    out = capsys.readouterr().out.split("The same pairs by their plans' rooms")[1]
+    rows = {line[:28].strip(): line[28:].split() for line in out.splitlines() if line.startswith(("One", "Set", "Cand"))}
+    #                                        count same mirrored different unknown rooms
+    assert rows["One house (one dwelling)"] == ["1", "1", "0", "0", "0", "7"]
+    assert rows["Candidates, numbers differ"] == ["1", "0", "1", "0", "0", "-"]
+    assert "Different houses, their plans' rooms the same or mirrored (AC-43, AC-48): 1" in out
+    assert f"  {number_12} ~ {number_14}: " in out and "likely neighbours, 0 clash; numbers differ" in out

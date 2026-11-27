@@ -37,8 +37,10 @@ compare   two listings' photos side by side: the matching pairs, the share
           then tier 2's photo pairs by the similarity of their embeddings
           (FR-7.9) and the second pair, which decides (FR-7.10); then the
           floor area and the rooms read from each listing's floorplans
-          (FR-7.19), how well their wall lines overlay (FR-7.16), and what
-          floorplan matching would store (FR-7.17).
+          (FR-7.19), the rooms that agree between them and whether one
+          plan is the other's mirror image (FR-7.22), how well their wall
+          lines overlay (FR-7.16), and what floorplan matching would store
+          (FR-7.17).
 report    the share of matched pairs (listing_matches) that photos
           confirm, by confidence and basis.
 low-share photo matches that merged two houses on a share of matching
@@ -90,10 +92,12 @@ embed     embed stored photos for tier 2 (FR-7.8), those the embedding
           first; --limit takes that many listings. The model runs in
           child processes of 64 photos each (workers/embedding_tasks.py).
           --dry-run counts them and embeds none.
-floorplan-match  run floorplan matching (FR-7.17, FR-7.18) on every listing
-          with a wall map, or on the given ones: plans stored before the
-          floorplan task matched them, or after the setting
-          floorplan.min_overlay changed. A dry run unless --apply: --apply
+floorplan-match  run floorplan matching (FR-7.17, FR-7.18, FR-7.22) on every
+          listing with a wall map, or on the given ones: plans stored before
+          the floorplan task matched them, after their rooms were read, or
+          after the setting floorplan.min_overlay changed. A pair matches on
+          its overlay or on its rooms; rooms laid out as a mirror image are
+          held as likely neighbours. A dry run unless --apply: --apply
           stores each floorplan match as POSSIBLE by FLOORPLAN, for review.
           Nothing merges.
 floorplan-report  how well the plans of labelled pairs overlay, to set the
@@ -104,8 +108,12 @@ floorplan-report  how well the plans of labelled pairs overlay, to set the
           above the setting. Plans of one house in colour and in black and
           white are named (AC-42), and different houses that overlay
           closely are listed with their agents, to measure identical
-          neighbouring houses drawn by one firm (AC-43). --no-colours
-          skips reading the plans from MinIO.
+          neighbouring houses drawn by one firm (AC-43). Then the same
+          pairs by their plans' rooms (FR-7.22): same, mirrored, different
+          or unknown, the one-house pairs judged mirrored or different, the
+          different houses judged the same or mirrored (AC-43, AC-48), and
+          the candidates whose rooms agree though their lines overlay under
+          the setting. --no-colours skips reading the plans from MinIO.
 embed-report  how similar the photos of labelled pairs are by their
           embeddings, to set the threshold of tier 2 (FR-7.10). Two
           listings match on embeddings when 2 photo pairs pass it, so each
@@ -352,6 +360,11 @@ async def _compare_floorplans(pool, listing_a: str, listing_b: str) -> None:
     for listing_id in (listing_a, listing_b):
         for key, plan_rooms in rooms.get(listing_id, []):
             print(f"  Rooms on {listing_id}'s {Path(key).name}: {rooms_text(plan_rooms)}")
+    by_rooms = None
+    if rooms.get(listing_a) and rooms.get(listing_b):
+        from utils.room_comparison import compare_rooms
+        by_rooms = compare_rooms([r for _, r in rooms[listing_a]], [r for _, r in rooms[listing_b]])
+        print(f"  {room_comparison_text(by_rooms)}")
     mine, theirs = plans.get(listing_a, []), plans.get(listing_b, [])
     if not mine or not theirs:
         lacking = " and ".join(x for x, p in ((listing_a, mine), (listing_b, theirs)) if not p)
@@ -362,24 +375,44 @@ async def _compare_floorplans(pool, listing_a: str, listing_b: str) -> None:
         for key_b, walls_b in theirs:
             print(f"    {Path(key_a).name} ({wall_share(walls_a):.0%} walls) ~ "
                   f"{Path(key_b).name} ({wall_share(walls_b):.0%} walls): {overlay(walls_a, walls_b):.2f}")
-    print(f"  {await _floorplan_verdict(pool, listing_a, listing_b, best_overlay(mine, theirs)[0])}")
+    print(f"  {await _floorplan_verdict(pool, listing_a, listing_b, best_overlay(mine, theirs)[0], by_rooms)}")
 
 
-async def _floorplan_verdict(pool, listing_a: str, listing_b: str, score: float) -> str:
-    """FR-7.17, FR-7.18: what floorplan matching would store for a pair."""
+# compare: the verdict by rooms, in words (utils/room_comparison.py).
+ROOMS_VERDICT_TEXT = {"same": "the same plan", "mirrored": "mirror images of one plan: likely neighbours",
+                      "different": "different plans", "unknown": "too few rooms read on both to tell"}
+
+
+def room_comparison_text(found) -> str:
+    """FR-7.22: two listings' plans compared by their rooms, on one line."""
+    names = ", ".join(a["name"] for a, _ in found.pairs) or "none"
+    layout = {"same": "the same", "mirrored": "a mirror image"}.get(found.layout, "not clear")
+    orders = f"{found.across[0]} of {found.across[1]} orders across, {found.down[0]} of {found.down[1]} down"
+    return (f"Rooms that agree (kind, floor, dimensions): {found.rooms} ({names}); clashing: {found.clashes}; "
+            f"layout {layout} ({orders}). By rooms: {ROOMS_VERDICT_TEXT[found.verdict]}.")
+
+
+async def _floorplan_verdict(pool, listing_a: str, listing_b: str, score: float, by_rooms=None) -> str:
+    """FR-7.17, FR-7.18, FR-7.22: what floorplan matching would store for
+    a pair."""
     from db.floorplan_matching import is_candidate
     from db.matching import blocked
     from db.repositories.app_settings import load_app_settings
+    from utils.room_comparison import MIRRORED, SAME
     settings = await load_app_settings(pool)
     matches = MatchRepository(pool)
     a, b = await matches.features(listing_a), await matches.features(listing_b)
     threshold = settings.min_floorplan_overlay
+    verdict = by_rooms.verdict if by_rooms else None
     if not is_candidate(a, b, settings):
         return "Floorplan matching would not compare them: not a candidate (street, bedrooms, type or distance)."
-    if score < threshold:
-        return f"Floorplan matching would store nothing: the best overlay is under {threshold:.2f}."
+    if score < threshold and verdict not in (SAME, MIRRORED):
+        return (f"Floorplan matching would store nothing: the best overlay is under {threshold:.2f}, "
+                "and the rooms do not show one plan.")
     why = {"same_agent": ": one agent has both live",
            "different_house_numbers": ": the house numbers differ"}.get(blocked(a, b), "")
+    if not why and verdict == MIRRORED:
+        why = ": the plans are mirror images, likely neighbours"
     return f"Floorplan matching would store a POSSIBLE by FLOORPLAN for review{why}. Nothing merges on floorplans."
 
 
@@ -619,6 +652,8 @@ async def floorplan_match(pool, listing_ids: Optional[List[str]], apply: bool) -
     from db.floorplan_matching import match_floorplans
     from db.repositories.app_settings import load_app_settings
     from db.repositories.floorplans import overlay_text, with_walls
+    from db.repositories.matches import rooms_text
+    from utils.room_comparison import MIRRORED, SAME
     settings = await load_app_settings(pool)
     if listing_ids is None:
         async with pool.acquire() as conn:
@@ -638,10 +673,15 @@ async def floorplan_match(pool, listing_ids: Optional[List[str]], apply: bool) -
                 done = f", stored: {m.confidence} by {m.basis}"
             else:
                 done = ", left alone: set apart by hand"
-            print(f"  {pair[0]} ~ {pair[1]}: {overlay_text(m.score)}; {photos} -> POSSIBLE{note}{done}")
+            rooms = rooms_text(m.rooms.rooms, m.rooms.verdict) if m.rooms else ""
+            print(f"  {pair[0]} ~ {pair[1]}: {overlay_text(m.score)}{'; ' + rooms if rooms else ''}; {photos} "
+                  f"-> POSSIBLE{note}{done}")
     scores = stats.get("scores", {})
+    overlaid = sum(1 for m in seen.values() if m.score >= settings.min_floorplan_overlay)
+    by_rooms = Counter(m.rooms.verdict for m in seen.values() if m.rooms and m.rooms.verdict in (SAME, MIRRORED))
     print(f"\n{len(listing_ids)} listing(s) compared: {len(scores)} candidate pair(s) with plans on both sides, "
-          f"{len(seen)} overlaying at {settings.min_floorplan_overlay:.2f} or more."
+          f"{len(seen)} floorplan match(es): {overlaid} overlaying at {settings.min_floorplan_overlay:.2f} or more; "
+          f"{by_rooms[SAME]} with the same rooms, {by_rooms[MIRRORED]} with their rooms mirrored."
           + ("" if apply else " Dry run: nothing stored; add --apply to store them as POSSIBLE for review."))
     return 0
 
@@ -670,16 +710,19 @@ async def _plan_colours(pairs: Dict, wanted: bool) -> Dict[Tuple[str, str], Tupl
 
 
 async def floorplan_report(pool, top: int, colours_wanted: bool) -> int:
-    """FR-7.17: the overlays of labelled pairs, to set floorplan.min_overlay."""
+    """FR-7.17, FR-7.22: the overlays of labelled pairs, to set
+    floorplan.min_overlay, and what their rooms say."""
     from db.floorplan_matching import Scored, best_overlay, match_floorplans
     from db.repositories.app_settings import load_app_settings
-    from db.repositories.floorplans import marked_apart, same_house_pairs, walls_for, with_walls
+    from db.repositories.floorplans import marked_apart, rooms_for, same_house_pairs, walls_for, with_walls
+    from utils.room_comparison import compare_rooms
     settings = await load_app_settings(pool)
     threshold = settings.min_floorplan_overlay
     async with pool.acquire() as conn:
         targets = await with_walls(conn)
         same, apart = await same_house_pairs(conn), await marked_apart(conn)
         plans = await walls_for(conn, {x for pair in [*same, *apart] for x in pair})
+        rooms = await rooms_for(conn, {x for pair in [*same, *apart] for x in pair})
     if not targets:
         print("No floorplan has a wall map yet: run floorplans, then floorplan-walls.")
         return 0
@@ -693,7 +736,8 @@ async def floorplan_report(pool, top: int, colours_wanted: bool) -> int:
         for a, b in pairs:
             best = best_overlay(plans.get(a, []), plans.get(b, []))
             if best is not None:
-                result[(a, b)] = Scored(best[0], {a: best[1], b: best[2]})
+                result[(a, b)] = Scored(best[0], {a: best[1], b: best[2]}, rooms=compare_rooms(
+                    [r for _, r in rooms.get(a, [])], [r for _, r in rooms.get(b, [])]))
         return result
 
     one_house, set_apart = scored(same), scored(apart)
@@ -742,8 +786,48 @@ async def floorplan_report(pool, top: int, colours_wanted: bool) -> int:
     print(f"\nCandidates not labelled, at {threshold:.2f} or more, which floorplan-match would store: {len(found)}")
     for pair in found[:top]:
         print(line(pair, unlabelled[pair], f"  ({unlabelled[pair].reason})" if unlabelled[pair].reason else ""))
+    _rooms_report(groups, one_house, {**set_apart, **numbers_differ}, unlabelled, apart, agents, threshold, top, line)
     print(f"\nThe setting floorplan.min_overlay is {threshold:.2f}. Look at a pair with: compare <id> <id>.\n")
     return 0
+
+
+def _rooms_report(groups, one_house, different, unlabelled, apart, agents, threshold: float, top: int, line) -> None:
+    """FR-7.22: the labelled pairs by what their plans' rooms say."""
+    from db.repositories.matches import rooms_text
+    from utils.room_comparison import DIFFERENT, MIRRORED, SAME, UNKNOWN
+    verdicts = (SAME, MIRRORED, DIFFERENT, UNKNOWN)
+    print("\nThe same pairs by their plans' rooms (kind, floor, dimensions, layout):\n")
+    print(f"{'Pairs':<28} {'count':>5} " + " ".join(f"{v:>9}" for v in verdicts) + f" {'rooms':>6}")
+    for label, pairs in groups:
+        found = [s.rooms for s in pairs.values() if s.rooms is not None]
+        counts = Counter(r.verdict for r in found)
+        agreeing = sorted(r.rooms for r in found if r.verdict == SAME)
+        median = str(agreeing[len(agreeing) // 2]) if agreeing else "-"
+        print(f"{label:<28} {len(found):>5} " + " ".join(f"{counts[v]:>9}" for v in verdicts) + f" {median:>6}")
+    print("(rooms: the median of rooms that agree, over the pairs judged the same)")
+
+    def with_rooms(pair, s, extra=""):
+        said = rooms_text(s.rooms.rooms, s.rooms.verdict) or f"{s.rooms.rooms} rooms agree, unclear"
+        return line(pair, s, f"  {said}, {s.rooms.clashes} clash{extra}")
+
+    odd = sorted((p for p, s in one_house.items() if s.rooms and s.rooms.verdict in (MIRRORED, DIFFERENT)),
+                 key=lambda p: one_house[p].score)
+    print(f"\nOne house, its plans' rooms judged mirrored or different: {len(odd)}")
+    for pair in odd[:top]:
+        print(with_rooms(pair, one_house[pair]))
+    alike = sorted((p for p, s in different.items() if s.rooms and s.rooms.verdict in (SAME, MIRRORED)),
+                   key=lambda p: -different[p].rooms.rooms)
+    print(f"\nDifferent houses, their plans' rooms the same or mirrored (AC-43, AC-48): {len(alike)}")
+    for pair in alike[:top]:
+        firms = " / ".join(agents.get(x) or "agent not known" for x in pair)
+        print(with_rooms(pair, different[pair], f"; {apart.get(pair, 'numbers differ')}; {firms}"))
+    redrawn = sorted((p for p, s in unlabelled.items()
+                      if s.rooms and s.rooms.verdict == SAME and s.score < threshold),
+                     key=lambda p: -unlabelled[p].rooms.rooms)
+    print(f"\nCandidates not labelled, the same by rooms but overlaying under {threshold:.2f} (plans drawn again): "
+          f"{len(redrawn)}")
+    for pair in redrawn[:top]:
+        print(with_rooms(pair, unlabelled[pair]))
 
 
 # embed-report: the similarities it counts pairs from.
