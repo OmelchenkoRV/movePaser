@@ -355,7 +355,9 @@ async def embedding_handler(payload: Dict[str, Any], task_id: Optional[int] = No
     once. The model runs in a child process (workers/embedding_tasks.py),
     never in this one, which also runs the browser. Skips, without
     failing, when the model file is missing; raises when the child fails,
-    so the task is retried."""
+    so the task is retried. With new vectors, photo and floorplan matching
+    run again for the listing: the final check before a merge asks tier 2
+    about the photos of rooms (FR-7.20, db/merge_check.py)."""
     listing_id = payload.get('listing_id')
     from utils.image_embedding import MODEL, model_available
     if not model_available():
@@ -396,6 +398,9 @@ async def embedding_handler(payload: Dict[str, Any], task_id: Optional[int] = No
         'unread': len(missing),
     }
     logger.info("Photos embedded", extra={"task_id": task_id, **result})
+    if rows:
+        result['photo_matching'] = await _match_photos_after_images(listing_id, task_id)
+        result['floorplan_matching'] = await _match_floorplans_after_plans(listing_id, task_id)
     return result
 
 
@@ -492,7 +497,8 @@ async def _match_floorplans_after_plans(listing_id: str, task_id: Optional[int])
         finally:
             await pool.close()
         stored = [m for m in found if m.stored]
-        result: Dict[str, Any] = {'floorplan_matches': len(stored)}
+        result: Dict[str, Any] = {'floorplan_matches': len(stored),
+                                  'merged': sum(1 for m in stored if m.dwelling_id is not None)}
         if stored:
             result['push'] = await _push_after_scrape(task_id)
         return result

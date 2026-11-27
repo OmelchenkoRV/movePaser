@@ -250,7 +250,7 @@ async def test_the_floorplan_task_matches_the_plans_it_stored(db, monkeypatch):
     monkeypatch.setattr(task_handlers, "_push_after_scrape", push)
 
     result = await task_handlers.floorplans_handler({"listing_id": again, "floorplan_urls": [url]})
-    assert result["matching"] == {"floorplan_matches": 1, "push": {"sent": 0}}
+    assert result["matching"] == {"floorplan_matches": 1, "merged": 0, "push": {"sent": 0}}
     assert (await MatchRepository(db).get(first, again))["match_basis"] == FLOORPLAN
 
     result = await task_handlers.floorplans_handler({"listing_id": again, "floorplan_urls": [url]})
@@ -278,8 +278,8 @@ async def test_floorplan_match_is_a_dry_run_unless_applied(db, capsys):
 async def test_compare_says_what_floorplan_matching_would_store(db, capsys):
     first, again = await _relisted(db)
     await cli.compare(db, first, again)
-    assert ("Floorplan matching would store a POSSIBLE by FLOORPLAN for review. Nothing merges on floorplans."
-            in capsys.readouterr().out)
+    assert ("Floorplan matching would store a POSSIBLE by FLOORPLAN for review. A floorplan merges only with rooms "
+            "that agree and photos of the rooms that agree." in capsys.readouterr().out)
 
 
 async def test_floorplan_report_counts_the_labelled_pairs(db, capsys, monkeypatch):
@@ -352,14 +352,15 @@ async def test_ac49_a_plan_drawn_again_matches_by_its_rooms(db, capsys):
     row = await MatchRepository(db).get(first, again)
     assert (row["confidence"], row["match_basis"], row["floorplan_rooms"], row["floorplan_rooms_verdict"]) == (
         "POSSIBLE", FLOORPLAN, 6, "same")
-    assert await _dwelling(db, first) != await _dwelling(db, again)            # nothing merges on floorplans
+    assert await _dwelling(db, first) != await _dwelling(db, again)      # no photo has a tier 2 vector yet
 
     await manage_dwellings.possible(db)
     assert "6 rooms agree" in capsys.readouterr().out
     await cli.compare(db, first, again)
     out = capsys.readouterr().out
     assert "Rooms that agree (kind, floor, dimensions): 6 (" in out and "By rooms: the same plan." in out
-    assert "Floorplan matching would store a POSSIBLE by FLOORPLAN for review. Nothing merges" in out
+    assert ("Floorplan matching would store a POSSIBLE by FLOORPLAN for review: the rooms agree, but tier 2 must "
+            "reach 0.85 on the photos of the rooms; their photos have no tier 2 score yet.") in out
 
 
 async def test_ac48_mirror_image_neighbours_are_held_as_likely_neighbours(db, capsys):

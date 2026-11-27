@@ -11,6 +11,16 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import asyncpg
 
+# embedding.min_similarity (FR-7.10, FR-7.20): the cosine similarity the
+# second pair of two listings' photos that tier 1 did not pair must reach
+# for the photos of their rooms to agree, with plans whose rooms agree.
+# Measured on 27 November 2026: of 13 one-house pairs tier 1 could not
+# merge, 11 reached 0.85 (0.80 to 0.97); terraced neighbours sharing two
+# aerial shots reached 0.72 on their other photos, and mirror-image
+# semi-detached neighbours 0.90, which their plans hold back. Few
+# different houses are labelled yet, so it stays a setting.
+MIN_SIMILARITY = 0.85
+
 # The photos of a listing still to embed with $2, the model: hashed,
 # below the white-canvas share ($3), not embedded with it yet.
 _TO_EMBED_SQL = """

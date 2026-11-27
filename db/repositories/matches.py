@@ -148,23 +148,29 @@ _RECORD_SQL = """
     RETURNING confidence, match_basis, status, photo_matches, photos_compared, (xmax = 0) AS inserted
 """
 
-# FR-7.18, FR-7.22: a floorplan match, stored as POSSIBLE with basis
-# FLOORPLAN, its score ($5), the rooms that agree ($6) and the verdict by
-# rooms ($7). On a pair stored before, the confidence stays, a
-# POSSIBLE by LOCATION becomes one by FLOORPLAN, any other basis stays,
-# and the score is updated; updated_at stays, so the pair is not pushed
-# again. A pair rejected or marked as neighbours by hand is left alone:
+# FR-7.18, FR-7.20, FR-7.22: a floorplan match, stored with basis
+# FLOORPLAN as POSSIBLE, or as MATCH when the final check merges it ($8),
+# with its score ($5), the rooms that agree ($6) and the verdict by rooms
+# ($7). On a pair stored before, a MATCH stays one; a POSSIBLE by LOCATION
+# becomes one by FLOORPLAN, and a POSSIBLE becoming a MATCH takes the
+# basis FLOORPLAN, unless set by hand; the score is updated. updated_at
+# stays, so the pair is not pushed again, unless it becomes a MATCH. A pair rejected or marked as neighbours by hand is left alone:
 # then no row comes back. $3 and $4 as in _RECORD_SQL: the matching
 # photo pairs, however few, and the photos compared, both NULL when no
 # photo matches.
 _FLOORPLAN_RECORD_SQL = """
     INSERT INTO listing_matches (listing_id_a, listing_id_b, confidence, match_basis, photo_matches,
                                  photos_compared, floorplan_score, floorplan_rooms, floorplan_rooms_verdict)
-    VALUES ($1, $2, 'POSSIBLE', 'FLOORPLAN', $3, $4, $5, $6, $7)
+    VALUES ($1, $2, $8, 'FLOORPLAN', $3, $4, $5, $6, $7)
     ON CONFLICT (listing_id_a, listing_id_b) DO UPDATE
-       SET match_basis     = CASE WHEN listing_matches.match_basis = 'LOCATION'
-                                   AND listing_matches.confidence = 'POSSIBLE'
+       SET confidence      = CASE WHEN listing_matches.confidence = 'MATCH' THEN 'MATCH'
+                                  ELSE EXCLUDED.confidence END,
+           match_basis     = CASE WHEN listing_matches.match_basis = 'MANUAL' THEN 'MANUAL'
+                                  WHEN listing_matches.confidence = 'POSSIBLE'
+                                   AND (listing_matches.match_basis = 'LOCATION' OR EXCLUDED.confidence = 'MATCH')
                                   THEN 'FLOORPLAN' ELSE listing_matches.match_basis END,
+           updated_at      = CASE WHEN listing_matches.confidence = 'POSSIBLE' AND EXCLUDED.confidence = 'MATCH'
+                                  THEN now() ELSE listing_matches.updated_at END,
            photo_matches   = COALESCE(EXCLUDED.photo_matches, listing_matches.photo_matches),
            photos_compared = CASE WHEN EXCLUDED.photo_matches IS NULL THEN listing_matches.photos_compared
                                   ELSE EXCLUDED.photos_compared END,
@@ -315,13 +321,15 @@ class MatchRepository:
     async def record_floorplan(self, listing_a: str, listing_b: str, score: float,
                                photo_matches: Optional[int] = None,
                                photos_compared: Optional[int] = None,
-                               rooms: Optional[int] = None, rooms_verdict: Optional[str] = None) -> Optional[Dict]:
-        """Store a floorplan match (_FLOORPLAN_RECORD_SQL). None when the
-        pair was rejected or marked as neighbours by hand."""
+                               rooms: Optional[int] = None, rooms_verdict: Optional[str] = None,
+                               confidence: str = POSSIBLE) -> Optional[Dict]:
+        """Store a floorplan match (_FLOORPLAN_RECORD_SQL): POSSIBLE, or
+        MATCH when the final check merges it (db/merge_check.py). None
+        when the pair was rejected or marked as neighbours by hand."""
         a, b = ordered_pair(listing_a, listing_b)
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(_FLOORPLAN_RECORD_SQL, a, b, photo_matches, photos_compared, score,
-                                      rooms, rooms_verdict)
+                                      rooms, rooms_verdict, confidence)
         return dict(row) if row else None
 
     async def get(self, listing_a: str, listing_b: str) -> Optional[Dict]:
