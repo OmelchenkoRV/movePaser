@@ -148,8 +148,9 @@ _RECORD_SQL = """
     RETURNING confidence, match_basis, status, photo_matches, photos_compared, (xmax = 0) AS inserted
 """
 
-# FR-7.18: a floorplan match, stored as POSSIBLE with basis FLOORPLAN and
-# its score ($5). On a pair stored before, the confidence stays, a
+# FR-7.18, FR-7.22: a floorplan match, stored as POSSIBLE with basis
+# FLOORPLAN, its score ($5), the rooms that agree ($6) and the verdict by
+# rooms ($7). On a pair stored before, the confidence stays, a
 # POSSIBLE by LOCATION becomes one by FLOORPLAN, any other basis stays,
 # and the score is updated; updated_at stays, so the pair is not pushed
 # again. A pair rejected or marked as neighbours by hand is left alone:
@@ -158,8 +159,8 @@ _RECORD_SQL = """
 # photo matches.
 _FLOORPLAN_RECORD_SQL = """
     INSERT INTO listing_matches (listing_id_a, listing_id_b, confidence, match_basis, photo_matches,
-                                 photos_compared, floorplan_score)
-    VALUES ($1, $2, 'POSSIBLE', 'FLOORPLAN', $3, $4, $5)
+                                 photos_compared, floorplan_score, floorplan_rooms, floorplan_rooms_verdict)
+    VALUES ($1, $2, 'POSSIBLE', 'FLOORPLAN', $3, $4, $5, $6, $7)
     ON CONFLICT (listing_id_a, listing_id_b) DO UPDATE
        SET match_basis     = CASE WHEN listing_matches.match_basis = 'LOCATION'
                                    AND listing_matches.confidence = 'POSSIBLE'
@@ -167,17 +168,20 @@ _FLOORPLAN_RECORD_SQL = """
            photo_matches   = COALESCE(EXCLUDED.photo_matches, listing_matches.photo_matches),
            photos_compared = CASE WHEN EXCLUDED.photo_matches IS NULL THEN listing_matches.photos_compared
                                   ELSE EXCLUDED.photos_compared END,
-           floorplan_score = EXCLUDED.floorplan_score
+           floorplan_score = EXCLUDED.floorplan_score,
+           floorplan_rooms = EXCLUDED.floorplan_rooms,
+           floorplan_rooms_verdict = EXCLUDED.floorplan_rooms_verdict
      WHERE listing_matches.status = 'active'
     RETURNING confidence, match_basis, status, photo_matches, photos_compared, floorplan_score,
-              (xmax = 0) AS inserted
+              floorplan_rooms, floorplan_rooms_verdict, (xmax = 0) AS inserted
 """
 
 # Pairs with what a person needs to judge them, newest first; {where}
 # picks them.
 _PAIRS_SQL = """
     SELECT m.listing_id_a, m.listing_id_b, m.match_basis, m.detected_at, m.photo_matches,
-           m.photos_compared, m.floorplan_score, a_side.summary AS a, b_side.summary AS b
+           m.photos_compared, m.floorplan_score, m.floorplan_rooms, m.floorplan_rooms_verdict,
+           a_side.summary AS a, b_side.summary AS b
     FROM listing_matches m
     CROSS JOIN LATERAL (
         SELECT jsonb_build_object(
@@ -217,13 +221,27 @@ LOW_SHARE_MERGES_SQL = _PAIRS_SQL.format(where="""
         AND (COALESCE(m.photos_compared, 0) = 0 OR m.photo_matches::numeric / m.photos_compared < $1)""")
 
 
+def rooms_text(rooms: Optional[int], verdict: Optional[str]) -> str:
+    """The plans compared by their rooms (FR-7.22), for a person; empty
+    when too few rooms were read to tell, or they were not compared."""
+    if verdict == "same":
+        return f"{rooms} rooms agree"
+    if verdict == "mirrored":
+        return f"plans are mirror images, {rooms} rooms agree: likely neighbours"
+    if verdict == "different":
+        return "rooms differ"
+    return ""
+
+
 def evidence_text(row: Dict) -> str:
     """What was measured for a stored pair, for a person: how well the
-    floorplans overlay and how many photos match, as far as each was
-    compared. Empty when neither was."""
+    floorplans overlay, what their rooms say and how many photos match,
+    as far as each was compared. Empty when none was."""
     parts = []
     if row.get("floorplan_score") is not None:
         parts.append(overlay_text(row["floorplan_score"]))
+    if rooms_text(row.get("floorplan_rooms"), row.get("floorplan_rooms_verdict")):
+        parts.append(rooms_text(row.get("floorplan_rooms"), row.get("floorplan_rooms_verdict")))
     if row.get("photo_matches"):
         parts.append(share_text(row["photo_matches"], row.get("photos_compared")))
     return "; ".join(parts)
@@ -296,12 +314,14 @@ class MatchRepository:
 
     async def record_floorplan(self, listing_a: str, listing_b: str, score: float,
                                photo_matches: Optional[int] = None,
-                               photos_compared: Optional[int] = None) -> Optional[Dict]:
+                               photos_compared: Optional[int] = None,
+                               rooms: Optional[int] = None, rooms_verdict: Optional[str] = None) -> Optional[Dict]:
         """Store a floorplan match (_FLOORPLAN_RECORD_SQL). None when the
         pair was rejected or marked as neighbours by hand."""
         a, b = ordered_pair(listing_a, listing_b)
         async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(_FLOORPLAN_RECORD_SQL, a, b, photo_matches, photos_compared, score)
+            row = await conn.fetchrow(_FLOORPLAN_RECORD_SQL, a, b, photo_matches, photos_compared, score,
+                                      rooms, rooms_verdict)
         return dict(row) if row else None
 
     async def get(self, listing_a: str, listing_b: str) -> Optional[Dict]:

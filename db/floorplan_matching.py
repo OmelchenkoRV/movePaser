@@ -14,6 +14,14 @@ candidates only, never with every listing:
 - a pair's score is the best overlay of any plan of one listing with any
   plan of the other: 1.00 for the same drawing. A score of at least the
   setting floorplan.min_overlay is a floorplan match;
+- the two listings' plans are also compared by their rooms (FR-7.22,
+  utils/room_comparison.py): rooms of one kind and floor with the same
+  dimensions, and how they lie. Rooms that agree, laid out the same way,
+  make a floorplan match too, whatever the overlay: a plan drawn again by
+  another firm keeps its rooms but not its lines. Rooms that agree laid
+  out as a mirror image are the house next door built as its mirror
+  image; the pair is stored for review as likely neighbours (reason
+  "mirrored") and never merges;
 - a floorplan match is stored as POSSIBLE with basis FLOORPLAN and its
   score, for review, together with the matching photo pairs that tier 1
   finds for the pair, however few. Nothing merges (FR-7.18): a MATCH
@@ -44,15 +52,19 @@ from db.app_settings import AppSettings
 from db.matching import blocked
 from db.photo_matching import NEAR, PhotoSettings, box_degrees, distance_band, photo_pairs, usable_photos, wide_candidate
 from db.repositories.app_settings import load_app_settings
-from db.repositories.floorplans import walls_for
+from db.repositories.floorplans import rooms_for, walls_for
 from db.repositories.matches import MatchRepository
 from db.repositories.photos import frequent_hashes, hashes_for
 from db.repositories.watchlist import WatchlistRepository
 from utils.floorplan_walls import overlay
+from utils.room_comparison import MIRRORED, SAME, RoomComparison, compare_rooms
 
 logger = logging.getLogger(__name__)
 
 FLOORPLAN = "FLOORPLAN"
+# FR-7.22: the reason a pair whose plans' rooms are mirror images is held
+# for review as likely neighbours.
+MIRRORED_PLANS = "mirrored"
 
 Plans = Sequence[Tuple[str, bytes]]     # (image_key, walls) of one listing
 
@@ -75,6 +87,7 @@ class Scored:
     score: float
     plans: Dict[str, str]               # listing -> its plan that overlays best
     reason: Optional[str] = None        # blocked: same_agent or different_house_numbers
+    rooms: Optional[RoomComparison] = None      # the plans compared by their rooms (FR-7.22)
 
 
 @dataclass
@@ -85,7 +98,8 @@ class FloorplanMatch:
     plans: Tuple[str, str]              # (key, other key): the plans that overlay best
     photo_matches: int = 0              # matching photo pairs from tier 1, however few
     photos_compared: int = 0            # usable photos on the smaller side
-    reason: Optional[str] = None        # blocked: same_agent or different_house_numbers
+    reason: Optional[str] = None        # blocked: same_agent or different_house_numbers; or mirrored
+    rooms: Optional[RoomComparison] = None      # the plans compared by their rooms (FR-7.22)
     stored: bool = False                # False on a dry run, or for a pair set apart by hand
     confidence: Optional[str] = None    # as stored: POSSIBLE, or MATCH when it was one before
     basis: Optional[str] = None         # as stored
@@ -156,9 +170,11 @@ async def match_floorplans(
         return []
     async with pool.acquire() as conn:
         plans = await walls_for(conn, [listing_id] + [c["listing_id"] for c in others])
+        rooms = await rooms_for(conn, [listing_id] + [c["listing_id"] for c in others])
     mine = plans.get(listing_id)
     if not mine:
         return []
+    my_rooms = [plan_rooms for _, plan_rooms in rooms.get(listing_id, [])]
 
     found: List[FloorplanMatch] = []
     for candidate in sorted(others, key=lambda c: c["listing_id"]):
@@ -168,9 +184,13 @@ async def match_floorplans(
             continue
         score, key, other_key = best
         reason = blocked(target, candidate)
-        scores[tuple(sorted((listing_id, other_id)))] = Scored(score, {listing_id: key, other_id: other_key}, reason)
-        if score >= settings.min_floorplan_overlay:
-            found.append(FloorplanMatch(listing_id, other_id, score, (key, other_key), reason=reason))
+        by_rooms = compare_rooms(my_rooms, [plan_rooms for _, plan_rooms in rooms.get(other_id, [])])
+        scores[tuple(sorted((listing_id, other_id)))] = Scored(
+            score, {listing_id: key, other_id: other_key}, reason, by_rooms)
+        if score >= settings.min_floorplan_overlay or by_rooms.verdict in (SAME, MIRRORED):
+            if by_rooms.verdict == MIRRORED and reason is None:
+                reason = MIRRORED_PLANS
+            found.append(FloorplanMatch(listing_id, other_id, score, (key, other_key), reason=reason, rooms=by_rooms))
     if not found:
         return []
     await _count_photo_pairs(pool, listing_id, found, settings)
@@ -180,7 +200,8 @@ async def match_floorplans(
     for m in found:
         photos = m.photo_matches or None
         stored = await matches.record_floorplan(listing_id, m.other_listing_id, m.score, photos,
-                                                m.photos_compared if photos else None)
+                                                m.photos_compared if photos else None,
+                                                m.rooms.rooms if m.rooms else None, m.rooms.verdict if m.rooms else None)
         if stored is None:
             logger.info("Floorplan match left as set by hand",
                         extra={"listing_id": listing_id, "other_listing_id": m.other_listing_id})
@@ -190,6 +211,8 @@ async def match_floorplans(
             "Floorplan match stored",
             extra={"listing_id": listing_id, "other_listing_id": m.other_listing_id, "confidence": m.confidence,
                    "match_basis": m.basis, "floorplan_score": m.score, "photo_matches": m.photo_matches,
+                   "floorplan_rooms": m.rooms.rooms if m.rooms else None,
+                   "floorplan_rooms_verdict": m.rooms.verdict if m.rooms else None,
                    "photos_compared": m.photos_compared, "reason": m.reason, "inserted": stored["inserted"]},
         )
     return found
