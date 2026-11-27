@@ -515,6 +515,8 @@ movePaser/
 │                                    #       the floor area read from each plan
 │                                    # 038 = listing_image_embeddings, one DINOv2 vector per
 │                                    #       photo, for tier 2
+│                                    # 039 = removed listings' snapshots take the address they
+│                                    #       had before (lost until 20 June 2026)
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner
