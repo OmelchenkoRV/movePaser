@@ -21,7 +21,7 @@ from db.repositories.floorplans import record
 from db.repositories.matches import MatchRepository
 from tests.fixtures.floorplans import HOUSE_B, encoded, plan
 from tests.fixtures.photos import jpeg, photo
-from tests.fixtures.rooms import HOUSE, mirrored, redrawn
+from tests.fixtures.rooms import HOUSE, another_house, mirrored, redrawn
 from tests.integration.test_photo_matching import (  # noqa: F401  (pool is a fixture)
     IDS, _dwelling, _Ntfy, _photos, _scraped, pool,
 )
@@ -390,10 +390,8 @@ async def test_plans_whose_rooms_differ_and_whose_lines_do_not_overlay_store_not
     a, b = IDS[0], IDS[1]
     await _scraped(db, a, "ITEST-P-ROMANS")
     await _scraped(db, b, "ITEST-P-DAVIS", metres_north=20)
-    other_house = [{**r, "size_m": [round(r["size_m"][0] + 0.7, 2), r["size_m"][1]] if r["size_m"] else None}
-                   for r in HOUSE]
     await _plan_with_rooms(db, a, FIRST, HOUSE)
-    await _plan_with_rooms(db, b, OTHER, other_house)
+    await _plan_with_rooms(db, b, OTHER, another_house(HOUSE))
     stats = {}
     assert await match_floorplans(db, b, stats=stats) == []
     [scored] = stats["scores"].values()

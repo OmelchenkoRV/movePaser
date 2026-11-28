@@ -22,9 +22,24 @@ Two listings are compared over all their plans:
 - rooms clash when both plans have, on one floor, rooms of one kind with
   dimensions that pair with none of the other's: a bedroom of 3.90 x 3.33
   m against one of 4.40 x 3.10 m, once every pair has been taken;
-- the layout is read from the paired rooms of each plan, two at a time:
-  whether one lies left or right of the other, and above or below, in
-  both plans alike. Rooms of different plans of a listing, or of different
+- rooms that print no dimensions, or that their dimensions did not pair,
+  are placed: stores, cloakrooms, halls and bathrooms often print none,
+  yet they are the rooms that show which way round a house is built, as
+  the store under the stairs of one terraced house sits on the other
+  side in its neighbour's. When both plans name the floor and have as
+  many rooms of one kind on it, those rooms pair in their order down the
+  page, if each lies clearly above the next. Placed rooms count only
+  towards the layout, never towards the rooms that agree;
+- a room left over whose name sits within PLACE of a room of its kind
+  on the other plan, across and down, may be the same room measured
+  again by another firm, or after building work (172169789 and 90902055,
+  one house, measure its kitchen 5.00 x 3.11 m and 5.14 x 3.26 m, its
+  first bedroom 3.97 x 2.70 m and 3.96 x 3.21 m), or a neighbour's room
+  of another size in the same place: its clash does not make the plans
+  DIFFERENT, but still keeps them from SAME;
+- the layout is read from the paired and placed rooms of each plan, two
+  at a time: whether one lies left or right of the other, and above or
+  below, in both plans alike. Rooms of different plans of a listing, or of different
   floors, or less than LAYOUT_GAP apart across or down, give no order.
   When most orders agree on both axes the layout is the same; when they
   agree down the page but at least MIN_REVERSED of them are reversed
@@ -34,8 +49,8 @@ Two listings are compared over all their plans:
   round;
 - the verdict: SAME with at least MIN_ROOMS rooms paired, few clashes and
   the same layout; MIRRORED likewise with a mirrored layout; DIFFERENT
-  when more rooms clash than pair, and at least MIN_CLASHES; else UNKNOWN,
-  too few rooms read to tell.
+  when more rooms clash, not counting those measured again, than pair,
+  and at least MIN_CLASHES; else UNKNOWN, too few rooms read to tell.
 
 Identical neighbours built the same way round have the same plan, so a
 SAME verdict cannot tell them apart (AC-43).
@@ -60,6 +75,7 @@ TIGHT_M = 0.02              # rooms agreeing this closely pair across floors
 MIN_ROOMS = 3               # rooms paired, at least, for SAME or MIRRORED
 MIN_CLASHES = 2             # rooms clashing, at least, for DIFFERENT
 LAYOUT_GAP = 0.05           # rooms closer than this across or down give no order that way
+PLACE = 0.08                # a room left over this close to one of its kind, across and down, was measured again
 LAYOUT_AGREE = 0.75         # share of orders that must agree on an axis, or be reversed
 MIN_REVERSED = 2            # orders reversed on an axis, at least, for a mirror image
 
@@ -74,6 +90,8 @@ class RoomComparison:
     verdict: str = UNKNOWN
     across: Tuple[int, int] = (0, 0)    # orders across the page: agreeing, all
     down: Tuple[int, int] = (0, 0)      # orders down the page: agreeing, all
+    placed: List[Tuple[Room, Room]] = field(default_factory=list)  # rooms paired by kind, floor and order
+    measured_again: int = 0             # of the clashes, rooms at one place on both plans: not DIFFERENT
 
     @property
     def rooms(self) -> int:
@@ -125,12 +143,70 @@ def pair_rooms(mine: Sequence[Room], theirs: Sequence[Room]) -> List[Tuple[Room,
     return pairs
 
 
-def count_clashes(mine: Sequence[Room], theirs: Sequence[Room], pairs: Sequence[Tuple[Room, Room]]) -> int:
-    """Rooms of one kind on one floor, with dimensions on both plans, that
-    pair with none of the other's. Floors count only when both plans name
-    them."""
+def measured_again(mine: Sequence[Room], theirs: Sequence[Room],
+                   pairs: Sequence[Tuple[Room, Room]]) -> List[Tuple[Room, Room]]:
+    """Rooms with dimensions that pair with none, of one kind and floor,
+    whose names lie within PLACE of each other across and down: one room
+    measured again, closest first, each room in one pair."""
     paired_a = {id(a) for a, _ in pairs}
     paired_b = {id(b) for _, b in pairs}
+    close = sorted(
+        (abs(a["x"] - b["x"]) + abs(a["y"] - b["y"]), i, j)
+        for i, a in enumerate(mine) for j, b in enumerate(theirs)
+        if a.get("size_m") and b.get("size_m") and id(a) not in paired_a and id(b) not in paired_b
+        and a["kind"] == b["kind"] and _floors_agree(a, b)
+        and abs(a["x"] - b["x"]) <= PLACE and abs(a["y"] - b["y"]) <= PLACE)
+    used_a, used_b, found = set(), set(), []
+    for _, i, j in close:
+        if i not in used_a and j not in used_b:
+            used_a.add(i)
+            used_b.add(j)
+            found.append((mine[i], theirs[j]))
+    return found
+
+
+def place_rooms(mine: Sequence[Room], theirs: Sequence[Room],
+                pairs: Sequence[Tuple[Room, Room]]) -> List[Tuple[Room, Room]]:
+    """Rooms the dimensions did not pair, paired for the layout: of one
+    kind, on a floor both plans name, in one plan on each side, as many on
+    each, in their order down the page when each lies more than LAYOUT_GAP
+    above the next."""
+    paired_a = {id(a) for a, _ in pairs}
+    paired_b = {id(b) for _, b in pairs}
+
+    def groups(rooms, paired):
+        found: Dict[Tuple, List[Room]] = {}
+        for room in rooms:
+            if id(room) not in paired and room.get("floor"):
+                found.setdefault((room["kind"], room["floor"]), []).append(room)
+        return found
+
+    def in_order(rooms):
+        ordered = sorted(rooms, key=lambda r: r["y"])
+        if len({r.get("_plan") for r in rooms}) > 1:
+            return None
+        if any(b["y"] - a["y"] <= LAYOUT_GAP for a, b in zip(ordered, ordered[1:])):
+            return None
+        return ordered
+
+    a, b = groups(mine, paired_a), groups(theirs, paired_b)
+    placed = []
+    for key in sorted(set(a) & set(b)):
+        if len(a[key]) != len(b[key]):
+            continue
+        ours, others = in_order(a[key]), in_order(b[key])
+        if ours and others:
+            placed.extend(zip(ours, others))
+    return placed
+
+
+def count_clashes(mine: Sequence[Room], theirs: Sequence[Room], pairs: Sequence[Tuple[Room, Room]],
+                  again: Sequence[Tuple[Room, Room]] = ()) -> int:
+    """Rooms of one kind on one floor, with dimensions on both plans, that
+    pair with none of the other's and were not measured again. Floors
+    count only when both plans name them."""
+    paired_a = {id(a) for a, _ in [*pairs, *again]}
+    paired_b = {id(b) for _, b in [*pairs, *again]}
     floors = all(r.get("floor") for r in mine) and all(r.get("floor") for r in theirs)
 
     def left(rooms, paired):
@@ -185,10 +261,12 @@ def compare_rooms(plans_a: Sequence[Optional[Sequence[Room]]],
     mine, theirs = _tagged(plans_a), _tagged(plans_b)
     pairs = pair_rooms(mine, theirs)
     clashes = count_clashes(mine, theirs, pairs)
-    layout, across, down = layout_of(pairs)
+    firm = count_clashes(mine, theirs, pairs, measured_again(mine, theirs, pairs))
+    placed = place_rooms(mine, theirs, pairs)
+    layout, across, down = layout_of([*pairs, *placed])
     verdict = UNKNOWN
     if len(pairs) >= MIN_ROOMS and clashes < len(pairs) / 2:
         verdict = {SAME: SAME, MIRRORED: MIRRORED}.get(layout, UNKNOWN)
-    elif clashes >= MIN_CLASHES and clashes > len(pairs):
+    elif firm >= MIN_CLASHES and firm > len(pairs):
         verdict = DIFFERENT
-    return RoomComparison(pairs, clashes, layout, verdict, across, down)
+    return RoomComparison(pairs, clashes, layout, verdict, across, down, placed, clashes - firm)
