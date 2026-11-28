@@ -38,6 +38,11 @@ async def main():
     from utils.logging_config import setup_logging
     setup_logging()
 
+    # NumPy and SciPy, loaded here before any task thread can race to load
+    # them (workers/preload.py).
+    from workers.preload import preload
+    preload()
+
     # Generate unique worker ID
     worker_id = f"postgres_worker_{os.getpid()}"
 
