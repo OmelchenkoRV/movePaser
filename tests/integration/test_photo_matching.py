@@ -422,9 +422,9 @@ async def test_backfill_whitest_compare_report_and_match(pool, monkeypatch, caps
     await cli.match(pool, [a, b], False)
     out = capsys.readouterr().out
     assert f"{a} ~ {b}: 2 of 2 photos match (100%) -> MATCH" in out
-    assert "Photo matches: 1 MATCH, 0 POSSIBLE. Dry run" in out
+    assert "Photo matches: 1 MATCH, 0 POSSIBLE, 0 POSSIBLE by tier 2 (at 0.85 or more, for review). Dry run" in out
     near = next(line for line in out.splitlines() if "same address or ~35 m" in line)
-    assert near.split()[-4:] == ["1", "1", "1", "0"]
+    assert near.split()[-5:] == ["1", "1", "1", "0", "0"]
     assert await MatchRepository(pool).get(a, b) is None
     await cli.match(pool, [a, b], True)
     assert "stored, house" in capsys.readouterr().out

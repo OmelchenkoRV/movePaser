@@ -1,5 +1,6 @@
 """
-Photo matching, tier 1 (FR-7.1 to FR-7.7, FR-7.13): agents describe one
+Photo matching, tier 1 (FR-7.1 to FR-7.7, FR-7.13) and tier 2's matches
+for review (FR-7.11): agents describe one
 house differently but often reuse its photos, and a perceptual hash finds
 the same photo at another size or quality.
 
@@ -30,7 +31,11 @@ only, never with every listing:
   stored as POSSIBLE for review too, until tier 2 checks the rooms
   (FR-7.6, FR-7.20). Wide shots of a street are reused across
   neighbours, and the share alone cannot tell them from one house whose
-  photos were taken again: both cases have matched 2 of 19.
+  photos were taken again: both cases have matched 2 of 19;
+- then tier 2 (FR-7.10, FR-7.11): a pair the location rule proposes that
+  tier 1 does not match is stored as POSSIBLE by PHOTO_EMBEDDING, with
+  its score, when the second pair of the photos tier 1 did not pair
+  reaches embedding.min_similarity. It merges nothing on its own.
 
 The numbers above are the defaults. They are settings (photo.* and
 location.* in db/app_settings.py, FR-10.4): match_photos() and
@@ -44,7 +49,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import asyncpg
 
-from db.matching import blocked
+from db.matching import address_match, blocked, location_match
 from db.merge_check import LOW_SHARE, MIRRORED_PLANS, ROOMS_DIFFER, decide, rooms_between  # noqa: F401 (re-exported)
 from db.repositories.app_settings import load_app_settings
 from db.repositories.dwellings import DwellingRepository, MergeRefused
@@ -63,6 +68,7 @@ from utils.room_comparison import RoomComparison
 logger = logging.getLogger(__name__)
 
 PHOTO_HASH = "PHOTO_HASH"
+PHOTO_EMBEDDING = "PHOTO_EMBEDDING"
 _METRES_PER_DEGREE = 111_320
 
 # Distance bands of a candidate pair, for manage_photos.py match: within
@@ -121,13 +127,11 @@ class PhotoMatch:
                                             # rooms_differ or mirrored (db/merge_check.py)
     rooms: Optional[RoomComparison] = None  # the plans compared by their rooms, when both have one (FR-7.22)
     room_photos: Optional[float] = None     # tier 2's score of the photos tier 1 did not pair, when asked
+    basis: str = PHOTO_HASH                 # PHOTO_EMBEDDING for a tier 2 match (FR-7.11)
 
     @property
     def share(self) -> float:
         return len(self.pairs) / self.compared if self.compared else 0.0
-
-
-# FR-7.6: too few of the photos match to merge on photos alone.
 
 
 def held_back(blocked_reason: Optional[str], pairs: int, compared: int, settings: PhotoSettings) -> Optional[str]:
@@ -200,6 +204,16 @@ def distance_band(a: Dict, b: Dict, settings: PhotoSettings = PhotoSettings()) -
     lat_a, lon_a, lat_b, lon_b = (float(c) for c in coords)
     near = abs(lat_a - lat_b) < settings.latitude_tolerance and abs(lon_a - lon_b) < settings.longitude_tolerance
     return NEAR if near else WIDE
+
+
+def tier2_reach(a: Dict, b: Dict, settings: PhotoSettings = PhotoSettings()) -> bool:
+    """FR-7.11: tier 2 stores a pair tier 1 does not match only where the
+    location rule proposes one (db/matching.py): not blocked, and one
+    house number, street and postcode, or the same street, bedrooms and
+    type, pins within the FR-4.3 box and a similar size."""
+    if blocked(a, b):
+        return False
+    return address_match(a, b) or location_match(a, b, settings.latitude_tolerance, settings.longitude_tolerance)
 
 
 def metres_apart(a: Dict, b: Dict) -> Optional[float]:
@@ -280,6 +294,7 @@ async def match_photos(
     mine = usable_photos(hashes[listing_id], frequent, settings)
 
     found: List[PhotoMatch] = []
+    tier2: List[Tuple[str, int]] = []      # (candidate, photos compared) tier 1 did not match, for tier 2
     dwellings = DwellingRepository(pool)
     for candidate in sorted(candidates, key=lambda c: c["listing_id"]):
         other_id = candidate["listing_id"]
@@ -289,6 +304,8 @@ async def match_photos(
             with_photos[tuple(sorted((listing_id, other_id)))] = distance_band(target, candidate, settings)
         pairs = photo_pairs(mine.photos, theirs.photos, settings.max_distance)
         if len(pairs) < settings.min_pairs:
+            if mine.photos and theirs.photos and tier2_reach(target, candidate, settings):
+                tier2.append((other_id, min(len(mine.photos), len(theirs.photos))))
             continue
         compared = min(len(mine.photos), len(theirs.photos))
         by_rooms = rooms_between(rooms, listing_id, other_id)
@@ -319,7 +336,45 @@ async def match_photos(
                    "floorplan_rooms_verdict": by_rooms.verdict if by_rooms else None,
                    "room_photos": decision.room_photos},
         )
+    found.extend(await _tier2_matches(pool, matches, listing_id, tier2, settings, apply))
     return found
+
+
+async def _tier2_matches(pool: asyncpg.Pool, matches: MatchRepository, listing_id: str,
+                         wanted: Sequence[Tuple[str, int]], settings: PhotoSettings,
+                         apply: bool) -> List[PhotoMatch]:
+    """FR-7.8, FR-7.10, FR-7.11: the candidates tier 1 did not match that
+    the location rule proposes (tier2_reach), whose photos tier 2 pairs:
+    the second pair of the photos tier 1 did not pair reaches
+    embedding.min_similarity. Each is stored as POSSIBLE by
+    PHOTO_EMBEDDING with its score, for review; it merges nothing on its
+    own (the final check, db/merge_check.py, uses it with the plans)."""
+    if not wanted:
+        return []
+    from db.embedding_matching import compare_embeddings
+    found = await compare_embeddings(pool, listing_id, [other for other, _ in wanted], settings)
+    result: List[PhotoMatch] = []
+    for other_id, compared in wanted:
+        c = found.get(other_id)
+        if c is None or c.fresh_score is None or c.fresh_score < settings.min_similarity:
+            continue
+        match = PhotoMatch(listing_id, other_id, [(a, b, d) for a, b, d in c.tier1], POSSIBLE, compared=compared,
+                           room_photos=c.fresh_score, basis=PHOTO_EMBEDDING)
+        result.append(match)
+        if not apply:
+            continue
+        stored = await matches.record_embedding(listing_id, other_id, c.fresh_score, compared)
+        if stored is None:
+            logger.info("Tier 2 match left as set by hand", extra={"listing_id": listing_id, "other_listing_id": other_id})
+            continue
+        match.stored = True
+        logger.info(
+            "Tier 2 match stored",
+            extra={"listing_id": listing_id, "other_listing_id": other_id, "confidence": stored["confidence"],
+                   "match_basis": stored["match_basis"], "embedding_score": c.fresh_score,
+                   "photos_compared": compared, "inserted": stored["inserted"]},
+        )
+    return result
 
 
 @dataclass
@@ -341,6 +396,7 @@ class Comparison:
     reason: Optional[str] = None        # why would_store is POSSIBLE: the block, LOW_SHARE, ROOMS_DIFFER, mirrored
     rooms: Optional[RoomComparison] = None      # the plans compared by their rooms, when both have one
     room_photos: Optional[float] = None         # tier 2's score of the photos tier 1 did not pair, when asked
+    tier2: bool = False                 # tier 1 pairs too few, and tier 2 stores the pair if it scores enough
 
     @property
     def compared(self) -> int:
@@ -383,4 +439,6 @@ async def compare_listings(pool: asyncpg.Pool, listing_id: str, other_id: str,
         (closest_misses(mine.photos, theirs.photos, pairs),
          closest_misses(theirs.photos, mine.photos, [(p[1], p[0], p[2]) for p in pairs])),
         settings, reason, by_rooms, room_photos,
+        bool(candidate and len(pairs) < settings.min_pairs and mine.photos and theirs.photos
+             and tier2_reach(a, b, settings)),
     )
