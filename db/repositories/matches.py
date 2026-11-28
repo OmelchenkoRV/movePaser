@@ -122,11 +122,12 @@ WIDE_CANDIDATES_SQL = _FEATURES_SQL + """
 """ + _CANDIDATE_FILTER.format(days="$10", watched="$11")
 
 # Insert a pair, or update it with new evidence. A MATCH is never lowered
-# to POSSIBLE, a MANUAL basis is kept, a POSSIBLE by FLOORPLAN stays one
-# when the location rule finds the pair again, and a pair rejected or
-# marked as neighbours by hand is left alone: then no row comes back. $5
-# is the number of matching photo pairs and $6 the photos compared on the
-# smaller side, both NULL when photos were not compared.
+# to POSSIBLE, a MANUAL basis is kept, a POSSIBLE by FLOORPLAN or
+# PHOTO_EMBEDDING stays one when the location rule finds the pair again,
+# and a pair rejected or marked as neighbours by hand is left alone: then
+# no row comes back. $5 is the number of matching photo pairs and $6 the
+# photos compared on the smaller side, both NULL when photos were not
+# compared.
 _RECORD_SQL = """
     INSERT INTO listing_matches (listing_id_a, listing_id_b, confidence, match_basis, photo_matches,
                                  photos_compared)
@@ -136,8 +137,8 @@ _RECORD_SQL = """
                                 ELSE EXCLUDED.confidence END,
            match_basis   = CASE WHEN listing_matches.match_basis = 'MANUAL'
                                   OR (listing_matches.confidence = 'MATCH' AND EXCLUDED.confidence <> 'MATCH')
-                                  OR (listing_matches.match_basis = 'FLOORPLAN' AND EXCLUDED.match_basis = 'LOCATION'
-                                      AND EXCLUDED.confidence = 'POSSIBLE')
+                                  OR (listing_matches.match_basis IN ('FLOORPLAN', 'PHOTO_EMBEDDING')
+                                      AND EXCLUDED.match_basis = 'LOCATION' AND EXCLUDED.confidence = 'POSSIBLE')
                                 THEN listing_matches.match_basis ELSE EXCLUDED.match_basis END,
            photo_matches = COALESCE(EXCLUDED.photo_matches, listing_matches.photo_matches),
            photos_compared = CASE WHEN EXCLUDED.photo_matches IS NULL THEN listing_matches.photos_compared
@@ -182,12 +183,32 @@ _FLOORPLAN_RECORD_SQL = """
               floorplan_rooms, floorplan_rooms_verdict, (xmax = 0) AS inserted
 """
 
+# FR-7.10, FR-7.11: a tier 2 match, stored as POSSIBLE with basis
+# PHOTO_EMBEDDING, its score ($3) and the photos compared on the smaller
+# side ($4). On a pair stored before, the confidence stays, a POSSIBLE by
+# LOCATION becomes one by PHOTO_EMBEDDING, any other basis stays, and the
+# score is updated; updated_at stays, so the pair is not pushed again.
+_EMBEDDING_RECORD_SQL = """
+    INSERT INTO listing_matches (listing_id_a, listing_id_b, confidence, match_basis, photos_compared,
+                                 embedding_score)
+    VALUES ($1, $2, 'POSSIBLE', 'PHOTO_EMBEDDING', $4, $3)
+    ON CONFLICT (listing_id_a, listing_id_b) DO UPDATE
+       SET match_basis     = CASE WHEN listing_matches.match_basis = 'LOCATION'
+                                   AND listing_matches.confidence = 'POSSIBLE'
+                                  THEN 'PHOTO_EMBEDDING' ELSE listing_matches.match_basis END,
+           photos_compared = COALESCE(listing_matches.photos_compared, EXCLUDED.photos_compared),
+           embedding_score = EXCLUDED.embedding_score
+     WHERE listing_matches.status = 'active'
+    RETURNING confidence, match_basis, status, photo_matches, photos_compared, embedding_score,
+              (xmax = 0) AS inserted
+"""
+
 # Pairs with what a person needs to judge them, newest first; {where}
 # picks them.
 _PAIRS_SQL = """
     SELECT m.listing_id_a, m.listing_id_b, m.match_basis, m.detected_at, m.photo_matches,
            m.photos_compared, m.floorplan_score, m.floorplan_rooms, m.floorplan_rooms_verdict,
-           a_side.summary AS a, b_side.summary AS b
+           m.embedding_score, a_side.summary AS a, b_side.summary AS b
     FROM listing_matches m
     CROSS JOIN LATERAL (
         SELECT jsonb_build_object(
@@ -241,8 +262,9 @@ def rooms_text(rooms: Optional[int], verdict: Optional[str]) -> str:
 
 def evidence_text(row: Dict) -> str:
     """What was measured for a stored pair, for a person: how well the
-    floorplans overlay, what their rooms say and how many photos match,
-    as far as each was compared. Empty when none was."""
+    floorplans overlay, what their rooms say, how many photos match and
+    how alike tier 2 finds the others, as far as each was compared. Empty
+    when none was."""
     parts = []
     if row.get("floorplan_score") is not None:
         parts.append(overlay_text(row["floorplan_score"]))
@@ -250,6 +272,8 @@ def evidence_text(row: Dict) -> str:
         parts.append(rooms_text(row.get("floorplan_rooms"), row.get("floorplan_rooms_verdict")))
     if row.get("photo_matches"):
         parts.append(share_text(row["photo_matches"], row.get("photos_compared")))
+    if row.get("embedding_score") is not None:
+        parts.append(f"other photos alike at {row['embedding_score']:.2f} by tier 2")
     return "; ".join(parts)
 
 
@@ -316,6 +340,15 @@ class MatchRepository:
         a, b = ordered_pair(listing_a, listing_b)
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(_RECORD_SQL, a, b, confidence, basis, photo_matches, photos_compared)
+        return dict(row) if row else None
+
+    async def record_embedding(self, listing_a: str, listing_b: str, score: float,
+                               photos_compared: Optional[int] = None) -> Optional[Dict]:
+        """Store a tier 2 match (_EMBEDDING_RECORD_SQL): always POSSIBLE.
+        None when the pair was rejected or marked as neighbours by hand."""
+        a, b = ordered_pair(listing_a, listing_b)
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(_EMBEDDING_RECORD_SQL, a, b, score, photos_compared)
         return dict(row) if row else None
 
     async def record_floorplan(self, listing_a: str, listing_b: str, score: float,

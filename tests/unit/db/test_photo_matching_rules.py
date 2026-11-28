@@ -7,6 +7,7 @@ import pytest
 
 from db.photo_matching import (
     LOW_SHARE, NEAR, WIDE, PhotoMatch, PhotoSettings, box_degrees, closest_misses, distance_band, held_back,
+    tier2_reach,
     metres_apart, photo_pairs, usable_photos, wide_candidate,
 )
 from db.repositories.photos import gallery_size, share_text
@@ -113,6 +114,33 @@ class TestDistanceBand:
 
     def test_no_pins_is_wide(self):
         assert distance_band(self.BASE, dict(address_id=2, latitude=None, longitude=None)) == WIDE
+
+
+class TestTier2Reach:
+    """FR-7.11: tier 2 stores a pair only where the location rule proposes
+    one."""
+    BASE = dict(address_id=1, latitude=51.4500, longitude=-1.0200, bedrooms="3", property_type_id=1,
+                building="Heron Way", agent_id=1, status=None)
+
+    def other(self, metres=20, **kw):
+        return {**self.BASE, "address_id": 2, "agent_id": 2, "latitude": 51.4500 + metres / 111_320, **kw}
+
+    @pytest.mark.parametrize("kw, reach", [
+        (dict(), True),
+        (dict(metres=40), False),                           # the wide band: tier 1 alone reaches there
+        (dict(building="Kestrel Way"), False),
+        (dict(bedrooms="4"), False),
+        (dict(agent_id=1), False),                          # one agent has both live (FR-4.4)
+        (dict(building="14 Heron Way"), True),
+    ])
+    def test_reach(self, kw, reach):
+        assert tier2_reach(self.BASE, self.other(**kw)) is reach
+
+    def test_the_house_numbers_differ(self):
+        assert not tier2_reach({**self.BASE, "building": "12 Heron Way"}, self.other(building="14 Heron Way"))
+
+    def test_one_address(self):
+        assert tier2_reach(self.BASE, {**self.BASE, "agent_id": 2, "latitude": None, "longitude": None})
 
 
 class TestGallerySize:

@@ -1,5 +1,5 @@
 """
-Photo Matching CLI (FR-7.2, FR-7.8 to FR-7.10, FR-7.13, FR-7.15 to FR-7.19, FR-7.21, phases 7 and 8)
+Photo Matching CLI (FR-7.2, FR-7.8 to FR-7.11, FR-7.13, FR-7.15 to FR-7.19, FR-7.21, phases 7 and 8)
 
 Usage:
     python manage_photos.py backfill [--listing ID ...] [--all] [--limit N]
@@ -65,8 +65,10 @@ floorplan-walls  make the wall-line map of each stored floorplan that has
           line dark enough to count as a wall.
 match     run photo matching on every listing with hashes, or on the given
           ones. A dry run unless --apply: --apply stores the matches and
-          merges the houses. Ends with the candidate pairs and matches by
-          distance: pins within 35 m, and 35 to 200 m on the same street.
+          merges the houses. Tier 2's matches, stored as POSSIBLE by
+          PHOTO_EMBEDDING for review (FR-7.11), show their score. Ends with
+          the candidate pairs and matches by distance: pins within 35 m,
+          and 35 to 200 m on the same street.
 floorplan-areas  read the floor area of each stored floorplan that has none
           (FR-7.19, utils/floorplan_area.py): the total printed on it, or
           the sum of its rooms. Plans stored before the floorplan task read
@@ -147,7 +149,8 @@ import asyncpg
 
 from db.config import DB_CONFIG
 from db.photo_matching import (
-    LOW_SHARE, NEAR, WIDE, PhotoSettings, compare_listings, match_photos, photo_pairs, photo_settings, usable_photos,
+    LOW_SHARE, NEAR, PHOTO_EMBEDDING, WIDE, PhotoSettings, compare_listings, match_photos, photo_pairs, photo_settings,
+    usable_photos,
 )
 from db.repositories.floorplans import new_urls, to_backfill
 from db.repositories.matches import MatchRepository
@@ -301,7 +304,7 @@ async def compare(pool, listing_a: str, listing_b: str) -> int:
         print(f"  Photo matching would store a POSSIBLE by PHOTO_HASH for review: {held_back_text(c)}.")
     else:
         print("  Photo matching would store nothing for this pair.")
-    await _compare_embeddings(pool, listing_a, listing_b, c.settings)
+    await _compare_embeddings(pool, listing_a, listing_b, c)
     await _compare_floorplans(pool, listing_a, listing_b)
     print()
     return 0
@@ -316,12 +319,14 @@ def _score_text(value: Optional[float]) -> str:
     return "-" if value is None else f"{round(value, 2) + 0.0:.2f}"
 
 
-async def _compare_embeddings(pool, listing_a: str, listing_b: str, settings: PhotoSettings) -> None:
-    """FR-7.9, FR-7.10: the two listings' photos paired by the cosine
-    similarity of their embeddings, and the second pair, which decides."""
+async def _compare_embeddings(pool, listing_a: str, listing_b: str, c) -> None:
+    """FR-7.9 to FR-7.11: the two listings' photos paired by the cosine
+    similarity of their embeddings, the second pair, which decides, and
+    what tier 2 would store."""
     from db.embedding_matching import compare_embeddings
     from db.repositories.embeddings import embedded_keys
     from utils.image_embedding import MODEL
+    settings = c.settings
     found = (await compare_embeddings(pool, listing_a, [listing_b], settings)).get(listing_b)
     if found is None:
         async with pool.acquire() as conn:
@@ -338,7 +343,21 @@ async def _compare_embeddings(pool, listing_a: str, listing_b: str, settings: Ph
     for start in range(0, len(entries), PAIRS_A_LINE):
         print("    " + ", ".join(entries[start:start + PAIRS_A_LINE]))
     print(f"  Second pair: {_score_text(found.score)} of all photos, {_score_text(found.fresh_score)} of the photos "
-          "tier 1 did not pair. No threshold is set yet, so tier 2 stores nothing (FR-7.10).")
+          f"tier 1 did not pair. {tier2_text(c, found.fresh_score)}")
+
+
+def tier2_text(c, fresh: Optional[float]) -> str:
+    """What tier 2 would store for a compared pair (FR-7.11)."""
+    threshold = f"embedding.min_similarity ({c.settings.min_similarity:.2f})"
+    if not c.candidate:
+        return "Not a photo candidate, so tier 2 stores nothing."
+    if len(c.pairs) >= c.settings.min_pairs:
+        return "Tier 1 decides this pair; the final check weighs the second score with the plans' rooms."
+    if not c.tier2:
+        return "Tier 2 stores nothing: the location rule does not propose this pair (FR-7.11)."
+    if fresh is not None and fresh >= c.settings.min_similarity:
+        return f"It reaches {threshold}: tier 2 would store a POSSIBLE by PHOTO_EMBEDDING for review."
+    return f"Under {threshold}: tier 2 would store nothing."
 
 
 async def _compare_floorplans(pool, listing_a: str, listing_b: str) -> None:
@@ -1032,24 +1051,36 @@ async def match(pool, listing_ids: Optional[List[str]], apply: bool) -> int:
             if pair in seen:
                 continue
             seen[pair] = m
-            found[m.confidence] += 1
+            found[m.basis if m.basis == PHOTO_EMBEDDING else m.confidence] += 1
             note = f" ({m.reason})" if m.reason else ""
             done = (" stored" + (f", house {m.dwelling_id}" if m.dwelling_id else "")) if m.stored else ""
-            print(f"  {pair[0]} ~ {pair[1]}: {share_text(len(m.pairs), m.compared)} -> {m.confidence}{note}{done}")
+            print(f"  {pair[0]} ~ {pair[1]}: {match_text(m)}{note}{done}")
 
     candidates, with_photos = stats.get("candidates", {}), stats.get("with_photos", {})
     print(f"\n{len(targets)} listing(s) compared: {len(candidates)} candidate pair(s), "
           f"{len(with_photos)} with photos on both sides.")
-    print(f"  {'':<26} {'candidates':>10} {'with photos':>12} {'MATCH':>6} {'POSSIBLE':>9}")
+    print(f"  {'':<26} {'candidates':>10} {'with photos':>12} {'MATCH':>6} {'POSSIBLE':>9} {'tier 2':>7}")
     for band, label in ((NEAR, "same address or ~35 m"), (WIDE, f"35 to {settings.wide_metres:g} m, same street")):
         in_band = [m for pair, m in seen.items() if candidates.get(pair) == band]
+        tier1 = [m for m in in_band if m.basis != PHOTO_EMBEDDING]
         print(f"  {label:<26} {sum(1 for b in candidates.values() if b == band):>10} "
               f"{sum(1 for b in with_photos.values() if b == band):>12} "
-              f"{sum(1 for m in in_band if m.confidence == 'MATCH'):>6} "
-              f"{sum(1 for m in in_band if m.confidence == 'POSSIBLE'):>9}")
-    print(f"Photo matches: {found['MATCH']} MATCH, {found['POSSIBLE']} POSSIBLE."
+              f"{sum(1 for m in tier1 if m.confidence == 'MATCH'):>6} "
+              f"{sum(1 for m in tier1 if m.confidence == 'POSSIBLE'):>9} "
+              f"{sum(1 for m in in_band if m.basis == PHOTO_EMBEDDING):>7}")
+    print(f"Photo matches: {found['MATCH']} MATCH, {found['POSSIBLE']} POSSIBLE, "
+          f"{found[PHOTO_EMBEDDING]} POSSIBLE by tier 2 (at {settings.min_similarity:.2f} or more, for review)."
           + ("" if apply else " Dry run: nothing stored; add --apply to store and merge."))
     return 0
+
+
+def match_text(m) -> str:
+    """One match for the match command: tier 1's share and verdict, or
+    tier 2's score of the photos tier 1 did not pair (FR-7.11)."""
+    if m.basis == PHOTO_EMBEDDING:
+        return (f"{share_text(len(m.pairs), m.compared)} by tier 1; tier 2 {m.room_photos:.2f} on the photos "
+                f"tier 1 did not pair -> POSSIBLE by PHOTO_EMBEDDING")
+    return f"{share_text(len(m.pairs), m.compared)} -> {m.confidence}"
 
 
 FLOORPLAN_PAUSE_SECONDS = (2.0, 4.0)

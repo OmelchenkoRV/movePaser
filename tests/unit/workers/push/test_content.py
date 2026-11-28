@@ -367,6 +367,24 @@ class TestFloorplanMatchPush:
         assert push.message.startswith("Possible match: floorplans overlay at 0.97 of 1.00; 2 of 19 photos match")
 
 
+class TestTier2MatchPush:
+    """FR-7.11: a tier 2 match names its score."""
+
+    def test_names_the_score(self):
+        push = TestFloorplanMatchPush.push(match_basis="PHOTO_EMBEDDING", floorplan_score=None, embedding_score=0.9012)
+        assert push.message.startswith("Possible match: other photos alike at 0.90 by tier 2\n")
+
+    def test_names_a_matching_photo_and_the_plans_too(self):
+        push = TestFloorplanMatchPush.push(match_basis="PHOTO_EMBEDDING", photo_matches=1, photos_compared=12,
+                                           embedding_score=0.9012)
+        assert push.message.startswith("Possible match: floorplans overlay at 0.97 of 1.00; 1 of 12 photos match "
+                                       "(8%); other photos alike at 0.90 by tier 2\n")
+
+    def test_without_a_score_it_names_the_basis(self):
+        push = TestFloorplanMatchPush.push(match_basis="PHOTO_EMBEDDING", floorplan_score=None)
+        assert push.message.startswith("Possible match: photos alike by tier 2\n")
+
+
 class TestAuction:
     """FR-3.8, FR-3.9, AC-40: an auction listing is named wherever it
     appears, and a listing that goes to auction or comes off it says so."""

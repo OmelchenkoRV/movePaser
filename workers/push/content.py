@@ -308,7 +308,7 @@ _BASIS_TEXT = {
     "LOCATION": "same street, bedrooms and type, pins within about 35 m",
     "ADDRESS": "same house number, street and postcode",
     "PHOTO_HASH": "matching photos",
-    "PHOTO_EMBEDDING": "matching photos",
+    "PHOTO_EMBEDDING": "photos alike by tier 2",
     "FLOORPLAN": "matching floorplans",
 }
 
@@ -336,7 +336,7 @@ def build_match_push(event: Dict[str, Any]) -> PushMessage:
 
     basis = _BASIS_TEXT.get(event['match_basis'], event['match_basis'].lower())
     evidence = evidence_text(event)
-    if event['match_basis'] in ("PHOTO_HASH", "FLOORPLAN") and evidence:
+    if event['match_basis'] in ("PHOTO_HASH", "PHOTO_EMBEDDING", "FLOORPLAN") and evidence:
         basis = evidence
     elif evidence:
         basis += f"; {evidence}"
