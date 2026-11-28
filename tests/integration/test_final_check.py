@@ -16,7 +16,7 @@ from db.repositories.app_settings import AppSettingsRepository
 from db.repositories.floorplans import record as record_plans
 from db.repositories.matches import MatchRepository
 from tests.fixtures.floorplans import HOUSE_B, encoded, plan
-from tests.fixtures.rooms import HOUSE, mirrored, redrawn
+from tests.fixtures.rooms import HOUSE, another_house, mirrored, redrawn
 from tests.integration.test_embedding_matching import _vectors, mix, photos, unit
 from tests.integration.test_photo_matching import (  # noqa: F401  (pool is a fixture)
     IDS, _dwelling, _photos, _scraped, pool,
@@ -53,8 +53,7 @@ async def _house(pool, listing_id, branch, seeds, vectors=None, plan_image=None,
                 wall_map(plan_image), None, None, rooms)])
 
 
-OTHER_HOUSE = [{**r, "size_m": [round(r["size_m"][0] + 0.7, 2), r["size_m"][1]] if r["size_m"] else None}
-               for r in HOUSE]
+OTHER_HOUSE = another_house(HOUSE)
 
 
 async def test_ac49_the_same_rooms_and_the_photos_of_the_rooms_merge(db):

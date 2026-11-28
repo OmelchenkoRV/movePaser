@@ -11,8 +11,8 @@ from PIL import Image
 
 from tests.fixtures.floorplans import encoded, printed_plan
 from utils.floorplan_rooms import (
-    Line, floor_name, floors_of, join_lines, name_kind, name_number, read_rooms, rooms_from_lines, size_in,
-    tidy_name, word_kind, words_to_lines,
+    Line, floor_headings, floor_name, floors_of, join_lines, name_kind, name_number, read_rooms, rooms_from_lines,
+    size_in, tidy_name, word_kind, words_to_lines,
 )
 
 pytestmark = pytest.mark.unit
@@ -44,6 +44,8 @@ def test_a_word_names_a_kind_of_room(word, kind):
     ("GROUND FLOOR", None), ("Reduced headroom", None), ("675 sq.ft. (62.7 sq.m.) approx", None),
     ("Whilst every attempt has been made to ensure the accuracy of the floorplan", None),
     ("Approximate total area", None), ("Garden", None), ("UP", None),
+    # a store too small for the word
+    ("St", "store"), ("ST.", "store"), ("Cpd", "store"), ("St Albans", None), ("1st", None),
 ])
 def test_a_line_names_a_room_or_not(text, kind):
     assert name_kind(text) == kind
@@ -115,6 +117,24 @@ def test_floors_one_above_another_with_their_headings_over_them():
         "ground", "ground", "first", "first"]
 
 
+def test_a_block_summing_up_the_floors_areas_is_no_heading():
+    """170147915: "Ground Floor Area 390 sq ft" and the next two lines over
+    the drawing, the plain headings under each floor drawn side by side."""
+    summary = [("ground", (0.5, -0.30), True), ("first", (0.5, -0.25), True), ("second", (0.5, -0.20), True)]
+    plain = [("ground", (0.1, 1.05), False), ("first", (0.43, 1.05), False), ("second", (0.8, 1.05), False)]
+    rooms = [(0.14, 0.23), (0.49, 0.24), (0.85, 0.76)]
+    assert floor_headings(summary + plain, rooms) == [(n, p) for n, p, _ in plain]
+    assert floor_headings(summary, rooms) == []                     # the summary alone places nothing
+    assert floors_of(rooms, floor_headings(summary + plain, rooms)) == ["ground", "first", "second"]
+
+
+def test_headings_that_give_each_floor_s_area_still_place_rooms():
+    over_each = [("ground", (0.25, 0.02), True), ("first", (0.75, 0.02), True)]          # side by side
+    assert floor_headings(over_each, [(0.2, 0.5), (0.8, 0.5)]) == [(n, p) for n, p, _ in over_each]
+    stacked = [("ground", (0.5, 0.02), True), ("first", (0.5, 0.52), True)]            # one above another
+    assert floor_headings(stacked, [(0.2, 0.3), (0.8, 0.8)]) == [(n, p) for n, p, _ in stacked]
+
+
 def test_one_heading_is_every_room_s_floor_and_none_is_none():
     assert floors_of([(0.1, 0.2), (0.9, 0.9)], [("ground", (0.5, 0.0))]) == ["ground", "ground"]
     assert floors_of([(0.1, 0.2)], []) == [None]
@@ -162,6 +182,25 @@ def test_each_name_takes_the_dimensions_under_it_and_not_the_next_room_s():
     kitchen = found.rooms[0]
     assert (kitchen.x, kitchen.y) == (0.15, 0.269)              # the name's centre in the drawing's box
     assert found.floors == ["ground"] and found.sized == 3
+
+
+def test_the_summary_of_areas_does_not_place_the_rooms():
+    lines = [
+        Line("Ground Floor Area 390 sq ft - 36 sqm", 400, 60, 800, 90),
+        Line("First Floor Area 396 sq ft - 37 sqm", 400, 110, 800, 140),
+        Line("Second Floor Area 336 sq ft - 31 sqm", 400, 160, 800, 190),
+        Line("Kitchen", 80, 880, 180, 900), Line("2.94 x 2.73m", 70, 905, 200, 925),
+        Line("St", 75, 590, 95, 610),
+        Line("Bedroom 1", 470, 430, 590, 450), Line("4.08 x 3.66m", 460, 455, 600, 475),
+        Line("Bedroom 3", 890, 490, 1010, 510), Line("4.04 x 2.63m", 880, 515, 1020, 535),
+        Line("Ground Floor", 40, 1110, 200, 1130), Line("First Floor", 430, 1110, 580, 1130),
+        Line("Second Floor", 870, 1110, 1040, 1130),
+    ]
+    found = rooms_from_lines(lines, box=(0, 250, 1190, 1060))
+    assert [(r.name, r.kind, r.floor) for r in found.rooms] == [
+        ("Bedroom 1", "bedroom", "first"), ("Bedroom 3", "bedroom", "second"), ("St", "store", "ground"),
+        ("Kitchen", "kitchen", "ground")]
+    assert found.floors == ["ground", "first", "second"]
 
 
 def test_a_plan_without_room_names_says_so():

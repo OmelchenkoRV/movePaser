@@ -407,8 +407,11 @@ def room_comparison_text(found) -> str:
     names = ", ".join(a["name"] for a, _ in found.pairs) or "none"
     layout = {"same": "the same", "mirrored": "a mirror image"}.get(found.layout, "not clear")
     orders = f"{found.across[0]} of {found.across[1]} orders across, {found.down[0]} of {found.down[1]} down"
-    return (f"Rooms that agree (kind, floor, dimensions): {found.rooms} ({names}); clashing: {found.clashes}; "
-            f"layout {layout} ({orders}). By rooms: {ROOMS_VERDICT_TEXT[found.verdict]}.")
+    again = f", {found.measured_again} of them where the other plan has its own" if found.measured_again else ""
+    placed = ", ".join(a["name"] for a, _ in found.placed)
+    placed = f", with {placed} placed by kind and order" if placed else ""
+    return (f"Rooms that agree (kind, floor, dimensions): {found.rooms} ({names}); clashing: {found.clashes}{again}; "
+            f"layout {layout} ({orders}{placed}). By rooms: {ROOMS_VERDICT_TEXT[found.verdict]}.")
 
 
 # compare: why floorplan matching holds a pair for review (db/merge_check.py).

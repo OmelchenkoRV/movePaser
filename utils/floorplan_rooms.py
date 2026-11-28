@@ -25,7 +25,9 @@ mode 11) with the box of every word; words on one line that sit close
 together are joined, since a name such as "KITCHEN/BREAKFAST ROOM" can
 come in two pieces. A line is a room's name when one of its words is,
 or nearly is, a room word (ROOM_WORDS), allowing for OCR's misreadings
-such as "3EDROOM" or "SONSERVATORY"; the dimensions are looked for on
+such as "3EDROOM" or "SONSERVATORY", or when it is only an abbreviation
+a firm prints in a small room ("St", "Cpd": a store); the dimensions are
+looked for on
 the name's own line and on up to three lines under it. OCR often drops
 a decimal point, so "340m" in a room's dimensions is read as 3.40 m.
 Sides outside 0.5 to 20 m are misreads. Disclaimers and totals ("Whilst
@@ -39,7 +41,13 @@ two rooms, a second pass reads it enlarged twice over, and the pass with
 more rooms sized, then more rooms, is kept.
 
 Floors come from the headings a plan prints ("GROUND FLOOR", "1st Floor",
-"Floor 1"). Floors drawn side by side take the heading nearest across.
+"Floor 1"). Some firms also sum up each floor's area in a block of lines
+over or under the drawing ("Ground Floor Area 390 sq ft"): lines that
+state an area are no headings when plain headings are printed too, nor
+when they stand one above another with no room between the first and
+the last. Others print each floor's area in its heading ("GROUND FLOOR
+517 sq.ft."), which then places rooms as any heading does. Floors drawn
+side by side take the heading nearest across.
 Floors drawn one above another take the heading on the side the firm
 prints them: under each floor when any room lies above the top heading,
 else over it.
@@ -97,6 +105,12 @@ NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seve
 MAX_NAME_WORDS = 5
 NOT_A_NAME = re.compile(r"\bsq\b|sq\.|\bapprox|\barea\b|whilst|measurements|illustrative|\bfloor\b|headroom|\bceiling",
                         re.IGNORECASE)
+# A line that is only one of these names a small room: firms print "St" in a
+# store or cupboard too small for the word.
+ABBREVIATIONS = {"st": "store", "str": "store", "cpd": "store", "cup": "store"}
+# A line that states an area: a heading such as "Ground Floor Area 390 sq ft"
+# may sum up a floor rather than place it.
+STATES_AREA = re.compile(r"\barea\b|\bsq\b|sq\.|\bsq(?:ft|m)\b|[m㎡]²|ft²", re.IGNORECASE)
 
 # Floor headings: "GROUND FLOOR", "1st Floor", "Lower Ground Floor", "Floor 1".
 FLOOR = re.compile(
@@ -194,6 +208,9 @@ def name_kind(text: str) -> Optional[str]:
     """The kind of room a line names, or None when it is no room's name."""
     if NOT_A_NAME.search(text) or len(text.split()) > MAX_NAME_WORDS:
         return None
+    bare = re.fullmatch(r"([A-Za-z]+)\.?", text.strip())
+    if bare and bare.group(1).lower() in ABBREVIATIONS:
+        return ABBREVIATIONS[bare.group(1).lower()]
     kinds = {k for k in (word_kind(w) for w in _words(text)) if k}
     return next((k for k in KINDS if k in kinds), None)
 
@@ -279,6 +296,24 @@ def _below(name: Line, lines: Sequence[Line]) -> List[Line]:
 Box = Tuple[float, float, float, float]       # left, top, right, bottom
 
 
+def floor_headings(found: Sequence[Tuple[str, Tuple[float, float], bool]],
+                   rooms: Sequence[Tuple[float, float]]) -> List[Tuple[str, Tuple[float, float]]]:
+    """The headings that place rooms, from (floor, place, whether the line
+    states an area) of every line naming a floor: lines that state an area
+    sum the floors up, rather than head them, when plain headings are
+    printed too, or when they stand one above another with no room
+    between the first and the last."""
+    plain = [(name, place) for name, place, area in found if not area]
+    stated = [(name, place) for name, place, area in found if area]
+    if plain or not stated:
+        return plain
+    xs, ys = [p[0] for _, p in stated], [p[1] for _, p in stated]
+    stacked = len(stated) > 1 and max(xs) - min(xs) < max(ys) - min(ys)
+    if stacked and not any(min(ys) < y < max(ys) for _, y in rooms):
+        return []
+    return stated
+
+
 def floors_of(rooms: Sequence[Tuple[float, float]], headings: Sequence[Tuple[str, Tuple[float, float]]]
               ) -> List[Optional[str]]:
     """The floor of each room, from where the floor headings lie. With one
@@ -320,7 +355,8 @@ def rooms_from_lines(lines: Sequence[Line], box: Optional[Box] = None) -> PlanRo
         cx, cy = line.centre
         return round((cx - left) / width, 3), round((cy - top) / height, 3)
 
-    headings = [(floor_name(line.text), place(line)) for line in lines if floor_name(line.text)]
+    found = [(floor_name(line.text), place(line), bool(STATES_AREA.search(line.text)))
+             for line in lines if floor_name(line.text)]
     names = [(line, name_kind(line.text)) for line in lines]
     names = [(line, kind) for line, kind in names if kind]
     named = {id(line) for line, _ in names}
@@ -333,7 +369,9 @@ def rooms_from_lines(lines: Sequence[Line], box: Optional[Box] = None) -> PlanRo
             text = f"{text} {under.text}"
         x, y = place(line)
         rooms.append(Room(tidy_name(line.text) or kind, kind, x, y, name_number(line.text), size_in(text)))
-    for room, floor in zip(rooms, floors_of([(r.x, r.y) for r in rooms], headings)):
+    places = [(r.x, r.y) for r in rooms]
+    headings = floor_headings(found, places)
+    for room, floor in zip(rooms, floors_of(places, headings)):
         room.floor = floor
     floors = list(dict.fromkeys(name for name, _ in headings))
     if not rooms:
