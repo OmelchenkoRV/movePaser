@@ -21,10 +21,11 @@
         {% endif %}
 
         {# RELISTED, DUPLICATE LISTING, POSSIBLE MATCH on a new listing's
-           card (FR-4.12), also beside the change badge. #}
+           card (FR-4.12). RELISTED names when the earlier listing went off
+           the market and its last price. #}
         {% for relation in snapshot.relations %}
             {% set style = badge_styles[relation] %}
-            {{ badge(style.background, style.color, style.text, border=true) }}
+            {{ badge(style.background, style.color, snapshot.relisted_text if relation == 'relisted' else style.text, border=true) }}
         {% endfor %}
 
         {# OFF THE MARKET is terminal and outranks every other badge.
@@ -36,7 +37,8 @@
         {% if snapshot.is_off_the_market %}
             {{ badge("#343a40", "white", "OFF THE MARKET") }}
 
-        {# --- NEW or sold/under-offer status for first snapshot --- #}
+        {# --- NEW or sold/under-offer status for first snapshot. NEW is
+           left out when RELISTED or DUPLICATE LISTING says more. --- #}
         {% elif snapshot.change_type.value == 'new' %}
             {% if snapshot.is_sold_stc %}
                 {{ badge("#dc3545", "white", "SOLD STC") }}
@@ -47,7 +49,7 @@
             {# Already reduced on Rightmove when first seen - previous price unknown #}
             {% elif snapshot.is_reduced_before_tracking %}
                 {{ badge("#6f42c1", "white", "PRICE REDUCED") }}
-            {% else %}
+            {% elif not snapshot.relation_badge %}
                 {{ badge("#28a745", "white", "NEW") }}
             {% endif %}
 

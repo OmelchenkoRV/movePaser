@@ -307,16 +307,42 @@ class TestWatchedCard:
 
 
 class TestRelationBadges:
-    def test_badges_beside_the_change_badge(self, svc):
+    def test_relisted_takes_the_place_of_new_and_names_the_earlier_listing(self, svc):
         snapshot = _snapshot()
         snapshot.relations = ["relisted", "possible_match"]
+        snapshot.relisted_from = {"listing_id": "90000001", "off_market_at": datetime(2026, 10, 14, 7, 30),
+                                  "price": 410000}
         html = svc.render_property_updates_email("R", [snapshot])
-        assert ">RELISTED<" in html and ">POSSIBLE MATCH<" in html and ">NEW<" in html
+        assert ">RELISTED (off 14/10/2026, was £410,000)<" in html and ">POSSIBLE MATCH<" in html
+        assert ">NEW<" not in html
+        assert "<strong>Summary:</strong> 1 relisted" in html
 
-    def test_duplicate_listing(self, svc):
+    def test_relisted_without_details(self, svc):
+        snapshot = _snapshot()
+        snapshot.relations = ["relisted"]
+        assert ">RELISTED<" in svc.render_property_updates_email("R", [snapshot])
+
+    def test_duplicate_listing_takes_the_place_of_new(self, svc):
         snapshot = _snapshot()
         snapshot.relations = ["duplicate_listing"]
-        assert ">DUPLICATE LISTING<" in svc.render_property_updates_email("R", [snapshot])
+        html = svc.render_property_updates_email("R", [snapshot])
+        assert ">DUPLICATE LISTING<" in html and ">NEW<" not in html
+        assert "<strong>Summary:</strong> 1 duplicate listing" in html
+
+    def test_possible_match_sits_beside_new(self, svc):
+        snapshot = _snapshot()
+        snapshot.relations = ["possible_match"]
+        html = svc.render_property_updates_email("R", [snapshot])
+        assert ">POSSIBLE MATCH<" in html and ">NEW<" in html
+        assert "<strong>Summary:</strong> 1 new" in html
+
+    def test_a_relisted_house_already_sold_stc_shows_both(self, svc):
+        snapshot = _snapshot()
+        snapshot.status = "Sold STC"
+        snapshot.relations = ["relisted"]
+        html = svc.render_property_updates_email("R", [snapshot])
+        assert ">RELISTED<" in html and ">SOLD STC<" in html and ">NEW<" not in html
+        assert "<strong>Summary:</strong> 1 Sold STC" in html
 
     def test_none_by_default(self, svc):
         html = svc.render_property_updates_email("R", [_snapshot()])

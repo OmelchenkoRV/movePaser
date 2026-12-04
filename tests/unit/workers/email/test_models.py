@@ -474,6 +474,41 @@ class TestOtherChanges:
 
 
 # ---------------------------------------------------------------------------
+# Relation badges in place of NEW (FR-4.12)
+# ---------------------------------------------------------------------------
+
+
+class TestRelationBadges:
+    def test_relisted_and_duplicate_take_the_place_of_new(self):
+        assert _snapshot(relations=["relisted"]).primary_badge is Badge.RELISTED
+        assert _snapshot(relations=["duplicate_listing"]).primary_badge is Badge.DUPLICATE_LISTING
+        assert _snapshot(relations=["duplicate_listing", "relisted"]).primary_badge is Badge.RELISTED
+
+    def test_possible_match_leaves_new(self):
+        assert _snapshot(relations=["possible_match"]).primary_badge is Badge.NEW
+
+    def test_an_agreed_sale_still_outranks_them(self):
+        assert _snapshot(status="Sold STC", relations=["relisted"]).primary_badge is Badge.SOLD_STC
+
+    def test_only_on_a_new_listing(self):
+        snap = _snapshot(change_type=ChangeType.PRICE_CHANGE, price=280000, previous_price=300000,
+                         relations=["relisted"])
+        assert snap.primary_badge is Badge.PRICE_REDUCED
+
+    def test_summary_counts_them_after_new(self):
+        snaps = [_snapshot(snapshot_id=1), _snapshot(snapshot_id=2, relations=["relisted"]),
+                 _snapshot(snapshot_id=3, relations=["duplicate_listing", "possible_match"]),
+                 _snapshot(snapshot_id=4, relations=["possible_match"])]
+        assert summarize_badges(snaps) == "2 new, 1 relisted, 1 duplicate listing"
+
+    def test_relisted_text(self):
+        source = {"listing_id": "90000001", "off_market_at": datetime(2026, 10, 14, 7, 30), "price": 410000}
+        assert _snapshot(relisted_from=source).relisted_text == "RELISTED (off 14/10/2026, was £410,000)"
+        assert _snapshot(relisted_from={**source, "price": None}).relisted_text == "RELISTED (off 14/10/2026)"
+        assert _snapshot().relisted_text == "RELISTED"
+
+
+# ---------------------------------------------------------------------------
 # Sections (FR-6.1)
 # ---------------------------------------------------------------------------
 

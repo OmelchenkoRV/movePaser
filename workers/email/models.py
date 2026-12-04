@@ -50,9 +50,10 @@ class Badge(str, Enum):
     # Not a change badge: shown beside one on every card of a watched
     # house (FR-5.12), and counted first in the summary (FR-5.14).
     WATCHLIST = 'watchlist'
-    # Not change badges either: shown beside one on the card of a new
-    # listing that shares its house with another (FR-4.9, FR-4.12).
-    # Derived from the dwelling, never counted in the summary.
+    # Shown on the card of a new listing that shares its house with
+    # another (FR-4.9, FR-4.12), derived from the dwelling. RELISTED and
+    # DUPLICATE LISTING take the place of NEW, on the card and in the
+    # summary; POSSIBLE MATCH sits beside NEW and is never counted.
     RELISTED = 'relisted'
     DUPLICATE_LISTING = 'duplicate_listing'
     POSSIBLE_MATCH = 'possible_match'
@@ -98,6 +99,9 @@ class PropertySnapshot:
     # FR-4.12, on the card of a new listing: 'relisted',
     # 'duplicate_listing' and 'possible_match', as BADGE_STYLES keys.
     relations: List[str] = field(default_factory=list)
+    # For a relisted one, the listing it relists: listing_id,
+    # off_market_at and price (its last known price, or None).
+    relisted_from: Optional[Dict[str, Any]] = None
 
     # FR-6.3, on the card of a possible match: listings of rejected houses
     # it may be the same house as.
@@ -114,6 +118,28 @@ class PropertySnapshot:
 
     # FR-10.4: the email run's flag phrases, from app_settings.
     flags: FlagPhrases = field(default=DEFAULT_FLAGS, repr=False, compare=False)
+
+    @property
+    def relation_badge(self) -> Optional[Badge]:
+        """FR-4.12: RELISTED or DUPLICATE LISTING, the badge that takes the
+        place of NEW on a new listing's card; RELISTED when it is both."""
+        for badge in (Badge.RELISTED, Badge.DUPLICATE_LISTING):
+            if badge.value in self.relations:
+                return badge
+        return None
+
+    @property
+    def relisted_text(self) -> str:
+        """The RELISTED badge, with when the earlier listing went off the
+        market and its last price, as far as they are known:
+        'RELISTED (off 14/10/2026, was £410,000)'."""
+        source = self.relisted_from or {}
+        parts = []
+        if source.get('off_market_at') is not None:
+            parts.append(f"off {source['off_market_at']:%d/%m/%Y}")
+        if isinstance(source.get('price'), int):
+            parts.append(f"was £{source['price']:,}")
+        return 'RELISTED' + (f" ({', '.join(parts)})" if parts else '')
 
     @property
     def is_new(self) -> bool:
@@ -250,6 +276,8 @@ class PropertySnapshot:
         Within NEW and PRICE_CHANGE, Sold STC / Under Offer outrank the price
         badge: once a property is sold its price movement is informational
         only, not a buying decision. A return to market is its own badge.
+        A new listing of a house listed before, or by another agent now,
+        counts as relisted or duplicate listing, not new (FR-4.12).
 
         OFF_THE_MARKET outranks EVERY branch: when a listing is taken
         off the market the scraper writes a snapshot with NULL price,
@@ -269,6 +297,8 @@ class PropertySnapshot:
                 return Badge.UNDER_OFFER
             if self.is_reserved:
                 return Badge.RESERVED
+            if self.relation_badge is not None:
+                return self.relation_badge
             if self.is_reduced_before_tracking:
                 return Badge.PRICE_REDUCED
             return Badge.NEW
@@ -314,6 +344,8 @@ class PropertySnapshot:
 # Summary labels per badge, in the order they appear in the email summary line.
 BADGE_SUMMARY_LABELS = [
     (Badge.NEW, 'new'),
+    (Badge.RELISTED, 'relisted'),
+    (Badge.DUPLICATE_LISTING, 'duplicate listing'),
     (Badge.SOLD_STC, 'Sold STC'),
     (Badge.UNDER_OFFER, 'Under Offer'),
     (Badge.RESERVED, 'Reserved'),
@@ -357,9 +389,7 @@ def is_relist_or_duplicate(snapshot: 'PropertySnapshot') -> bool:
     """FR-6.1: an unwatched card whose house was listed before or is
     listed by another agent now. Relations are set on new listings only,
     so these are the ones found that day."""
-    return not snapshot.watched and bool(
-        {Badge.RELISTED.value, Badge.DUPLICATE_LISTING.value} & set(snapshot.relations)
-    )
+    return not snapshot.watched and snapshot.relation_badge is not None
 
 
 def order_for_email(snapshots: List['PropertySnapshot']) -> List['PropertySnapshot']:

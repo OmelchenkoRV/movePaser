@@ -6,7 +6,7 @@ import pytest
 
 from db.repositories.dwellings import _components
 from db.repositories.relations import (
-    DUPLICATE_LISTING, RELISTED, completed_sale, relations_of,
+    DUPLICATE_LISTING, RELISTED, completed_sale, relations_of, relisted_from,
 )
 
 pytestmark = pytest.mark.unit
@@ -18,9 +18,10 @@ def day(n):
     return T0 + timedelta(days=n)
 
 
-def member(listing_id, agent_id=1, first_seen=day(0), live=True, off_market_at=None, completed=False):
+def member(listing_id, agent_id=1, first_seen=day(0), live=True, off_market_at=None, completed=False,
+           last_price=None):
     return dict(listing_id=listing_id, agent_id=agent_id, first_seen=first_seen, live=live,
-                off_market_at=off_market_at, completed_sale=completed)
+                off_market_at=off_market_at, completed_sale=completed, last_price=last_price)
 
 
 class TestCompletedSale:
@@ -64,3 +65,20 @@ class TestRelations:
 def test_components_split_by_match_edges():
     groups = _components(["A", "B", "C", "D"], [("A", "B"), ("C", "D"), ("B", "X")])
     assert sorted(map(sorted, groups)) == [["A", "B"], ["C", "D"]]
+
+
+class TestRelistedFrom:
+    def test_names_the_listing_that_went_off_the_market_last(self):
+        older = member("1", live=False, off_market_at=day(2), last_price=420000)
+        newer = member("2", live=False, off_market_at=day(5), last_price=410000)
+        assert relisted_from(member("3", first_seen=day(10)), [older, newer]) == {
+            "listing_id": "2", "off_market_at": day(5), "price": 410000}
+
+    def test_skips_a_completed_sale_and_one_still_live(self):
+        sold = member("1", live=False, off_market_at=day(5), completed=True)
+        live = member("2", agent_id=2)
+        assert relisted_from(member("3", first_seen=day(10)), [sold, live]) is None
+
+    def test_skips_one_that_went_off_the_market_after(self):
+        later = member("1", live=False, off_market_at=day(12))
+        assert relisted_from(member("2", first_seen=day(10)), [later]) is None
