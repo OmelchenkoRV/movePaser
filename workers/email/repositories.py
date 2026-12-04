@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 
 from db.repositories.app_settings import load_app_settings
 from db.repositories.neighbours import neighbours_of_listings
-from db.repositories.relations import POSSIBLE_MATCH, relations_for
+from db.repositories.relations import POSSIBLE_MATCH, relations_with_sources
 from db.repositories.verdicts import REJECT, rejected_possible_matches, verdicts_for
 from db.repositories.watchlist import CHECK_FAILING_AFTER, FAILING_CHECKS_SQL, WATCHED_LISTINGS_SQL
 from .models import PropertySnapshot, EmailRecipient, ChangeType, order_for_email
@@ -180,9 +180,10 @@ class PropertyRepository:
         new = [s for s in snapshots if s.change_type == ChangeType.NEW]
         if not new:
             return
-        relations = await relations_for(self.conn, [s.listing_id for s in new])
+        relations, sources = await relations_with_sources(self.conn, [s.listing_id for s in new])
         for snapshot in new:
             snapshot.relations = relations.get(snapshot.listing_id, [])
+            snapshot.relisted_from = sources.get(snapshot.listing_id)
         # FR-6.3: a possible match to a rejected house is still shown, with
         # a note naming the rejected listing.
         possible = [s.listing_id for s in new if POSSIBLE_MATCH in s.relations]

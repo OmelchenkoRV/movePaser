@@ -17,7 +17,7 @@ from db.repositories.dwellings import DwellingRepository, HouseNumbersDiffer, Ma
 from db.repositories.listings import CREATED, ListingRepository
 from db.repositories.matches import MatchRepository
 from db.repositories.neighbours import NEIGHBOUR
-from db.repositories.relations import DUPLICATE_LISTING, POSSIBLE_MATCH, RELISTED, relations_for
+from db.repositories.relations import DUPLICATE_LISTING, POSSIBLE_MATCH, RELISTED, relations_with_sources
 from db.repositories.verdicts import CHANGED, CLEARED, REJECT, SET, VerdictRepository
 from db.repositories.watchlist import WatchlistRepository
 from workers.email.repositories import PropertyRepository
@@ -415,11 +415,16 @@ async def test_relisted_duplicate_and_possible(pool):
     await MatchRepository(pool).record(IDS[1], IDS[6], "POSSIBLE", "LOCATION")
 
     async with pool.acquire() as conn:
-        relations = await relations_for(conn, [IDS[1], IDS[3], IDS[5]])
+        relations, sources = await relations_with_sources(conn, [IDS[1], IDS[3], IDS[5]])
 
     assert relations[IDS[1]] == [RELISTED, POSSIBLE_MATCH]
     assert IDS[3] not in relations
     assert relations[IDS[5]] == [DUPLICATE_LISTING]
+    # The relisted card names the withdrawn listing and its last price: the
+    # off-the-market snapshot has none.
+    assert list(sources) == [IDS[1]]
+    assert sources[IDS[1]]["listing_id"] == IDS[0] and sources[IDS[1]]["price"] == 360000
+    assert sources[IDS[1]]["off_market_at"] is not None
 
 
 # ---------------------------------------------------------------------------
