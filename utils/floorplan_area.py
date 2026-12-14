@@ -92,7 +92,8 @@ AFTER_LABEL = 120           # characters after a label that its figures are look
 _NUMBER = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
 # Square feet and square metres as plans print them and OCR reads them: a
 # superscript ² often comes out as "?" or "*", or not at all.
-_FEET = r"sq\s*[./-]?\s*f(?:ee|oo)?t\.?|square\s+f(?:ee|oo)t|sqft|ft\s?[²2?*]?"
+# OCR reads a small "SQ.FT." as "SOFT" or "S0FT".
+_FEET = r"s[qo0]\s*[./-]?\s*f(?:ee|oo)?t\.?|square\s+f(?:ee|oo)t|sqft|ft\s?[²2?*]?"
 _METRES = r"sq\s*[./-]?\s*m(?:etres?|eters?|trs?)?\.?|square\s+met(?:re|er)s?|sqm|m\s?[²2?*]?"
 # A figure after a label, with the unit read after it, if any.
 FIGURE = re.compile(rf"(?<![\d.,])({_NUMBER})(?:\s*(?:({_FEET})|({_METRES}))(?![a-z]))?", re.IGNORECASE)
@@ -152,7 +153,8 @@ PAIR_REACH = 3              # figures apart, at most, for a pair
 LABELS: Tuple[re.Pattern, ...] = (
     re.compile(r"gross\s+internal\s+(?:floor\s+)?area|\bG\.?I\.?A\b", re.IGNORECASE),
     # OCR may put a stray mark between the words ("Approx. total\n—\nfloor area")
-    re.compile(r"total[\s\W]{1,8}(?:internal[\s\W]+)?(?:floor[\s\W]+)?area", re.IGNORECASE),
+    re.compile(r"total[\s\W]{1,8}(?:approx(?:imate)?[\s\W]+)?(?:internal[\s\W]+)?(?:floor[\s\W]+)?area",
+               re.IGNORECASE),
     re.compile(r"approx(?:imate|\.)?\s*(?:floor\s+)?area", re.IGNORECASE),
     re.compile(r"\btotal\b", re.IGNORECASE),
 )
@@ -221,12 +223,17 @@ def _total_in(window: str) -> Tuple[Optional[float], Optional[str], bool]:
     them is a plausible size, which the other then is a misread of.
     Returns (square feet, why there are none, confirmed)."""
     figures = _figures(window)
-    for i, (a, unit_a) in enumerate(figures):
-        for b, unit_b in figures[i + 1:i + 1 + PAIR_REACH]:
-            for feet, unit_f, metres, unit_m in ((a, unit_a, b, unit_b), (b, unit_b, a, unit_a)):
-                if unit_f != "m" and unit_m != "ft" and _in_bounds(feet) and \
-                        abs(feet - metres * SQ_FT_PER_SQ_M) <= PAIR_AGREE * feet:
-                    return feet, None, True
+    # OCR sometimes drops the point of the square metres ("(773SQ.M.)" for
+    # 77.3): a whole number of metres ten times the pair's is one too.
+    for scale, whole_only in ((1, False), (10, True)):
+        for i, (a, unit_a) in enumerate(figures):
+            for b, unit_b in figures[i + 1:i + 1 + PAIR_REACH]:
+                for feet, unit_f, metres, unit_m in ((a, unit_a, b, unit_b), (b, unit_b, a, unit_a)):
+                    if whole_only and (unit_m != "m" or not float(metres).is_integer()):
+                        continue
+                    if unit_f != "m" and unit_m != "ft" and _in_bounds(feet) and \
+                            abs(feet - metres / scale * SQ_FT_PER_SQ_M) <= PAIR_AGREE * feet:
+                        return feet, None, True
     feet = next((v for v, unit in figures if unit == "ft"), None)
     metres = next((v * SQ_FT_PER_SQ_M for v, unit in figures if unit == "m"), None)
     if feet is None and metres is None:

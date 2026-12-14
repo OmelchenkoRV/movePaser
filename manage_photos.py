@@ -686,8 +686,8 @@ async def _totals_against_agents(pool, listing_ids: Sequence[str]) -> None:
     close = sum(1 for g in gaps if g[0] <= SIZES_AGREE)
     by_living = sum(1 for g, x, v, _, agent in gaps if g <= SIZES_AGREE < gap(v, agent))
     print(f"Listings with a printed total: {len(listing_ids)}. Their plans give the size of {len(used)}, every plan "
-          f"printing one total; {len(unused)} give none, their plans printing different totals, one a floor each, "
-          f"or one printing none.")
+          f"printing one total or one the sum of the others; {len(unused)} give none, their plans printing different "
+          f"totals, one a floor each, or one printing none.")
     print(f"Of the {len(used)}, with an agent's size too: {len(gaps)}, of which {close} within {SIZES_AGREE:.0%} "
           f"({by_living} by the living area or the garage only) and {len(gaps) - close} further apart; "
           f"{len(used) - len(gaps)} "

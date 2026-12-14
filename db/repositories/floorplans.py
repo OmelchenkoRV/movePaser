@@ -218,24 +218,50 @@ async def rooms_for(conn: asyncpg.Connection,
 SIZE_AGREE = 0.02
 
 
+def _all_totals(f: str) -> str:
+    return f"count(*) = count(*) FILTER (WHERE {f}.area_source = 'TOTAL')"
+
+
+def _totals_agree(f: str) -> str:
+    return f"max({f}.area_sqft) <= min({f}.area_sqft) * {1 + SIZE_AGREE}"
+
+
+def _largest_sums_the_rest(f: str) -> str:
+    """A house drawn one floor per plan with one plan of the whole house
+    besides (GIRAFFE360: Floor 0 481 ft², Floor 1 427 ft², both 908 ft²):
+    three plans or more, the largest total the sum of the others within
+    SIZE_AGREE."""
+    return (f"count(*) >= 3 AND abs(2 * max({f}.area_sqft) - sum({f}.area_sqft)) "
+            f"<= {SIZE_AGREE} * max({f}.area_sqft)")
+
+
+def _of_largest(f: str, value: str) -> str:
+    """value on the plan with the largest total."""
+    return f"(array_agg({value} ORDER BY {f}.area_sqft DESC))[1]"
+
+
 def measured_size_sql(alias: str = "f") -> str:
     """The aggregate that gives a listing's measured size over its rows of
-    listing_floorplans (named alias), or NULL."""
+    listing_floorplans (named alias), or NULL: every plan prints a total,
+    and the totals agree within SIZE_AGREE, or the largest is the sum of
+    the others (_largest_sums_the_rest)."""
     f = alias
-    return (f"CASE WHEN count(*) = count(*) FILTER (WHERE {f}.area_source = 'TOTAL') "
-            f"AND max({f}.area_sqft) <= min({f}.area_sqft) * {1 + SIZE_AGREE} THEN max({f}.area_sqft) END")
+    return (f"CASE WHEN {_all_totals(f)} AND ({_totals_agree(f)} OR {_largest_sums_the_rest(f)}) "
+            f"THEN max({f}.area_sqft) END")
 
 
 def measured_living_sql(alias: str = "f") -> str:
     """The aggregate that gives a listing's measured living area over its
     rows of listing_floorplans, or NULL: when its plans give its size
-    (measured_size_sql) and every one has a living area (Alembic 043),
-    the living areas agreeing within SIZE_AGREE too."""
+    (measured_size_sql), the living area (Alembic 043) of every plan,
+    agreeing within SIZE_AGREE, or of the plan of the whole house."""
     f = alias
-    return (f"CASE WHEN count(*) = count(*) FILTER (WHERE {f}.area_source = 'TOTAL' AND {f}.living_area_sqft IS NOT NULL) "
-            f"AND max({f}.area_sqft) <= min({f}.area_sqft) * {1 + SIZE_AGREE} "
+    return (f"CASE WHEN {_all_totals(f)} AND {_totals_agree(f)} "
+            f"AND count(*) = count({f}.living_area_sqft) "
             f"AND max({f}.living_area_sqft) <= min({f}.living_area_sqft) * {1 + SIZE_AGREE} "
-            f"THEN max({f}.living_area_sqft) END")
+            f"THEN max({f}.living_area_sqft) "
+            f"WHEN {_all_totals(f)} AND {_largest_sums_the_rest(f)} "
+            f"THEN {_of_largest(f, f'{f}.living_area_sqft')} END")
 
 
 def measured_gross_sql(alias: str = "f") -> str:
@@ -248,11 +274,14 @@ def measured_gross_sql(alias: str = "f") -> str:
     1203 sq ft")."""
     f = alias
     gross = f"({f}.area_sqft + {f}.area_garage_sqft)"
+    apart = f"CASE WHEN {f}.area_excludes_garage THEN {gross} END"
     return (f"CASE WHEN count(*) = count(*) FILTER (WHERE {f}.area_source = 'TOTAL' AND {f}.area_excludes_garage "
             f"AND {f}.area_garage_sqft IS NOT NULL) "
-            f"AND max({f}.area_sqft) <= min({f}.area_sqft) * {1 + SIZE_AGREE} "
+            f"AND {_totals_agree(f)} "
             f"AND max({gross}) <= min({gross}) * {1 + SIZE_AGREE} "
-            f"THEN max({gross}) END")
+            f"THEN max({gross}) "
+            f"WHEN {_all_totals(f)} AND {_largest_sums_the_rest(f)} "
+            f"THEN {_of_largest(f, apart)} END")
 
 
 async def measured_grosses(conn: asyncpg.Connection, listing_ids: Sequence[str]) -> Dict[str, Optional[int]]:
