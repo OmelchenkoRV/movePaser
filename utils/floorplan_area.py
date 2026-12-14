@@ -20,7 +20,11 @@ Excluding ...". A qualifier between the label and its figures ("Approx.
 total floor area (Excl. Garage) 1,254 sq.ft.") is no such part. A label
 whose first figure is a floor's ("Approximate Gross Internal Area /
 Ground Floor = 37.0 sq m / ...") heads a breakdown, and the total is the
-one printed under it ("Total = 90.0 sq m / 969 sq ft").
+one printed under it ("Total = 90.0 sq m / 969 sq ft"). A plan that
+labels each floor's area with its name ("GROUND FLOOR GROSS INTERNAL
+FLOOR AREA 347 SQ FT") and prints no total gives the floors' sum. A bare
+"total" printed after its figures ("approx. 97 m² (1045 sq ft) total")
+takes those, when nothing after it on its line is a figure.
 
 Most plans count everything they draw in the total, an integral garage
 and a porch too. Some state the total without the garage: they print the
@@ -94,7 +98,8 @@ _NUMBER = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
 # superscript ² often comes out as "?" or "*", or not at all.
 # OCR reads a small "SQ.FT." as "SOFT" or "S0FT".
 _FEET = r"s[qo0]\s*[./-]?\s*f(?:ee|oo)?t\.?|square\s+f(?:ee|oo)t|sqft|ft\s?[²2?*]?"
-_METRES = r"sq\s*[./-]?\s*m(?:etres?|eters?|trs?)?\.?|square\s+met(?:re|er)s?|sqm|m\s?[²2?*]?"
+# and a small "SQ.M." as "S0M" or "SOM".
+_METRES = r"s[qo0]\s*[./-]?\s*m(?:etres?|eters?|trs?)?\.?|square\s+met(?:re|er)s?|m\s?[²2?*]?"
 # A figure after a label, with the unit read after it, if any.
 FIGURE = re.compile(rf"(?<![\d.,])({_NUMBER})(?:\s*(?:({_FEET})|({_METRES}))(?![a-z]))?", re.IGNORECASE)
 # Room sizes ("4.07 x 1.86 m", "13'4\" x 6'1\""), dropped before a total's figures are read.
@@ -128,15 +133,30 @@ _QUALIFIER = re.compile(r"[(\[][^)\]\d]{0,6}(?:excl|incl|not\s+incl)[^)\]\d]{0,4
 # Ground Floor = 37.0 sq m / 398 sq ft / ... / Total = 90.0 sq m / 969 sq
 # ft") heads a breakdown: the total is printed further down, with its own
 # label, and the floor's figure is no total.
-_FLOOR_FIRST = re.compile(
-    r"\b(?:lower\s*ground|upper\s*ground|ground|first|second|third|1st|2nd|3rd|top|basement|cellar|loft|attic|"
-    r"mezzanine)\s*floor(?:\s+area)?\s*[=:\u2013-]?\s*$", re.IGNORECASE)
+_FLOORS = (r"lower\s*ground|upper\s*ground|ground|first|second|third|1st|2nd|3rd|top|basement|cellar|loft|attic|"
+           r"mezzanine")
+_FLOOR_FIRST = re.compile(rf"\b(?:{_FLOORS})\s*floor(?:\s+area)?\s*[=:\u2013-]?\s*$", re.IGNORECASE)
+# A figure, not a stray digit OCR made of a mark on the drawing.
+_FIRST_FIGURE = re.compile(r"\d{2,}|\d[.,]\d")
 
 
 def heads_a_breakdown(window: str) -> bool:
     """Whether the first figure after a label is a floor's (_FLOOR_FIRST)."""
-    first = re.search(r"\d", window)
+    first = _FIRST_FIGURE.search(window)
     return bool(first and _FLOOR_FIRST.search(window[:first.start()]))
+
+
+# A floor's name just before a label on its line ("GROUND FLOOR GROSS
+# INTERNAL FLOOR AREA 347 SQ FT"): the label is that floor's, and a plan
+# that labels each floor so and prints no total gives the floors' sum.
+_FLOOR_BEFORE = re.compile(rf"\b({_FLOORS})\s*floor[\s\W]*$", re.IGNORECASE)
+_A_FLOOR = re.compile(rf"\b(?:{_FLOORS})\s*floor", re.IGNORECASE)
+
+
+def floor_before(text: str, at: int) -> Optional[str]:
+    """The floor named just before position at on its line, or None."""
+    found = _FLOOR_BEFORE.search(text[text.rfind("\n", 0, at) + 1:at])
+    return re.sub(r"\s+", "", found.group(1).lower()) if found else None
 
 
 def _without_qualifiers(window: str) -> str:
@@ -152,9 +172,10 @@ PAIR_REACH = 3              # figures apart, at most, for a pair
 # Labels of a total, strongest first (see the module docstring).
 LABELS: Tuple[re.Pattern, ...] = (
     re.compile(r"gross\s+internal\s+(?:floor\s+)?area|\bG\.?I\.?A\b", re.IGNORECASE),
-    # OCR may put a stray mark between the words ("Approx. total\n—\nfloor area")
-    re.compile(r"total[\s\W]{1,8}(?:approx(?:imate)?[\s\W]+)?(?:internal[\s\W]+)?(?:floor[\s\W]+)?area",
-               re.IGNORECASE),
+    # OCR may put a stray mark or scrap between the words ("Approx. total\n—\nfloor area",
+    # "Approx. total\nRe\nfloor area") or drop a letter ("TOTAL APPROX\nLOOR AREA")
+    re.compile(r"total[\s\W]{1,8}(?:[a-z]{1,3}[\s\W]{1,4})?(?:approx(?:imate)?[\s\W]+)?(?:internal[\s\W]+)?"
+               r"(?:f?loor[\s\W]+)?area", re.IGNORECASE),
     re.compile(r"approx(?:imate|\.)?\s*(?:floor\s+)?area", re.IGNORECASE),
     re.compile(r"\btotal\b", re.IGNORECASE),
 )
@@ -269,15 +290,40 @@ def garage_apart(window: str) -> bool:
     return garage_area(window) is not None
 
 
+# The units ending the text before a bare "total" ("97 m² (1045 sq ft) total").
+_UNIT_AT_END = re.compile(rf"(?:{_FEET}|{_METRES})\)?\s*$", re.IGNORECASE)
+
+
+def total_before(text: str, at: int, end: int) -> Optional[float]:
+    """A total printed before its bare label, "Floor Plans - approx. 97 m²
+    (1045 sq ft) total": the square feet of a pair of figures ending the
+    line before the label at..end, when nothing on the line after it is a
+    figure and the line names no floor; else None."""
+    line_end = text.find("\n", end)
+    if re.search(r"\d", text[end:len(text) if line_end < 0 else line_end]):
+        return None
+    before = text[text.rfind("\n", 0, at) + 1:at]
+    if not _UNIT_AT_END.search(before) or _A_FLOOR.search(before):
+        return None
+    value, _, confirmed = _total_in(before)
+    return value if confirmed else None
+
+
 def total_area(text: str) -> Tuple[Optional[int], Optional[str], bool, bool]:
     """(square feet, None, confirmed, excludes the garage) from the
-    strongest label with a figure after it, the largest when it appears
-    more than once, or (None, why, False, False)."""
+    strongest label with a figure after it, or a bare "total" with a pair
+    before it (total_before); the largest when it appears more than once,
+    or the sum when each is a different floor's (floor_before); or (None,
+    why, False, False)."""
     problem = "no total printed"
     for label in LABELS:
         found = []
         for match in label.finditer(text):
             window = text[match.end():match.end() + AFTER_LABEL]
+            before = total_before(text, match.start(), match.end()) if label is LABELS[-1] else None
+            if before is not None:
+                found.append((round(before), True, False, None))
+                continue
             if heads_a_breakdown(window):
                 continue
             value, why, confirmed = _total_in(_without_qualifiers(window))
@@ -285,9 +331,13 @@ def total_area(text: str) -> Tuple[Optional[int], Optional[str], bool, bool]:
                 if why != "no figure after it":
                     problem = why
                 continue
-            found.append((round(value), confirmed, garage_apart(window)))
+            found.append((round(value), confirmed, garage_apart(window), floor_before(text, match.start())))
         if found:
-            sqft, confirmed, apart = max(found)
+            floors = [floor for *_, floor in found]
+            if len(found) > 1 and all(floors) and len(set(floors)) == len(floors):
+                return (sum(sqft for sqft, *_ in found), None, all(c for _, c, _, _ in found),
+                        any(a for _, _, a, _ in found))
+            sqft, confirmed, apart, _ = max(found, key=lambda f: f[:3])
             return sqft, None, confirmed, apart
     return None, problem, False, False
 
