@@ -58,6 +58,14 @@ class TestLocation:
         assert location_match(a, b)
         assert not location_match(a, listing(**{**B, "size": 1020}))
 
+    def test_alembic043_a_plan_counting_its_garage_agrees_with_the_agent_by_its_living_area(self):
+        # The plan prints 1,181 sq ft with a 269 sq ft garage; the other agent gives 893.
+        a = listing(size=None, measured_size=1181, measured_living=912)
+        assert location_match(a, listing(**{**B, "size": 893}))
+        assert not location_match(listing(size=None, measured_size=1181), listing(**{**B, "size": 893}))
+        # Two plans of one house still agree on their totals.
+        assert location_match(a, listing(**{**B, "measured_size": 1181, "measured_living": None}))
+
     @pytest.mark.parametrize("size_b", [81, 9280])
     def test_ac46_an_implausible_size_is_not_compared(self, size_b):
         # 81 is square metres typed as square feet; 9280 a digit too many.

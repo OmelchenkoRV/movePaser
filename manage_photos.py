@@ -79,7 +79,8 @@ floorplan-areas  read the floor area of each stored floorplan that has none
           the living area), and --all
           every plan, after a change to how areas are read. Lists the plans that
           gave no figure, with what OCR read about an area, and ends with
-          how the sizes the plans give compare with the agents' sizes, and
+          how the sizes the plans give compare with the agents' sizes (the
+          total, or the living area when that is nearer), and
           the listings whose plans give none (FR-4.14). --dry-run stores
           nothing, and compares nothing.
 floorplan-rooms  read the rooms of each stored floorplan whose rooms are
@@ -584,7 +585,7 @@ async def floorplan_areas(pool, everything: bool, limit: Optional[int], dry_run:
             print(f"  {key}: {area.problem}. OCR read: {seen}")
         if not dry_run:
             async with pool.acquire() as conn:
-                await set_area(conn, listing_id, key, area.sqft, area.source, area.excludes_garage)
+                await set_area(conn, listing_id, key, area.sqft, area.source, area.excludes_garage, area.garage_sqft)
     print(f"\nRead {len(todo)} floorplan(s): {counts[TOTAL]} printed a total, {counts['ROOMS']} gave their "
           f"rooms' sum, {counts['none']} gave no floor area, {counts['unread']} could not be read."
           + (" Dry run: nothing stored." if dry_run else ""))
@@ -659,27 +660,38 @@ async def _totals_against_agents(pool, listing_ids: Sequence[str]) -> None:
     """How the sizes the plans give compare with the agents' (FR-4.14),
     the widest gaps first; and the listings whose plans print totals that
     give no size, with each plan's figure."""
-    from db.repositories.floorplans import area_text, areas_for, measured_sizes
+    from db.repositories.floorplans import area_text, areas_for, measured_livings, measured_sizes
     async with pool.acquire() as conn:
         measured = await measured_sizes(conn, listing_ids)
+        living = await measured_livings(conn, listing_ids)
         rows = await conn.fetch("SELECT listing_id, size FROM v_listing_latest WHERE listing_id = ANY($1::text[])",
                                 list(listing_ids))
         unused = sorted(x for x in listing_ids if measured.get(x) is None)
         plans = await areas_for(conn, unused[:SIZES_SHOWN])
     agents = {r["listing_id"]: r["size"] for r in rows}
     used = {x: v for x, v in measured.items() if v is not None and x in set(listing_ids)}
-    gaps = sorted(((abs(v - agents[x]) / max(v, agents[x]), x, v, agents[x])
+
+    def gap(size: int, agent: int) -> float:
+        return abs(size - agent) / max(size, agent)
+
+    # The total or the living area, whichever is nearer the agent's size:
+    # plans count a garage and a porch, agents' sizes often do not (Alembic 043).
+    gaps = sorted(((min(gap(v, agents[x]), gap(living[x], agents[x]) if living.get(x) else 1.0),
+                    x, v, living.get(x), agents[x])
                    for x, v in used.items() if agents.get(x)), reverse=True)
     close = sum(1 for g in gaps if g[0] <= SIZES_AGREE)
+    by_living = sum(1 for g, x, v, _, agent in gaps if g <= SIZES_AGREE < gap(v, agent))
     print(f"Listings with a printed total: {len(listing_ids)}. Their plans give the size of {len(used)}, every plan "
           f"printing one total; {len(unused)} give none, their plans printing different totals, one a floor each, "
           f"or one printing none.")
-    print(f"Of the {len(used)}, with an agent's size too: {len(gaps)}, of which {close} within {SIZES_AGREE:.0%} and "
-          f"{len(gaps) - close} further apart; {len(used) - len(gaps)} with no agent's size, which the plan now gives.")
-    for gap, listing_id, size, agent in gaps[:SIZES_SHOWN]:
-        if gap <= SIZES_AGREE:
+    print(f"Of the {len(used)}, with an agent's size too: {len(gaps)}, of which {close} within {SIZES_AGREE:.0%} "
+          f"({by_living} by the living area only) and {len(gaps) - close} further apart; {len(used) - len(gaps)} "
+          f"with no agent's size, which the plan now gives.")
+    for nearest, listing_id, size, lived, agent in gaps[:SIZES_SHOWN]:
+        if nearest <= SIZES_AGREE:
             break
-        print(f"  {listing_id}: plan {size:,} sq ft, agent {agent:,} sq ft ({gap:.0%} apart)")
+        living_text = f" (living {lived:,} sq ft)" if lived and lived != size else ""
+        print(f"  {listing_id}: plan {size:,} sq ft{living_text}, agent {agent:,} sq ft ({nearest:.0%} apart)")
     for listing_id in unused[:SIZES_SHOWN]:
         figures = "; ".join(area_text(sqft, source) for _, sqft, source in plans.get(listing_id, []))
         print(f"  {listing_id}: no size from its plans: {figures}")

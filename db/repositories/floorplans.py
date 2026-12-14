@@ -7,7 +7,8 @@ summed from its rooms (utils/floorplan_area.py; NULL until read, and when
 the plan gives none), and its rooms (FR-7.21, utils/floorplan_rooms.py; a
 JSON array, NULL until read, [] when the plan names none). The living
 area, the floor area less the garage and porch, is worked out by
-PostgreSQL from the area and the rooms (Alembic 043, living_area_sqft).
+PostgreSQL from the area, the garage's printed area and the rooms
+(Alembic 043, 044, living_area_sqft).
 """
 import json
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -63,19 +64,19 @@ async def new_urls(conn: asyncpg.Connection, listing_id: str, urls: Sequence[str
 
 async def record(conn: asyncpg.Connection, listing_id: str, rows: Sequence[Sequence]) -> int:
     """Store plans: StoredPlan rows, or tuples in its order (image_key,
-    source_url, walls, area_sqft, area_source, rooms, area_excludes_garage)
-    that may stop after any field from walls on. A key stored before keeps
-    its row. Returns the rows added."""
+    source_url, walls, area_sqft, area_source, rooms, area_excludes_garage,
+    area_garage_sqft) that may stop after any field from walls on. A key
+    stored before keeps its row. Returns the rows added."""
     added = 0
     for row in rows:
         plan = StoredPlan(*row)
         result = await conn.execute(
             """INSERT INTO listing_floorplans (listing_id, image_key, source_url, walls, area_sqft, area_source,
-                                               rooms, area_excludes_garage)
-               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
+                                               rooms, area_excludes_garage, area_garage_sqft)
+               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)
                ON CONFLICT (listing_id, image_key) DO NOTHING""",
             listing_id, plan.image_key, plan.source_url, plan.walls, plan.area_sqft, plan.area_source,
-            None if plan.rooms is None else json.dumps(plan.rooms), plan.area_excludes_garage,
+            None if plan.rooms is None else json.dumps(plan.rooms), plan.area_excludes_garage, plan.area_garage_sqft,
         )
         added += result.endswith(" 1")
     return added
@@ -137,13 +138,15 @@ async def to_read(conn: asyncpg.Connection, everything: bool = False,
 
 async def set_area(conn: asyncpg.Connection, listing_id: str, image_key: str,
                    area_sqft: Optional[int], area_source: Optional[str],
-                   excludes_garage: Optional[bool] = None) -> None:
-    """Store a plan's floor area, and whether it leaves the garage out
-    (None with no area)."""
+                   excludes_garage: Optional[bool] = None, garage_sqft: Optional[int] = None) -> None:
+    """Store a plan's floor area, whether it leaves the garage out and the
+    garage's own area (both None with no area)."""
     await conn.execute(
-        """UPDATE listing_floorplans SET area_sqft = $3, area_source = $4, area_excludes_garage = $5
+        """UPDATE listing_floorplans SET area_sqft = $3, area_source = $4, area_excludes_garage = $5,
+                                         area_garage_sqft = $6
            WHERE listing_id = $1 AND image_key = $2""",
         listing_id, image_key, area_sqft, area_source, None if area_sqft is None else excludes_garage,
+        None if area_sqft is None else garage_sqft,
     )
 
 
@@ -221,6 +224,29 @@ def measured_size_sql(alias: str = "f") -> str:
     f = alias
     return (f"CASE WHEN count(*) = count(*) FILTER (WHERE {f}.area_source = 'TOTAL') "
             f"AND max({f}.area_sqft) <= min({f}.area_sqft) * {1 + SIZE_AGREE} THEN max({f}.area_sqft) END")
+
+
+def measured_living_sql(alias: str = "f") -> str:
+    """The aggregate that gives a listing's measured living area over its
+    rows of listing_floorplans, or NULL: when its plans give its size
+    (measured_size_sql) and every one has a living area (Alembic 043),
+    the living areas agreeing within SIZE_AGREE too."""
+    f = alias
+    return (f"CASE WHEN count(*) = count(*) FILTER (WHERE {f}.area_source = 'TOTAL' AND {f}.living_area_sqft IS NOT NULL) "
+            f"AND max({f}.area_sqft) <= min({f}.area_sqft) * {1 + SIZE_AGREE} "
+            f"AND max({f}.living_area_sqft) <= min({f}.living_area_sqft) * {1 + SIZE_AGREE} "
+            f"THEN max({f}.living_area_sqft) END")
+
+
+async def measured_livings(conn: asyncpg.Connection, listing_ids: Sequence[str]) -> Dict[str, Optional[int]]:
+    """{listing_id: the living area its plans give, or None} for the
+    listings with a stored plan (measured_living_sql)."""
+    rows = await conn.fetch(
+        f"""SELECT f.listing_id, {measured_living_sql()} AS living FROM listing_floorplans f
+            WHERE f.listing_id = ANY($1::text[]) GROUP BY f.listing_id""",
+        list(listing_ids),
+    )
+    return {r["listing_id"]: r["living"] for r in rows}
 
 
 async def measured_sizes(conn: asyncpg.Connection, listing_ids: Sequence[str]) -> Dict[str, Optional[int]]:

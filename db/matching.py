@@ -45,7 +45,7 @@ from db.repositories.watchlist import WatchlistRepository
 from utils.address_parts import (
     normalise_house_number, normalise_postcode, normalise_street, split_house_number,
 )
-from utils.sizes import preferred_size
+from utils.sizes import listing_sizes, sizes_agree
 
 logger = logging.getLogger(__name__)
 
@@ -113,12 +113,10 @@ def location_match(a: Dict[str, Any], b: Dict[str, Any],
         if abs(lon_a - lon_b) >= Decimal(str(longitude_tolerance)):
             return False
     # FR-4.14: only sizes plausible for the bedrooms count, the floorplan's
-    # printed area before the agent's figure (FR-7.19).
-    size_a = preferred_size(a.get("measured_size"), a.get("size"), a.get("bedrooms"))
-    size_b = preferred_size(b.get("measured_size"), b.get("size"), b.get("bedrooms"))
-    if size_a and size_b and abs(size_a - size_b) > SIZE_TOLERANCE * max(size_a, size_b):
-        return False
-    return True
+    # printed area, or its living area, before the agent's figure (FR-7.19).
+    sizes_a = listing_sizes(a.get("measured_size"), a.get("measured_living"), a.get("size"), a.get("bedrooms"))
+    sizes_b = listing_sizes(b.get("measured_size"), b.get("measured_living"), b.get("size"), b.get("bedrooms"))
+    return sizes_agree(sizes_a, sizes_b, SIZE_TOLERANCE)
 
 
 def judge(a: Dict[str, Any], b: Dict[str, Any], settings: AppSettings = AppSettings()) -> Optional[tuple]:
