@@ -221,7 +221,11 @@ async def test_fr719_the_task_stores_each_plan_s_floor_area(db, monkeypatch):
     ([(874, "TOTAL"), (880, "TOTAL")], 880),                    # one total, printed twice
     ([(541, "TOTAL"), (385, "TOTAL")], None),                   # one floor each (GIRAFFE360)
     ([(481, "TOTAL"), (427, "TOTAL"), (908, "TOTAL")], 908),    # and one of the whole house besides
-    ([(702, "TOTAL"), (334, "TOTAL"), (854, "TOTAL"), (152, "TOTAL")], None),   # no sum: several houses
+    ([(702, "TOTAL"), (334, "TOTAL"), (854, "TOTAL"), (152, "TOTAL")], None),   # a floor's plan missing
+    # GIRAFFE360 (93596820, 93010014): the floors, the house, a garage and all the buildings
+    ([(702, "TOTAL"), (334, "TOTAL"), (854, "TOTAL"), (152, "TOTAL"), (368, "TOTAL")], 702),
+    ([(1056, "TOTAL"), (443, "TOTAL"), (841, "TOTAL"), (398, "TOTAL"), (215, "TOTAL")], 841),
+    ([(702, "TOTAL"), (334, "TOTAL"), (854, "TOTAL"), (152, "TOTAL"), (368, "ROOMS")], None),
     ([(1128, "TOTAL"), (None, None), (1128, "TOTAL"), (1128, "TOTAL")], 1128),  # the house's plan thrice, and one
     ([(132, "TOTAL"), (857, "TOTAL"), (857, "TOTAL")], 857),    # twice, and an outbuilding
     ([(874, "TOTAL"), (874, "TOTAL"), (950, "ROOMS")], None),   # a plan without a total
@@ -269,8 +273,8 @@ async def test_floorplan_areas_reads_the_plans_without_one(db, monkeypatch, caps
     assert f"floorplans/{IDS[3]}/broken.png: could not be read" in out
     assert ("Read 6 floorplan(s): 3 printed a total, 1 gave their rooms' sum, 1 gave no floor area, "
             "1 could not be read.") in out
-    assert ("Listings with a printed total: 2. Their plans give the size of 1, every plan printing one total, or one "
-            "the sum of the others, or two the largest; 1 give none") in out
+    assert ("Listings with a printed total: 2. Their plans give the size of 1, their totals agreeing, repeating the "
+            "house's or adding up to it; 1 give none") in out
     assert ("Of the 1, with an agent's size too: 1, of which 0 within 5% (0 by the living area or the parts printed "
             "apart only) and "
             "1 further apart; "
@@ -406,6 +410,20 @@ async def test_fr414_a_plan_printing_its_parts_apart_gives_its_size_with_them(db
 
     await cli._totals_against_agents(db, [IDS[0]])
     assert "of which 1 within 5% (1 by the living area or the parts printed apart only)" in capsys.readouterr().out
+
+
+async def test_fr414_a_house_drawn_with_its_garage_apart_gives_its_living_area_and_size_with_the_garage(db):
+    # 93596820: Building 1 floor by floor and whole, Building 2 the garage, and all the buildings.
+    plans = {"ALL_BUILD": 854, "BUILD01": 702, "BUILD01-FLOOR00": 368, "BUILD01-FLOOR01": 334, "BUILD02-FLOOR00": 152}
+    await _scraped(db, IDS[0], "ITEST-M-ROMANS")
+    async with db.acquire() as conn:
+        await record(conn, IDS[0], [StoredPlan(f"floorplans/{IDS[0]}/{name}.png", f"https://media/{name}", None, sqft,
+                                               "TOTAL", []) for name, sqft in plans.items()])
+        assert await measured_sizes(conn, [IDS[0]]) == {IDS[0]: 702}
+        assert await measured_livings(conn, [IDS[0]]) == {IDS[0]: 702}
+        assert await measured_grosses(conn, [IDS[0]]) == {IDS[0]: 854}
+    features = await MatchRepository(db).features(IDS[0])
+    assert (features["measured_size"], features["measured_living"], features["measured_gross"]) == (702, 702, 854)
 
 
 async def test_fr414_a_house_s_plan_printed_twice_gives_its_living_area_and_size_with_the_garage(db):

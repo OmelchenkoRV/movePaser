@@ -219,7 +219,9 @@ async def rooms_for(conn: asyncpg.Connection,
 # printed a total and they agree within SIZE_AGREE (one drawing, or one
 # total repeated), or when the largest stands for the whole house: it is
 # the sum of the others, or two plans or more print it and the others
-# print nothing or less; else the agent's size counts. Measured on 26
+# print nothing or less; or when the plans add up as GIRAFFE360 draws a
+# house with a garage or outbuilding apart (_of_house); else the agent's
+# size counts. Measured on 26
 # November 2026: six listings had a floor's area taken for the house's,
 # 344 to 541 sq ft against agents' 721 to 1,279.
 SIZE_AGREE = 0.02
@@ -263,24 +265,51 @@ def _of_largest(f: str, value: str) -> str:
     return f"(array_agg({value} ORDER BY {f}.area_sqft DESC NULLS LAST))[1]"
 
 
-def _per_plan(f: str, value: str) -> str:
+# GIRAFFE360 draws a house with a garage or outbuilding as plans of each
+# floor, of the house (Building 1, the floors' sum), of the garage
+# (Building 2) and of all the buildings, the largest: 368, 334, 702, 152
+# and 854 sq ft on 93596820. At least this many plans: two floors, the
+# house, a part and all.
+HOUSE_AND_PARTS_PLANS = 5
+
+
+def _of_house(f: str, value: str) -> str:
+    """value on the plan of the house, when a listing's plans are drawn
+    so: HOUSE_AND_PARTS_PLANS or more, every one printing a total, and one
+    of them, the house, at least half the largest, with the totals adding
+    up to twice the largest plus the house's within SIZE_AGREE of the
+    largest (the floors add up to the house, the house and the parts to
+    the largest); else NULL."""
+    # count(*) would count the subquery's rows: the plans' test stays outside it.
+    return (f"CASE WHEN {_all_totals(f)} AND count(*) >= {HOUSE_AND_PARTS_PLANS} THEN "
+            f"(SELECT t.v FROM unnest(array_agg({f}.area_sqft), array_agg({value})) AS t(a, v) "
+            f"WHERE t.a < max({f}.area_sqft) AND 2 * t.a >= max({f}.area_sqft) "
+            f"AND abs(sum({f}.area_sqft) - 2 * max({f}.area_sqft) - t.a) <= {SIZE_AGREE} * max({f}.area_sqft) "
+            f"ORDER BY t.a DESC LIMIT 1) END")
+
+
+def _per_plan(f: str, value: str, of_house: Optional[str] = None) -> str:
     """value when the listing's plans give its size: of every plan, when
     their totals agree and so does value; of the plan of the whole house
-    (_whole_house); else NULL."""
+    (_whole_house); or, when the plans draw the house with its parts apart,
+    of_house, by default value on the house's plan (_of_house); else
+    NULL."""
     return (f"CASE WHEN {_all_totals(f)} AND {_totals_agree(f)} THEN "
             f"CASE WHEN count(*) = count({value}) AND max({value}) <= min({value}) * {1 + SIZE_AGREE} "
             f"THEN max({value}) END "
-            f"WHEN {_whole_house(f)} THEN {_of_largest(f, value)} END")
+            f"WHEN {_whole_house(f)} THEN {_of_largest(f, value)} "
+            f"ELSE {of_house or _of_house(f, value)} END")
 
 
 def measured_size_sql(alias: str = "f") -> str:
     """The aggregate that gives a listing's measured size over its rows of
     listing_floorplans (named alias), or NULL: every plan prints a total
     and the totals agree within SIZE_AGREE, or the largest stands for the
-    house (_whole_house)."""
+    house (_whole_house); or the house's plan, when the plans draw it with
+    its parts apart (_of_house)."""
     f = alias
     return (f"CASE WHEN ({_all_totals(f)} AND {_totals_agree(f)}) OR {_whole_house(f)} "
-            f"THEN max({f}.area_sqft) END")
+            f"THEN max({f}.area_sqft) ELSE {_of_house(f, f'{f}.area_sqft')} END")
 
 
 def measured_living_sql(alias: str = "f") -> str:
@@ -300,12 +329,14 @@ def measured_gross_sql(alias: str = "f") -> str:
     Outbuilding = 357 sq ft / Total = 1171 sq ft"), or else its total
     with the garage when it states the total without the garage and
     prints the garage's own area (Alembic 044, "Approximate total area
-    1018 ft² / Garage 152 ft²"), as _per_plan takes it. Agents often
-    quote that figure."""
+    1018 ft² / Garage 152 ft²"), as _per_plan takes it; or the plan of
+    all the buildings, when the plans draw the house with its parts apart
+    (_of_house). Agents often quote that figure."""
     f = alias
     gross = (f"coalesce({f}.area_with_parts_sqft, "
              f"CASE WHEN {f}.area_excludes_garage THEN {f}.area_sqft + {f}.area_garage_sqft END)")
-    return _per_plan(f, gross)
+    all_buildings = f"CASE WHEN {_of_house(f, f'{f}.area_sqft')} IS NOT NULL THEN max({f}.area_sqft) END"
+    return _per_plan(f, gross, all_buildings)
 
 
 async def measured_grosses(conn: asyncpg.Connection, listing_ids: Sequence[str]) -> Dict[str, Optional[int]]:
