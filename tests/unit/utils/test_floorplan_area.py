@@ -101,6 +101,22 @@ def test_a_label_heading_a_breakdown_of_floors_is_no_total():
     assert area_from_text("Total floor area (ground and first floor) 874 sq ft / 81.2 sq m").sqft == 874
 
 
+@pytest.mark.parametrize("text", [
+    # 90970356 as OCR read a small plan: "SQ.FT." as "SOFT", 77.3 sq m without its point.
+    "1ST FLOOR\nAPPROK FLOOR\nAREA 377 SOFT\nAPPROX. FLOOR\nGROUND FLOOR\nAREA 455 SOFT\nTOTAL APPROX\n"
+    "FLOOR AREA 832 SOFT. (773SQ.M.)",
+    "IST FLOOR,\nAREA 37? SOFT.\nGROUND FLOOR:\nAREA 486 SQFT.\nTOTAL APPROX. FLOOR AREA 832 SOFT. (77350.M.)",
+])
+def test_a_small_plan_s_misread_units_and_lost_point(text):
+    area = area_from_text(text)
+    assert (area.sqft, area.source) == (832, TOTAL)
+
+
+def test_a_lost_point_is_only_taken_on_a_whole_number_of_metres():
+    # 102.3 sq m is no misread of 10.23: the pair agrees as printed.
+    assert area_from_text("Total floor area 1,101 sq ft / 102.3 sq m").sqft == 1101
+
+
 # Alembic 044: the garage's own area, when the plan prints one.
 @pytest.mark.parametrize("text, garage", [
     (EDENHAM, 201),
