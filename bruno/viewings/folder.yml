@@ -1,0 +1,24 @@
+info:
+  name: Viewings
+  type: folder
+  seq: 5
+
+request:
+  auth: inherit
+
+docs:
+  content: |-
+    Viewings of a house and their photos (FR-11.9). A house is named by any of its listing IDs.
+
+    404 no house is known for the listing (`no_house`) or no such viewing (`viewing_not_found`);
+    503 photo storage is not configured or its bucket is not private (`storage_unavailable`).
+
+    Photos are uploaded as multipart form data, one or more `files` fields, at most 20 a request
+    and 25 MB each. In Bruno, open the request "Upload photos", choose Body > Multipart Form and add
+    a `files` field of type File for each photo. From a terminal:
+
+        curl -H "Authorization: Bearer $API_TOKEN" -F "files=@IMG_0001.jpg" -F "files=@IMG_0002.jpg" \
+             {{baseUrl}}/viewings/{{viewingId}}/photos
+
+    A file name the viewing holds already is skipped, so sending the same photos again stores nothing.
+  type: text/markdown

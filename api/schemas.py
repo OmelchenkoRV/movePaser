@@ -13,7 +13,7 @@ written "Z"). check_every is the CLI's form ("8h", "2d"). is_auction is
 null until a full scrape has read Rightmove's auction flag for the
 listing (FR-3.8).
 """
-from datetime import datetime
+from datetime import date, datetime
 from typing import List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictFloat, StrictInt, StrictStr
@@ -24,7 +24,8 @@ from scraper.search_urls import HOUSE_TYPES
 # The outcomes of the watchlist commands (db/watchlist_commands.py).
 SuccessOutcome = Literal["added", "reactivated", "updated", "deactivated", "hot_set", "hot_cleared", "interval_set"]
 RefusalOutcome = Literal["not_watched", "limit_reached", "listing_not_found", "listing_removed", "no_agent",
-                         "fetch_failed", "invalid", "area_exists", "area_not_found", "setting_not_found"]
+                         "fetch_failed", "invalid", "area_exists", "area_not_found", "setting_not_found",
+                         "no_house", "viewing_not_found", "storage_unavailable"]
 
 
 # Requests
@@ -195,6 +196,60 @@ class Settings(BaseModel):
 class SettingChanged(BaseModel):
     outcome: Literal["updated", "reset"]
     setting: Setting
+
+
+# Viewings (FR-11.1, FR-11.2, FR-11.9)
+
+class ViewingIn(_Body):
+    listing_id: ListingId = Field(description="Any listing of the house; the viewing was booked through it")
+    viewed_on: date = Field(examples=["2026-12-13"])
+    attendees: Optional[str] = Field(None, max_length=200)
+    impression: Optional[Literal["go_on", "maybe", "no"]] = None
+    notes: Optional[str] = Field(None, max_length=4000)
+
+
+class Viewing(BaseModel):
+    """A viewing of a house (dwelling), with the number of its photos."""
+    id: int
+    dwelling_id: int
+    listing_id: Optional[str] = Field(None, description="The listing it was booked through")
+    viewed_on: date
+    attendees: Optional[str] = None
+    impression: Optional[Literal["go_on", "maybe", "no"]] = None
+    notes: Optional[str] = None
+    photos: int
+    created_at: datetime
+
+
+class Viewings(BaseModel):
+    viewings: List[Viewing] = Field(description="The house's viewings, newest first")
+
+
+class Photo(BaseModel):
+    """A viewing's photo. The file itself is private: no URL is given."""
+    id: int
+    file: str = Field(description="Its file name")
+    taken_at: Optional[datetime] = Field(None, description="From its EXIF data; null when it has none")
+    room_kind: Optional[str] = None
+    caption: Optional[str] = None
+
+
+class Photos(BaseModel):
+    photos: List[Photo] = Field(description="In the order they were taken")
+
+
+class PhotoFailure(BaseModel):
+    file: str
+    detail: str
+
+
+class PhotoUpload(BaseModel):
+    """What an upload did, by file name."""
+    viewing_id: int
+    stored: List[str]
+    skipped: List[str] = Field(description="Names the viewing holds already: nothing is stored twice")
+    failed: List[PhotoFailure] = Field(description="Not stored: not a photo, too large, or storage failed")
+    undated: List[str] = Field(description="Stored without a time: their EXIF data has none")
 
 
 class Message(BaseModel):

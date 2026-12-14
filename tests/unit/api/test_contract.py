@@ -39,6 +39,13 @@ PROMISED = {
     schemas.Setting: {"key", "stored_in", "description", "default", "value", "stored", "problem", "updated_at"},
     schemas.Settings: {"settings"},
     schemas.SettingChanged: {"outcome", "setting"},
+    schemas.Viewing: {"id", "dwelling_id", "listing_id", "viewed_on", "attendees", "impression", "notes", "photos",
+                      "created_at"},
+    schemas.Viewings: {"viewings"},
+    schemas.Photo: {"id", "file", "taken_at", "room_kind", "caption"},
+    schemas.Photos: {"photos"},
+    schemas.PhotoUpload: {"viewing_id", "stored", "skipped", "failed", "undated"},
+    schemas.PhotoFailure: {"file", "detail"},
 }
 
 # Fields that may be null: a client has to handle it.
@@ -48,6 +55,8 @@ NULLABLE = {
     schemas.Changed: {"house", "first_sight"},
     schemas.SearchArea: set(),
     schemas.Setting: {"stored", "problem", "updated_at"},
+    schemas.Viewing: {"listing_id", "attendees", "impression", "notes"},
+    schemas.Photo: {"taken_at", "room_kind", "caption"},
 }
 
 
@@ -70,7 +79,8 @@ def test_the_outcomes_are_the_commands_outcomes():
         NOT_WATCHED, LIMIT_REACHED, commands.LISTING_NOT_FOUND, commands.LISTING_REMOVED,
         commands.NO_AGENT, commands.FETCH_FAILED, "invalid",
         "area_exists", "area_not_found",                     # the search area routes
-        "setting_not_found"}                                 # the settings routes
+        "setting_not_found",                                 # the settings routes
+        "no_house", "viewing_not_found", "storage_unavailable"}  # the viewing routes
 
 
 def _answers():
@@ -112,6 +122,12 @@ DECLARED = {
     "PUT /api/settings/{key}": {"200": "SettingChanged", "404": "Refused", "422": REFUSED_OR_MALFORMED, **GUARDED},
     "DELETE /api/settings/{key}": {"200": "SettingChanged", "404": "Refused", "422": REFUSED_OR_MALFORMED,
                                    **GUARDED},
+    "POST /api/viewings": {"201": "Viewing", "404": "Refused", "422": "Malformed", **GUARDED},
+    "GET /api/viewings": {"200": "Viewings", "404": "Refused", "422": "Malformed", **GUARDED},
+    "POST /api/viewings/{viewing_id}/photos": {"201": "PhotoUpload", "200": "PhotoUpload", "404": "Refused",
+                                               "422": REFUSED_OR_MALFORMED, **GUARDED,
+                                               "503": "Message|Refused"},
+    "GET /api/viewings/{viewing_id}/photos": {"200": "Photos", "404": "Refused", "422": "Malformed", **GUARDED},
 }
 
 

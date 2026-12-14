@@ -182,7 +182,7 @@ Relist, duplicate listing and possible match are derived from the dwelling and s
 
 **Verdicts.** A verdict belongs to the house, not to one listing (`dwelling_verdicts`, Alembic `023`), and every listing of the house shows it through `v_listing_verdicts`, including a relist once it is matched to the house. The only verdict is REJECT: the daily email leaves the house's listings out, and a new listing that is only a possible match to a rejected house is still shown, with a note naming the rejected listing. A merge keeps the surviving house's verdict, or takes the other's when it has none; a rejected match leaves the verdict with the listing it was given on.
 
-**Viewings and findings.** A viewing belongs to the house too (`viewings`, `viewing_photos`, `findings` and `finding_photos`, Alembic `046`, `db/repositories/viewings.py`): the listing it was booked through, the date, who went, a first impression (go_on, maybe or no) and notes; the photos taken on it, each stored once under `viewings/<dwelling_id>/<viewing_id>/<file name>` and private; and the findings on the house, each with its room, category (damp, cracks, roof, heating, electrics, plumbing, windows, asbestos, garden_fences, trees, layout or other), severity (cosmetic, moderate, serious or deal_breaker), fix, cost as a low and a high figure, the specialist who must look first, whether it is optional, its status (open, confirmed, dismissed or fixed) and the photos that show it. Every listing of the house shows them. A merge moves the other house's viewings and findings to the one that stays; a rejected match sends a viewing, with its findings, back with the listing it was booked through.
+**Viewings and findings.** A viewing belongs to the house too (`viewings`, `viewing_photos`, `findings` and `finding_photos`, Alembic `046`, `db/repositories/viewings.py`): the listing it was booked through, the date, who went, a first impression (go_on, maybe or no) and notes; the photos taken on it, uploaded through the API or from a folder by `utils/viewing_photos.py` to the private bucket `viewing-photos` under `viewings/<dwelling_id>/<viewing_id>/<file name>` with the time each was taken from its EXIF data (a time without an offset is UK time; HEIC times need `pillow-heif`), a file name the viewing holds already skipped, and private: never in an email, a push, an issue or a link; and the findings on the house, each with its room, category (damp, cracks, roof, heating, electrics, plumbing, windows, asbestos, garden_fences, trees, layout or other), severity (cosmetic, moderate, serious or deal_breaker), fix, cost as a low and a high figure, the specialist who must look first, whether it is optional, its status (open, confirmed, dismissed or fixed) and the photos that show it. Every listing of the house shows them. A merge moves the other house's viewings and findings to the one that stays; a rejected match sends a viewing, with its findings, back with the listing it was booked through.
 
 The analytics views `latest_properties_with_full_location` and `properties_summary_market` return one row per house, from its representative listing in `v_dwelling_latest`: a house advertised by two agents, or relisted, counts once, and is off the market only when all its listings are. They end with `dwelling_id`, `live_listings`, `first_added_on` (the earliest `added_on` across the house's listings) and `verdict`. The two view files live outside Alembic, so after a change they are re-applied by hand, each in one transaction: `psql -1 -v ON_ERROR_STOP=1 -f db/create_properties_view.sql`, then the same for `db/create_context_views.sql`.
 
@@ -433,9 +433,27 @@ The tunables are settings, changed without a deploy. The ones no single task own
 
 A change applies at the next run, with no restart: the scrape reads the settings when it connects, each image task when it matches photos, each push step and each email when they start, and the scheduler copies the schedule's payload into each check it enqueues (a check already queued keeps its payload). Every change is logged as `Setting updated` or `Setting reset` with the value before and after.
 
+Viewings and their photos (FR-11.9, `api/viewings.py`) go through the same repository as the rest of phase 10:
+
+| Route | Body | Does |
+|---|---|---|
+| `POST /api/viewings` | `{"listing_id": "123456789", "viewed_on": "2026-12-13"}` (+ `attendees`, `impression`, `notes`) | record a viewing of the house (201), 404 `no_house` when no house is known for the listing |
+| `GET /api/viewings?listing_id=` | | the house's viewings, newest first, each with its number of photos |
+| `POST /api/viewings/{viewing_id}/photos` | multipart: one or more `files` | upload photos (201 when one was stored, else 200): stored, skipped, failed and undated, by file name |
+| `GET /api/viewings/{viewing_id}/photos` | | the viewing's photos, in the order they were taken, with their times |
+
+Upload the photos straight from a phone or a PC, up to 20 a request and 25 MB each; Caddy lets requests to `/api/viewings/*` run to 200 MB, where every other route stays at 64 KB:
+
+```bash
+curl -H "Authorization: Bearer $API_TOKEN" -F "files=@IMG_0001.jpg" -F "files=@IMG_0002.jpg" \
+     https://<domain>/api/viewings/7/photos
+```
+
+A file name the viewing holds already is skipped, so sending a folder again stores nothing. The photos go to their own bucket, `viewing-photos` (`MINIO_VIEWING_BUCKET`), which the API creates on the first upload with no access policy, and refuses to use (503 `storage_unavailable`) if it has one: the listing photos' bucket allows anonymous reads, and viewing photos must not. No answer carries a URL or a photo, so the API container needs MinIO's credentials (`docker-compose.prod.yml`) and FastAPI reads uploads with `python-multipart`.
+
 Every answer is built from a declared model (`api/schemas.py`), so FastAPI checks it before it is sent and `/api/docs` shows each route's answers with their fields. Times are London time with their offset (a zero offset is written `Z`), and a listing's `is_auction` is `null` until it has been read. A field can be added without a new API version; renaming or removing one breaks clients, and `tests/unit/api/test_contract.py` fails when that happens.
 
-Every route is also in a [Bruno](https://www.usebruno.com) collection in `bruno/`. Open the folder in Bruno, copy `bruno/.env.sample` to `bruno/.env` (git ignores it) and fill in the base URL and the token, then choose the Production environment and set `listingId` there. The settings requests use `settingKey`, `photo.white_canvas_share` unless you set another. The requests inherit the token from the collection; Health sends none.
+Every route is also in a [Bruno](https://www.usebruno.com) collection in `bruno/`. Open the folder in Bruno, copy `bruno/.env.sample` to `bruno/.env` (git ignores it) and fill in the base URL and the token, then choose the Production environment and set `listingId` there. The settings requests use `settingKey`, `photo.white_canvas_share` unless you set another, and the photo requests `viewingId`; Bruno sends an upload's files from Body > Multipart Form. The requests inherit the token from the collection; Health sends none.
 
 `API_DOCS=true` in the container's environment serves the OpenAPI schema and docs at `/api/docs`; they are off by default, because they need no token. An ntfy topic named `api` would be hidden behind the API, so the topic must have another name.
 

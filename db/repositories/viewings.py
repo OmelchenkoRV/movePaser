@@ -6,7 +6,7 @@ listings, so a listing matched to the house later shows them too.
 - viewings: a viewing of a dwelling, with the listing it was booked
   through, the date, who went, a first impression and notes (FR-11.1).
 - viewing_photos: the rows of the photos taken on a viewing; a key is
-  stored once, so uploading a folder again adds nothing (FR-11.2). The
+  stored once (FR-11.2). utils/viewing_photos.py uploads them. The
   photos are private: never in an email, a push, an issue or a link.
 - findings: what was seen, its room, category, severity, fix, cost as a
   low and a high figure, the specialist who must look first, whether it
@@ -20,11 +20,12 @@ booked through, and its findings with it; findings of no viewing stay
 under.
 """
 from datetime import date, datetime
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 import asyncpg
 
 from utils.floorplan_rooms import KINDS as ROOM_KINDS
+from utils.viewing_photos import photo_key  # noqa: F401  (where a photo is stored; upload_photos stores it)
 
 IMPRESSIONS = ("go_on", "maybe", "no")
 # FR-11.3; 'other' takes the rest.
@@ -80,11 +81,6 @@ class NoHouse(LookupError):
     """A listing with no dwelling, or none known."""
 
 
-def photo_key(dwelling_id: int, viewing_id: int, file_name: str) -> str:
-    """Where a viewing's photo is stored in MinIO (FR-11.2)."""
-    return f"viewings/{dwelling_id}/{viewing_id}/{file_name}"
-
-
 def _one_of(name: str, value: Optional[str], allowed: Sequence[str]) -> None:
     if value is not None and value not in allowed:
         raise ValueError(f"Unknown {name} {value!r}: one of {', '.join(allowed)}")
@@ -134,6 +130,12 @@ class ViewingRepository:
                    VALUES ($1, $2, $3, $4, $5, $6) RETURNING *""",
                 dwelling_id, listing_id, viewed_on, attendees, impression, notes))
 
+    async def viewing(self, viewing_id: int) -> Optional[Dict]:
+        """A viewing by its id, or None."""
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM viewings WHERE id = $1", viewing_id)
+        return dict(row) if row else None
+
     async def viewings(self, listing_id: str) -> List[Dict]:
         """The viewings of the house of listing_id, newest first, each with
         its number of photos."""
@@ -157,6 +159,12 @@ class ViewingRepository:
                    VALUES ($1, $2, $3, $4, $5)
                    ON CONFLICT (image_key) DO NOTHING RETURNING id""",
                 viewing_id, image_key, taken_at, room_kind, caption)
+
+    async def photo_keys(self, viewing_id: int) -> Set[str]:
+        """The keys of a viewing's photos."""
+        async with self.pool.acquire() as conn:
+            return {r["image_key"] for r in await conn.fetch(
+                "SELECT image_key FROM viewing_photos WHERE viewing_id = $1", viewing_id)}
 
     async def photos(self, viewing_id: int) -> List[Dict]:
         """A viewing's photos, in the order they were taken."""

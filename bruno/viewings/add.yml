@@ -1,0 +1,31 @@
+info:
+  name: Add a viewing
+  type: http
+  seq: 1
+
+http:
+  method: POST
+  url: "{{baseUrl}}/viewings"
+  body:
+    type: json
+    data: |-
+      {
+        "listing_id": "{{listingId}}",
+        "viewed_on": "2026-12-13",
+        "impression": "maybe",
+        "notes": "first impressions"
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: |-
+  Record a viewing of the house of `listing_id`, booked through it: 201 with the viewing and its `id`,
+  which the photo requests take as `viewingId`.
+
+  `attendees`, `impression` (go_on, maybe or no) and `notes` are optional.

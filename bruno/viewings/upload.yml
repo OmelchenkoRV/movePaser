@@ -1,0 +1,23 @@
+info:
+  name: Upload photos
+  type: http
+  seq: 3
+
+http:
+  method: POST
+  url: "{{baseUrl}}/viewings/{{viewingId}}/photos"
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: |-
+  Upload photos of viewing `viewingId`: choose Body > Multipart Form and add a `files` field of type
+  File for each photo (JPEG, PNG, WebP or HEIC; at most 20, 25 MB each).
+
+  201 when a photo was stored, 200 when none was; the answer lists the files stored, those skipped
+  because the viewing holds them already, those that failed, and those stored without a time.

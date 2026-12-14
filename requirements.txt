@@ -22,5 +22,6 @@ onnxruntime==1.32.0
 # Management API (phase 9, FR-10.1): one more process from this image,
 # run by run_api.py in its own container.
 fastapi==0.115.6
+python-multipart==0.0.20  # the API's photo uploads (FastAPI's File)
 uvicorn==0.32.1
 pydantic==2.10.4

@@ -6,3 +6,5 @@ variables:
     value: "{{process.env.LOCAL_API_TOKEN}}"
   - name: listingId
     value: "123456789"
+  - name: viewingId
+    value: "1"
