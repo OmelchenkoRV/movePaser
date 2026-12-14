@@ -143,13 +143,16 @@ def preferred_size(measured: Any, size: Any, bedrooms: Any) -> Optional[int]:
     return trusted_size(measured, bedrooms) or trusted_size(size, bedrooms)
 
 
-def listing_sizes(measured: Any, living: Any, size: Any, bedrooms: Any) -> List[int]:
+def listing_sizes(measured: Any, living: Any, size: Any, bedrooms: Any, gross: Any = None) -> List[int]:
     """FR-4.14: the figures a listing's size may be, each when plausible.
-    With a size from its floorplans (FR-7.19): the printed total and the
-    living area, the total less the garage and porch (Alembic 043), since
-    plans count those in their total and agents' sizes often do not. Else
-    the agent's size. Empty when none is known."""
-    plan = [s for s in (trusted_size(measured, bedrooms), trusted_size(living, bedrooms)) if s]
+    With a size from its floorplans (FR-7.19): the printed total, the
+    living area, the total less the garage and porch (Alembic 043), and
+    the total with the garage when the plan prints it apart (gross), since
+    some plans count the garage in their total and others leave it out, and
+    agents' sizes go either way. Else the agent's size. Empty when none is
+    known."""
+    plan = [s for s in (trusted_size(measured, bedrooms), trusted_size(living, bedrooms),
+                        trusted_size(gross, bedrooms)) if s]
     if plan:
         return sorted(set(plan))
     agent = trusted_size(size, bedrooms)

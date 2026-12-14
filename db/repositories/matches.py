@@ -16,8 +16,9 @@ The features the matcher compares come from each listing's latest
 snapshot: bedrooms, property type, coordinates, size, and the street
 text and postcode of its address; and from its floorplans the floor area
 they print, when every plan prints one and they agree (measured_size,
-FR-7.19, db/repositories/floorplans.py), and the living area they give,
-the total less the garage and porch (measured_living, Alembic 043).
+FR-7.19, db/repositories/floorplans.py), the living area they give,
+the total less the garage and porch (measured_living, Alembic 043), and
+the total with the garage when they print it apart (measured_gross).
 """
 import logging
 from decimal import Decimal
@@ -25,7 +26,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import asyncpg
 
-from db.repositories.floorplans import measured_living_sql, measured_size_sql, overlay_text
+from db.repositories.floorplans import measured_gross_sql, measured_living_sql, measured_size_sql, overlay_text
 from db.repositories.photos import share_text
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,8 @@ _FEATURES_SQL = """
              WHERE f.listing_id = l.listing_id) AS measured_size,
            (SELECT """ + measured_living_sql() + """ FROM listing_floorplans f
              WHERE f.listing_id = l.listing_id) AS measured_living,
+           (SELECT """ + measured_gross_sql() + """ FROM listing_floorplans f
+             WHERE f.listing_id = l.listing_id) AS measured_gross,
            v.address_id,
            v.created_at            AS latest_at,
            a.building,

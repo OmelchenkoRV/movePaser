@@ -238,6 +238,34 @@ def measured_living_sql(alias: str = "f") -> str:
             f"THEN max({f}.living_area_sqft) END")
 
 
+def measured_gross_sql(alias: str = "f") -> str:
+    """The aggregate that gives a listing's measured size with its garage
+    over its rows of listing_floorplans, or NULL: when its plans give its
+    size (measured_size_sql) and every one states its total without the
+    garage and prints the garage's own area (Alembic 044), the totals with
+    the garage agreeing within SIZE_AGREE too. Agents often quote that
+    figure ("Approximate Area = 935 sq ft / Garage = 268 sq ft / Total =
+    1203 sq ft")."""
+    f = alias
+    gross = f"({f}.area_sqft + {f}.area_garage_sqft)"
+    return (f"CASE WHEN count(*) = count(*) FILTER (WHERE {f}.area_source = 'TOTAL' AND {f}.area_excludes_garage "
+            f"AND {f}.area_garage_sqft IS NOT NULL) "
+            f"AND max({f}.area_sqft) <= min({f}.area_sqft) * {1 + SIZE_AGREE} "
+            f"AND max({gross}) <= min({gross}) * {1 + SIZE_AGREE} "
+            f"THEN max({gross}) END")
+
+
+async def measured_grosses(conn: asyncpg.Connection, listing_ids: Sequence[str]) -> Dict[str, Optional[int]]:
+    """{listing_id: the size with its garage its plans give, or None} for
+    the listings with a stored plan (measured_gross_sql)."""
+    rows = await conn.fetch(
+        f"""SELECT f.listing_id, {measured_gross_sql()} AS gross FROM listing_floorplans f
+            WHERE f.listing_id = ANY($1::text[]) GROUP BY f.listing_id""",
+        list(listing_ids),
+    )
+    return {r["listing_id"]: r["gross"] for r in rows}
+
+
 async def measured_livings(conn: asyncpg.Connection, listing_ids: Sequence[str]) -> Dict[str, Optional[int]]:
     """{listing_id: the living area its plans give, or None} for the
     listings with a stored plan (measured_living_sql)."""
