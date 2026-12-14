@@ -65,18 +65,20 @@ async def new_urls(conn: asyncpg.Connection, listing_id: str, urls: Sequence[str
 async def record(conn: asyncpg.Connection, listing_id: str, rows: Sequence[Sequence]) -> int:
     """Store plans: StoredPlan rows, or tuples in its order (image_key,
     source_url, walls, area_sqft, area_source, rooms, area_excludes_garage,
-    area_garage_sqft) that may stop after any field from walls on. A key
-    stored before keeps its row. Returns the rows added."""
+    area_garage_sqft, area_with_parts_sqft) that may stop after any field
+    from walls on. A key stored before keeps its row. Returns the rows
+    added."""
     added = 0
     for row in rows:
         plan = StoredPlan(*row)
         result = await conn.execute(
             """INSERT INTO listing_floorplans (listing_id, image_key, source_url, walls, area_sqft, area_source,
-                                               rooms, area_excludes_garage, area_garage_sqft)
-               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)
+                                               rooms, area_excludes_garage, area_garage_sqft, area_with_parts_sqft)
+               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10)
                ON CONFLICT (listing_id, image_key) DO NOTHING""",
             listing_id, plan.image_key, plan.source_url, plan.walls, plan.area_sqft, plan.area_source,
             None if plan.rooms is None else json.dumps(plan.rooms), plan.area_excludes_garage, plan.area_garage_sqft,
+            plan.area_with_parts_sqft,
         )
         added += result.endswith(" 1")
     return added
@@ -138,15 +140,18 @@ async def to_read(conn: asyncpg.Connection, everything: bool = False,
 
 async def set_area(conn: asyncpg.Connection, listing_id: str, image_key: str,
                    area_sqft: Optional[int], area_source: Optional[str],
-                   excludes_garage: Optional[bool] = None, garage_sqft: Optional[int] = None) -> None:
-    """Store a plan's floor area, whether it leaves the garage out and the
-    garage's own area (both None with no area)."""
+                   excludes_garage: Optional[bool] = None, garage_sqft: Optional[int] = None,
+                   with_parts_sqft: Optional[int] = None) -> None:
+    """Store a plan's floor area, whether it leaves the garage out, the
+    garage's own area and the total with the parts printed apart (all None
+    with no area)."""
+    known = area_sqft is not None
     await conn.execute(
         """UPDATE listing_floorplans SET area_sqft = $3, area_source = $4, area_excludes_garage = $5,
-                                         area_garage_sqft = $6
+                                         area_garage_sqft = $6, area_with_parts_sqft = $7
            WHERE listing_id = $1 AND image_key = $2""",
-        listing_id, image_key, area_sqft, area_source, None if area_sqft is None else excludes_garage,
-        None if area_sqft is None else garage_sqft,
+        listing_id, image_key, area_sqft, area_source, excludes_garage if known else None,
+        garage_sqft if known else None, with_parts_sqft if known else None,
     )
 
 
@@ -212,9 +217,11 @@ async def rooms_for(conn: asyncpg.Connection,
 # own "Approximate total area", so the largest total of a listing can be
 # one floor. A listing's plans give a size only when every one of them
 # printed a total and they agree within SIZE_AGREE (one drawing, or one
-# total repeated); else the agent's size counts. Measured on 26 November
-# 2026: six listings had a floor's area taken for the house's, 344 to 541
-# sq ft against agents' 721 to 1,279.
+# total repeated), or when the largest stands for the whole house: it is
+# the sum of the others, or two plans or more print it and the others
+# print nothing or less; else the agent's size counts. Measured on 26
+# November 2026: six listings had a floor's area taken for the house's,
+# 344 to 541 sq ft against agents' 721 to 1,279.
 SIZE_AGREE = 0.02
 
 
@@ -235,18 +242,44 @@ def _largest_sums_the_rest(f: str) -> str:
             f"<= {SIZE_AGREE} * max({f}.area_sqft)")
 
 
+def _largest_repeated(f: str) -> str:
+    """The plan of the whole house printed twice or more, with plans that
+    print no area or a smaller total besides (a floor, an outbuilding): the
+    largest total on two plans or more within SIZE_AGREE, and no plan's
+    figure a sum of its rooms."""
+    return (f"count(*) FILTER (WHERE {f}.area_source = 'ROOMS') = 0 AND count({f}.area_sqft) >= 2 "
+            f"AND (array_agg({f}.area_sqft ORDER BY {f}.area_sqft DESC NULLS LAST))[2] * {1 + SIZE_AGREE} "
+            f">= max({f}.area_sqft)")
+
+
+def _whole_house(f: str) -> str:
+    """The largest plan stands for the house (_largest_sums_the_rest,
+    _largest_repeated)."""
+    return f"(({_all_totals(f)} AND {_largest_sums_the_rest(f)}) OR {_largest_repeated(f)})"
+
+
 def _of_largest(f: str, value: str) -> str:
     """value on the plan with the largest total."""
-    return f"(array_agg({value} ORDER BY {f}.area_sqft DESC))[1]"
+    return f"(array_agg({value} ORDER BY {f}.area_sqft DESC NULLS LAST))[1]"
+
+
+def _per_plan(f: str, value: str) -> str:
+    """value when the listing's plans give its size: of every plan, when
+    their totals agree and so does value; of the plan of the whole house
+    (_whole_house); else NULL."""
+    return (f"CASE WHEN {_all_totals(f)} AND {_totals_agree(f)} THEN "
+            f"CASE WHEN count(*) = count({value}) AND max({value}) <= min({value}) * {1 + SIZE_AGREE} "
+            f"THEN max({value}) END "
+            f"WHEN {_whole_house(f)} THEN {_of_largest(f, value)} END")
 
 
 def measured_size_sql(alias: str = "f") -> str:
     """The aggregate that gives a listing's measured size over its rows of
-    listing_floorplans (named alias), or NULL: every plan prints a total,
-    and the totals agree within SIZE_AGREE, or the largest is the sum of
-    the others (_largest_sums_the_rest)."""
+    listing_floorplans (named alias), or NULL: every plan prints a total
+    and the totals agree within SIZE_AGREE, or the largest stands for the
+    house (_whole_house)."""
     f = alias
-    return (f"CASE WHEN {_all_totals(f)} AND ({_totals_agree(f)} OR {_largest_sums_the_rest(f)}) "
+    return (f"CASE WHEN ({_all_totals(f)} AND {_totals_agree(f)}) OR {_whole_house(f)} "
             f"THEN max({f}.area_sqft) END")
 
 
@@ -256,32 +289,23 @@ def measured_living_sql(alias: str = "f") -> str:
     (measured_size_sql), the living area (Alembic 043) of every plan,
     agreeing within SIZE_AGREE, or of the plan of the whole house."""
     f = alias
-    return (f"CASE WHEN {_all_totals(f)} AND {_totals_agree(f)} "
-            f"AND count(*) = count({f}.living_area_sqft) "
-            f"AND max({f}.living_area_sqft) <= min({f}.living_area_sqft) * {1 + SIZE_AGREE} "
-            f"THEN max({f}.living_area_sqft) "
-            f"WHEN {_all_totals(f)} AND {_largest_sums_the_rest(f)} "
-            f"THEN {_of_largest(f, f'{f}.living_area_sqft')} END")
+    return _per_plan(f, f"{f}.living_area_sqft")
 
 
 def measured_gross_sql(alias: str = "f") -> str:
-    """The aggregate that gives a listing's measured size with its garage
-    over its rows of listing_floorplans, or NULL: when its plans give its
-    size (measured_size_sql) and every one states its total without the
-    garage and prints the garage's own area (Alembic 044), the totals with
-    the garage agreeing within SIZE_AGREE too. Agents often quote that
-    figure ("Approximate Area = 935 sq ft / Garage = 268 sq ft / Total =
-    1203 sq ft")."""
+    """The aggregate that gives a listing's measured size with the parts
+    its plans print apart over its rows of listing_floorplans, or NULL:
+    when its plans give its size (measured_size_sql), each plan's total
+    with those parts (Alembic 045, "Approximate Area = 814 sq ft /
+    Outbuilding = 357 sq ft / Total = 1171 sq ft"), or else its total
+    with the garage when it states the total without the garage and
+    prints the garage's own area (Alembic 044, "Approximate total area
+    1018 ft² / Garage 152 ft²"), as _per_plan takes it. Agents often
+    quote that figure."""
     f = alias
-    gross = f"({f}.area_sqft + {f}.area_garage_sqft)"
-    apart = f"CASE WHEN {f}.area_excludes_garage THEN {gross} END"
-    return (f"CASE WHEN count(*) = count(*) FILTER (WHERE {f}.area_source = 'TOTAL' AND {f}.area_excludes_garage "
-            f"AND {f}.area_garage_sqft IS NOT NULL) "
-            f"AND {_totals_agree(f)} "
-            f"AND max({gross}) <= min({gross}) * {1 + SIZE_AGREE} "
-            f"THEN max({gross}) "
-            f"WHEN {_all_totals(f)} AND {_largest_sums_the_rest(f)} "
-            f"THEN {_of_largest(f, apart)} END")
+    gross = (f"coalesce({f}.area_with_parts_sqft, "
+             f"CASE WHEN {f}.area_excludes_garage THEN {f}.area_sqft + {f}.area_garage_sqft END)")
+    return _per_plan(f, gross)
 
 
 async def measured_grosses(conn: asyncpg.Connection, listing_ids: Sequence[str]) -> Dict[str, Optional[int]]:

@@ -26,6 +26,13 @@ FLOOR AREA 347 SQ FT") and prints no total gives the floors' sum. A bare
 "total" printed after its figures ("approx. 97 m² (1045 sq ft) total")
 takes those, when nothing after it on its line is a figure.
 
+Some plans print the house's area, then the parts it leaves out
+(outbuildings, space of limited headroom, a garage), then a bare "Total"
+with them ("Approximate Area = 814 sq ft / Outbuilding = 357 sq ft /
+Total = 1171 sq ft"). The house's area is its total; the larger total is
+kept besides (total_with_parts, Alembic 045), since agents often quote
+it.
+
 Most plans count everything they draw in the total, an integral garage
 and a porch too. Some state the total without the garage: they print the
 garage's own area after it ("Approximate total area 1,018 ft² ... Garage
@@ -208,6 +215,7 @@ class FloorArea:
     rooms: int = 0                          # rooms summed, for ROOMS
     excludes_garage: bool = False           # the figure leaves the plan's garage out (a sum of rooms always does)
     garage_sqft: Optional[int] = None       # the garage's own area, when the plan prints one
+    with_parts_sqft: Optional[int] = None   # the total with the parts the plan prints apart (total_with_parts)
     problem: Optional[str] = None           # why there is no figure
     text: str = field(default="", repr=False)   # what OCR read
 
@@ -377,12 +385,33 @@ def rooms_area(text: str) -> Tuple[Optional[int], int]:
     return round(total), len(rooms)
 
 
+# A total with its parts at most this many times the area it adds them to.
+WITH_PARTS_MAX = 2.0
+
+
+def total_with_parts(text: str, sqft: int) -> Optional[int]:
+    """The total a plan prints with the parts it leaves out of the area
+    it gives first, "Approximate Area = 814 sq ft / Outbuilding = 357 sq
+    ft / Total = 1171 sq ft", as RICS IPMS 2 plans do for outbuildings,
+    space of limited headroom and a garage: a bare "Total" read in both
+    units, larger than sqft and at most WITH_PARTS_MAX times it; else None.
+    Agents often quote that total."""
+    for match in LABELS[-1].finditer(text):
+        window = text[match.end():match.end() + AFTER_LABEL]
+        if heads_a_breakdown(window):
+            continue
+        value, _, confirmed = _total_in(_without_qualifiers(window))
+        if confirmed and sqft * (1 + PAIR_AGREE) < value <= sqft * WITH_PARTS_MAX:
+            return round(value)
+    return None
+
+
 def area_from_text(text: str) -> FloorArea:
     """The floor area a plan's OCR text gives (see the module docstring)."""
     sqft, problem, confirmed, apart = total_area(text)
     if sqft is not None:
         return FloorArea(sqft, TOTAL, confirmed=confirmed, excludes_garage=apart, garage_sqft=garage_area(text),
-                         text=text)
+                         with_parts_sqft=total_with_parts(text, sqft), text=text)
     rooms_sqft, rooms = rooms_area(text)
     if rooms_sqft is not None:
         return FloorArea(rooms_sqft, ROOMS, rooms=rooms, excludes_garage=True, text=text)
