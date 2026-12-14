@@ -19,8 +19,8 @@ from PIL import Image
 import manage_photos as cli
 import workers.task_queue as task_queue
 from db.repositories.floorplans import (
-    areas_for, measured_livings, measured_sizes, record, rooms_for, rooms_to_read, set_area, set_rooms, stored_urls,
-    to_backfill, to_map, to_read, walls_for,
+    areas_for, measured_grosses, measured_livings, measured_sizes, record, rooms_for, rooms_to_read, set_area,
+    set_rooms, stored_urls, to_backfill, to_map, to_read, walls_for,
 )
 from db.repositories.matches import MatchRepository
 from tests.fixtures.floorplans import HOUSE_B, ROOMS_SQFT, encoded, plan, printed_plan
@@ -266,7 +266,8 @@ async def test_floorplan_areas_reads_the_plans_without_one(db, monkeypatch, caps
             "1 could not be read.") in out
     assert ("Listings with a printed total: 2. Their plans give the size of 1, every plan printing one total; "
             "1 give none") in out
-    assert ("Of the 1, with an agent's size too: 1, of which 0 within 5% (0 by the living area only) and 1 further apart; "
+    assert ("Of the 1, with an agent's size too: 1, of which 0 within 5% (0 by the living area or the garage only) and "
+            "1 further apart; "
             "0 with no agent's size") in out
     assert f"  {IDS[0]}: plan 874 sq ft, agent 1,020 sq ft (14% apart)" in out
     assert f"  {IDS[5]}: no size from its plans: 541 sq ft printed; 385 sq ft printed" in out
@@ -350,7 +351,23 @@ async def test_fr414_a_listing_s_plans_give_its_living_area_too(db, capsys):
     assert (features["measured_size"], features["measured_living"], features["size"]) == (1181, 912, 893)
 
     await cli._totals_against_agents(db, [IDS[0]])
-    assert "of which 1 within 5% (1 by the living area only) and 0 further apart" in capsys.readouterr().out
+    assert "of which 1 within 5% (1 by the living area or the garage only) and 0 further apart" in capsys.readouterr().out
+
+
+async def test_fr414_a_plan_printing_its_garage_apart_gives_its_size_with_the_garage_too(db, capsys):
+    # "Approximate Area = 935 sq ft / Garage = 268 sq ft / Total = 1203 sq ft"; the agent quotes 1,203.
+    await _scraped(db, IDS[0], "ITEST-M-ROMANS", size=1203)
+    async with db.acquire() as conn:
+        await record(conn, IDS[0], [StoredPlan(f"floorplans/{IDS[0]}/a.png", "https://media/1", None, 935, "TOTAL",
+                                               [], True, 268)])
+        await record(conn, IDS[1], [StoredPlan(f"floorplans/{IDS[1]}/b.png", "https://media/2", None, 1181, "TOTAL",
+                                               [], False, 201)])
+        assert await measured_grosses(conn, IDS[:2]) == {IDS[0]: 1203, IDS[1]: None}   # counted in the total already
+    features = await MatchRepository(db).features(IDS[0])
+    assert (features["measured_size"], features["measured_living"], features["measured_gross"]) == (935, 935, 1203)
+
+    await cli._totals_against_agents(db, [IDS[0]])
+    assert "of which 1 within 5% (1 by the living area or the garage only)" in capsys.readouterr().out
 
 
 async def test_compare_shows_each_listing_s_floor_area(db, capsys):

@@ -660,10 +660,11 @@ async def _totals_against_agents(pool, listing_ids: Sequence[str]) -> None:
     """How the sizes the plans give compare with the agents' (FR-4.14),
     the widest gaps first; and the listings whose plans print totals that
     give no size, with each plan's figure."""
-    from db.repositories.floorplans import area_text, areas_for, measured_livings, measured_sizes
+    from db.repositories.floorplans import area_text, areas_for, measured_grosses, measured_livings, measured_sizes
     async with pool.acquire() as conn:
         measured = await measured_sizes(conn, listing_ids)
         living = await measured_livings(conn, listing_ids)
+        gross = await measured_grosses(conn, listing_ids)
         rows = await conn.fetch("SELECT listing_id, size FROM v_listing_latest WHERE listing_id = ANY($1::text[])",
                                 list(listing_ids))
         unused = sorted(x for x in listing_ids if measured.get(x) is None)
@@ -674,10 +675,13 @@ async def _totals_against_agents(pool, listing_ids: Sequence[str]) -> None:
     def gap(size: int, agent: int) -> float:
         return abs(size - agent) / max(size, agent)
 
-    # The total or the living area, whichever is nearer the agent's size:
-    # plans count a garage and a porch, agents' sizes often do not (Alembic 043).
-    gaps = sorted(((min(gap(v, agents[x]), gap(living[x], agents[x]) if living.get(x) else 1.0),
-                    x, v, living.get(x), agents[x])
+    # The total, the living area or the total with the garage, whichever is
+    # nearest the agent's size: plans count a garage and a porch or leave the
+    # garage out, and agents' sizes go either way (Alembic 043, 044).
+    def nearest(x: str, v: int) -> float:
+        return min(gap(s, agents[x]) for s in (v, living.get(x), gross.get(x)) if s)
+
+    gaps = sorted(((nearest(x, v), x, v, living.get(x), agents[x])
                    for x, v in used.items() if agents.get(x)), reverse=True)
     close = sum(1 for g in gaps if g[0] <= SIZES_AGREE)
     by_living = sum(1 for g, x, v, _, agent in gaps if g <= SIZES_AGREE < gap(v, agent))
@@ -685,7 +689,8 @@ async def _totals_against_agents(pool, listing_ids: Sequence[str]) -> None:
           f"printing one total; {len(unused)} give none, their plans printing different totals, one a floor each, "
           f"or one printing none.")
     print(f"Of the {len(used)}, with an agent's size too: {len(gaps)}, of which {close} within {SIZES_AGREE:.0%} "
-          f"({by_living} by the living area only) and {len(gaps) - close} further apart; {len(used) - len(gaps)} "
+          f"({by_living} by the living area or the garage only) and {len(gaps) - close} further apart; "
+          f"{len(used) - len(gaps)} "
           f"with no agent's size, which the plan now gives.")
     for nearest, listing_id, size, lived, agent in gaps[:SIZES_SHOWN]:
         if nearest <= SIZES_AGREE:

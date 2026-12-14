@@ -113,9 +113,12 @@ def location_match(a: Dict[str, Any], b: Dict[str, Any],
         if abs(lon_a - lon_b) >= Decimal(str(longitude_tolerance)):
             return False
     # FR-4.14: only sizes plausible for the bedrooms count, the floorplan's
-    # printed area, or its living area, before the agent's figure (FR-7.19).
-    sizes_a = listing_sizes(a.get("measured_size"), a.get("measured_living"), a.get("size"), a.get("bedrooms"))
-    sizes_b = listing_sizes(b.get("measured_size"), b.get("measured_living"), b.get("size"), b.get("bedrooms"))
+    # printed area, its living area or its area with the garage, before the
+    # agent's figure (FR-7.19).
+    sizes_a = listing_sizes(a.get("measured_size"), a.get("measured_living"), a.get("size"), a.get("bedrooms"),
+                            a.get("measured_gross"))
+    sizes_b = listing_sizes(b.get("measured_size"), b.get("measured_living"), b.get("size"), b.get("bedrooms"),
+                            b.get("measured_gross"))
     return sizes_agree(sizes_a, sizes_b, SIZE_TOLERANCE)
 
 

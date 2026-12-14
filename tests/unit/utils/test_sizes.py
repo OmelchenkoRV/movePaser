@@ -144,6 +144,9 @@ class TestListingSizes:
     def test_the_plan_s_figures_come_first(self, measured, living, size, expected):
         assert listing_sizes(measured, living, size, "3") == expected
 
+    def test_the_size_with_the_garage_when_the_plan_prints_it_apart(self):
+        assert listing_sizes(935, 935, 1203, "3", gross=1203) == [935, 1203]
+
     @pytest.mark.parametrize("a, b, agree", [
         ([912, 1181], [893], True),        # by the living area
         ([1181], [893], False),
