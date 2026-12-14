@@ -25,13 +25,16 @@ class StoredPlan(NamedTuple):
     its wall map (FR-7.16), its floor area (FR-7.19), each None when the
     plan gave none, and its rooms (FR-7.21): a list of the rooms' JSON
     objects (utils/floorplan_rooms.py), [] when it gave none, None when
-    it could not be read."""
+    it could not be read. area_excludes_garage says whether the floor
+    area leaves the plan's garage out (utils/floorplan_area.py); None with
+    no floor area."""
     image_key: str
     source_url: str
     walls: Optional[bytes] = None
     area_sqft: Optional[int] = None
     area_source: Optional[str] = None           # TOTAL or ROOMS
     rooms: Optional[List[Dict[str, Any]]] = None
+    area_excludes_garage: Optional[bool] = None
 
 
 # A file name safe as the last part of an object key.

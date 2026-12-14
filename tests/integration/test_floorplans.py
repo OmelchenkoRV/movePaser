@@ -19,8 +19,8 @@ from PIL import Image
 import manage_photos as cli
 import workers.task_queue as task_queue
 from db.repositories.floorplans import (
-    areas_for, measured_sizes, record, rooms_for, rooms_to_read, set_rooms, stored_urls, to_backfill, to_map,
-    to_read, walls_for,
+    areas_for, measured_sizes, record, rooms_for, rooms_to_read, set_area, set_rooms, stored_urls, to_backfill,
+    to_map, to_read, walls_for,
 )
 from db.repositories.matches import MatchRepository
 from tests.fixtures.floorplans import HOUSE_B, ROOMS_SQFT, encoded, plan, printed_plan
@@ -280,6 +280,50 @@ async def test_floorplan_areas_reads_the_plans_without_one(db, monkeypatch, caps
     async with db.acquire() as conn:
         again = [x[0] for x in await to_read(conn, without_total=True) if x[0] in IDS]
     assert again == [IDS[1], IDS[2], IDS[3]]                           # the rooms' sum, and the two without any
+
+
+async def test_alembic043_the_living_area_leaves_the_garage_and_porch_out(db):
+    rooms = [{"name": "Reception Room", "kind": "living", "number": None, "size_m": [6.84, 4.03], "x": 0.3,
+              "y": 0.3, "floor": "ground"},
+             {"name": "Garage", "kind": "garage", "number": None, "size_m": [4.82, 2.59], "x": 0.1, "y": 0.8,
+              "floor": "ground"},
+             {"name": "Porch", "kind": "porch", "number": None, "size_m": None, "x": 0.2, "y": 0.9,
+              "floor": "ground"}]
+    porch = {**rooms[2], "size_m": [1.5, 1.2]}
+
+    def key(name):
+        return f"floorplans/{IDS[0]}/{name}.png"
+
+    async def living(conn):
+        rows = await conn.fetch("""SELECT image_key, living_area_sqft, living_area_exact FROM listing_floorplans
+                                   WHERE listing_id = $1""", IDS[0])
+        return {r["image_key"].rsplit("/", 1)[1][:-4]: (r["living_area_sqft"], r["living_area_exact"]) for r in rows}
+
+    async with db.acquire() as conn:
+        await record(conn, IDS[0], [
+            StoredPlan(key("counts"), "https://media/1", None, 1179, "TOTAL", rooms, False),
+            StoredPlan(key("apart"), "https://media/2", None, 1018, "TOTAL", rooms, True),
+            StoredPlan(key("unknown"), "https://media/3", None, 1179, "TOTAL", rooms),     # read before 043
+            StoredPlan(key("no_garage"), "https://media/4", None, 800, "TOTAL", [porch]),
+            StoredPlan(key("unread"), "https://media/5", None, 800, "TOTAL")])
+        assert await living(conn) == {
+            "counts": (1045, False),        # 1,179 less the 12.5 m² garage; the porch has no dimensions
+            "apart": (1018, False),         # the total leaves the garage out already
+            "unknown": (None, None),        # a garage, and not known whether the total counts it
+            "no_garage": (781, True),       # less the 1.8 m² porch
+            "unread": (None, None)}         # rooms not read
+        assert [x for x in await to_read(conn, garage_unknown=True) if x[0] == IDS[0]] == [(IDS[0], key("unknown"))]
+
+        await set_area(conn, IDS[0], key("unknown"), 1179, "TOTAL", False)            # read again
+        await set_rooms(conn, IDS[0], key("counts"), rooms[:2] + [porch])             # the porch measured
+        found = await living(conn)
+        assert (found["unknown"], found["counts"]) == ((1045, False), (1025, True))
+        assert [x for x in await to_read(conn, garage_unknown=True) if x[0] == IDS[0]] == []
+        await set_area(conn, IDS[0], key("apart"), None, None, True)                   # no area, no flag
+        assert (await living(conn))["apart"] == (None, None)
+        with pytest.raises(Exception):                                                 # a flag needs an area
+            await conn.execute("UPDATE listing_floorplans SET area_excludes_garage = true WHERE image_key = $1",
+                               key("apart"))
 
 
 async def test_compare_shows_each_listing_s_floor_area(db, capsys):

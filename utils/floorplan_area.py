@@ -18,6 +18,13 @@ house. Room sizes after the label are left out, and the figures end where
 the plan's parts begin: balconies, reduced headroom, a garage, "(1)
 Excluding ...".
 
+Most plans count everything they draw in the total, an integral garage
+and a porch too. Some state the total without the garage: they print the
+garage's own area after it ("Approximate total area 1,018 ft² ... Garage
+152 ft²", as GIRAFFE360 does) or say so ("excluding garage"). Such a
+total is marked as excluding the garage, so the living area (Alembic 043)
+does not take the garage off twice. A sum of rooms never counts a garage.
+
 OCR breaks small grey figures: a superscript ² comes out as "?", "*" or
 nothing, a unit goes missing, "1,159" splits into "1" and "59". So the
 total is first looked for as a pair of figures, one 10.764 times the
@@ -87,6 +94,13 @@ _SIZES = re.compile(
 # Where a total's figures end: the areas printed after it are parts of it,
 # or left out of it.
 _AFTER_TOTAL = re.compile(r"balcon|terrace|headroom|garage|outbuilding|excluding|garden", re.IGNORECASE)
+# A total stated without its garage: the garage's own area printed after it
+# ("Garage 152 ft²", "Garage = 14.1 sq m"), not its dimensions ("Garage
+# 4.82m x 2.59m"), or the plan saying it leaves the garage out.
+_GARAGE_APART = re.compile(
+    rf"garage[^\d]{{0,24}}(?:{_NUMBER})\s*(?:{_FEET}|{_METRES})(?![a-z])(?!\s*(?:\([^)]{{0,16}}\)\s*)?[x×X*])"
+    r"|excl(?:uding|udes|\.)?[^.\n]{0,40}\bgarage|not\s+including\s+(?:the\s+)?garage",
+    re.IGNORECASE)
 PAIR_AGREE = 0.02           # a figure 10.764 times another, within this share, is a total in both units
 PAIR_REACH = 3              # figures apart, at most, for a pair
 
@@ -124,6 +138,7 @@ class FloorArea:
     source: Optional[str] = None            # TOTAL or ROOMS
     confirmed: bool = False                 # a TOTAL read in both units, which agree
     rooms: int = 0                          # rooms summed, for ROOMS
+    excludes_garage: bool = False           # the figure leaves the plan's garage out (a sum of rooms always does)
     problem: Optional[str] = None           # why there is no figure
     text: str = field(default="", repr=False)   # what OCR read
 
@@ -178,24 +193,31 @@ def _total_in(window: str) -> Tuple[Optional[float], Optional[str], bool]:
     return plausible[0], None, len(plausible) == 2
 
 
-def total_area(text: str) -> Tuple[Optional[int], Optional[str], bool]:
-    """(square feet, None, confirmed) from the strongest label with a
-    figure after it, the largest when it appears more than once, or
-    (None, why, False)."""
+def garage_apart(window: str) -> bool:
+    """Whether the text after a total's label states the total without the
+    garage: the garage's own area printed after it, or "excluding garage"."""
+    return bool(_GARAGE_APART.search(window))
+
+
+def total_area(text: str) -> Tuple[Optional[int], Optional[str], bool, bool]:
+    """(square feet, None, confirmed, excludes the garage) from the
+    strongest label with a figure after it, the largest when it appears
+    more than once, or (None, why, False, False)."""
     problem = "no total printed"
     for label in LABELS:
         found = []
         for match in label.finditer(text):
-            value, why, confirmed = _total_in(text[match.end():match.end() + AFTER_LABEL])
+            window = text[match.end():match.end() + AFTER_LABEL]
+            value, why, confirmed = _total_in(window)
             if value is None:
                 if why != "no figure after it":
                     problem = why
                 continue
-            found.append((round(value), confirmed))
+            found.append((round(value), confirmed, garage_apart(window)))
         if found:
-            sqft, confirmed = max(found)
-            return sqft, None, confirmed
-    return None, problem, False
+            sqft, confirmed, apart = max(found)
+            return sqft, None, confirmed, apart
+    return None, problem, False, False
 
 
 def _rooms(pattern: re.Pattern, text: str):
@@ -235,12 +257,12 @@ def rooms_area(text: str) -> Tuple[Optional[int], int]:
 
 def area_from_text(text: str) -> FloorArea:
     """The floor area a plan's OCR text gives (see the module docstring)."""
-    sqft, problem, confirmed = total_area(text)
+    sqft, problem, confirmed, apart = total_area(text)
     if sqft is not None:
-        return FloorArea(sqft, TOTAL, confirmed=confirmed, text=text)
+        return FloorArea(sqft, TOTAL, confirmed=confirmed, excludes_garage=apart, text=text)
     rooms_sqft, rooms = rooms_area(text)
     if rooms_sqft is not None:
-        return FloorArea(rooms_sqft, ROOMS, rooms=rooms, text=text)
+        return FloorArea(rooms_sqft, ROOMS, rooms=rooms, excludes_garage=True, text=text)
     return FloorArea(problem=f"{problem}, and {rooms} room size(s) read", rooms=rooms, text=text)
 
 
@@ -296,12 +318,13 @@ def best_of(readings: Iterable[FloorArea]) -> FloorArea:
         texts = seen[0].text if seen else ""
         rooms_sqft, rooms = rooms_area(texts)
         if rooms_sqft is not None:
-            return FloorArea(rooms_sqft, ROOMS, rooms=rooms, text=texts)
+            return FloorArea(rooms_sqft, ROOMS, rooms=rooms, excludes_garage=True, text=texts)
         fallback = seen[0] if seen else FloorArea(problem="no pass read the plan")
     if totals:
         problem = "the passes read the total differently: " + ", ".join(f"{v:,}" for v in values)
         if fallback.source == ROOMS:
-            return FloorArea(fallback.sqft, ROOMS, rooms=fallback.rooms, problem=problem, text=fallback.text)
+            return FloorArea(fallback.sqft, ROOMS, rooms=fallback.rooms, excludes_garage=True, problem=problem,
+                             text=fallback.text)
         return FloorArea(problem=problem, text=fallback.text)
     return fallback
 

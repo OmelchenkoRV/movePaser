@@ -5,7 +5,9 @@ the map of its wall lines (utils/floorplan_walls.py; NULL until made, and
 for a file that is not an image), the floor area printed on it or
 summed from its rooms (utils/floorplan_area.py; NULL until read, and when
 the plan gives none), and its rooms (FR-7.21, utils/floorplan_rooms.py; a
-JSON array, NULL until read, [] when the plan names none).
+JSON array, NULL until read, [] when the plan names none). The living
+area, the floor area less the garage and porch, is worked out by
+PostgreSQL from the area and the rooms (Alembic 043, living_area_sqft).
 """
 import json
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -61,19 +63,19 @@ async def new_urls(conn: asyncpg.Connection, listing_id: str, urls: Sequence[str
 
 async def record(conn: asyncpg.Connection, listing_id: str, rows: Sequence[Sequence]) -> int:
     """Store plans: StoredPlan rows, or tuples in its order (image_key,
-    source_url, walls, area_sqft, area_source, rooms) that may stop after
-    any field from walls on. A key stored before keeps its row. Returns
-    the rows added."""
+    source_url, walls, area_sqft, area_source, rooms, area_excludes_garage)
+    that may stop after any field from walls on. A key stored before keeps
+    its row. Returns the rows added."""
     added = 0
     for row in rows:
         plan = StoredPlan(*row)
         result = await conn.execute(
             """INSERT INTO listing_floorplans (listing_id, image_key, source_url, walls, area_sqft, area_source,
-                                               rooms)
-               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+                                               rooms, area_excludes_garage)
+               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
                ON CONFLICT (listing_id, image_key) DO NOTHING""",
             listing_id, plan.image_key, plan.source_url, plan.walls, plan.area_sqft, plan.area_source,
-            None if plan.rooms is None else json.dumps(plan.rooms),
+            None if plan.rooms is None else json.dumps(plan.rooms), plan.area_excludes_garage,
         )
         added += result.endswith(" 1")
     return added
@@ -116,25 +118,32 @@ async def set_walls(conn: asyncpg.Connection, listing_id: str, image_key: str, w
 
 
 async def to_read(conn: asyncpg.Connection, everything: bool = False,
-                  limit: Optional[int] = None, without_total: bool = False) -> List[Tuple[str, str]]:
+                  limit: Optional[int] = None, without_total: bool = False,
+                  garage_unknown: bool = False) -> List[Tuple[str, str]]:
     """(listing_id, image_key) of the plans without a floor area, with
-    without_total also those with only their rooms' sum, or of every plan
-    (FR-7.19)."""
+    without_total also those with only their rooms' sum, with
+    garage_unknown also those whose rooms name a garage and whose area is
+    not known to count it or not (Alembic 043), or of every plan (FR-7.19)."""
     rows = await conn.fetch(
         """SELECT listing_id, image_key FROM listing_floorplans
            WHERE $1 OR area_sqft IS NULL OR ($3 AND area_source = 'ROOMS')
+              OR ($4 AND area_excludes_garage IS NULL AND rooms @> '[{"kind": "garage"}]')
            ORDER BY listing_id, image_key
            LIMIT $2""",
-        everything, limit, without_total,
+        everything, limit, without_total, garage_unknown,
     )
     return [(r["listing_id"], r["image_key"]) for r in rows]
 
 
 async def set_area(conn: asyncpg.Connection, listing_id: str, image_key: str,
-                   area_sqft: Optional[int], area_source: Optional[str]) -> None:
+                   area_sqft: Optional[int], area_source: Optional[str],
+                   excludes_garage: Optional[bool] = None) -> None:
+    """Store a plan's floor area, and whether it leaves the garage out
+    (None with no area)."""
     await conn.execute(
-        "UPDATE listing_floorplans SET area_sqft = $3, area_source = $4 WHERE listing_id = $1 AND image_key = $2",
-        listing_id, image_key, area_sqft, area_source,
+        """UPDATE listing_floorplans SET area_sqft = $3, area_source = $4, area_excludes_garage = $5
+           WHERE listing_id = $1 AND image_key = $2""",
+        listing_id, image_key, area_sqft, area_source, None if area_sqft is None else excludes_garage,
     )
 
 

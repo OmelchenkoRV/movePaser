@@ -39,9 +39,10 @@ def walls_of(listing_id: str, key: str, data: bytes) -> Optional[bytes]:
         return None
 
 
-def area_of(listing_id: str, key: str, data: bytes) -> Tuple[Optional[int], Optional[str]]:
-    """(square feet, TOTAL or ROOMS) read from the plan, or (None, None),
-    logged, when it gives no figure or cannot be read."""
+def area_of(listing_id: str, key: str, data: bytes) -> Tuple[Optional[int], Optional[str], Optional[bool]]:
+    """(square feet, TOTAL or ROOMS, whether it leaves the garage out) read
+    from the plan, or (None, None, None), logged, when it gives no figure
+    or cannot be read."""
     try:
         from utils.floorplan_area import read_area
         area = read_area(data)
@@ -51,11 +52,12 @@ def area_of(listing_id: str, key: str, data: bytes) -> Tuple[Optional[int], Opti
             extra={"listing_id": listing_id, "object_key": key},
             exc_info=True,
         )
-        return None, None
+        return None, None, None
     if area.sqft is None:
         logger.info("Floorplan gives no floor area",
                     extra={"listing_id": listing_id, "object_key": key, "reason": area.problem})
-    return area.sqft, area.source
+        return None, None, None
+    return area.sqft, area.source, area.excludes_garage
 
 
 def rooms_of(listing_id: str, key: str, data: bytes) -> Optional[List[Dict[str, Any]]]:
@@ -109,13 +111,13 @@ def download_floorplans(listing_id: str, urls: List[str]) -> Tuple[List[StoredPl
                 )
                 failed += 1
                 continue
-            area, source = area_of(listing_id, key, body)
+            area, source, excludes_garage = area_of(listing_id, key, body)
             rooms = rooms_of(listing_id, key, body)
-            stored.append(StoredPlan(key, url, walls_of(listing_id, key, body), area, source, rooms))
+            stored.append(StoredPlan(key, url, walls_of(listing_id, key, body), area, source, rooms, excludes_garage))
             logger.info(
                 "Stored floorplan",
                 extra={"listing_id": listing_id, "object_key": key, "bytes": len(body),
-                       "area_sqft": area, "area_source": source,
+                       "area_sqft": area, "area_source": source, "area_excludes_garage": excludes_garage,
                        "rooms_read": None if rooms is None else len(rooms)},
             )
     return stored, failed
