@@ -25,7 +25,7 @@ from scraper.search_urls import HOUSE_TYPES
 SuccessOutcome = Literal["added", "reactivated", "updated", "deactivated", "hot_set", "hot_cleared", "interval_set"]
 RefusalOutcome = Literal["not_watched", "limit_reached", "listing_not_found", "listing_removed", "no_agent",
                          "fetch_failed", "invalid", "area_exists", "area_not_found", "setting_not_found",
-                         "no_house", "viewing_not_found", "storage_unavailable"]
+                         "no_house", "viewing_not_found", "storage_unavailable", "photo_not_found"]
 
 
 # Requests
@@ -232,6 +232,14 @@ class Photo(BaseModel):
     taken_at: Optional[datetime] = Field(None, description="From its EXIF data; null when it has none")
     room_kind: Optional[str] = None
     caption: Optional[str] = None
+
+
+class PhotoPatch(_Body):
+    """What a photo shows. A field left out stays as it is; null clears it."""
+    room_kind: Optional[str] = Field(None, max_length=20, examples=["bathroom"],
+                                     description="kitchen, bedroom, bathroom, living, dining, hall ... "
+                                                 "(the floorplan reader's room kinds)")
+    caption: Optional[str] = Field(None, max_length=500, examples=["Stain on the ceiling above the shower"])
 
 
 class Photos(BaseModel):

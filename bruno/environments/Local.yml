@@ -8,3 +8,5 @@ variables:
     value: "123456789"
   - name: viewingId
     value: "1"
+  - name: photoId
+    value: "1"

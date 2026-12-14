@@ -143,3 +143,34 @@ async def test_an_upload_s_refusals(api, db, monkeypatch):  # noqa: F811
     down = await api.post(url, files=_files(("a.jpg", jpeg())), headers=AUTH)
     assert (down.status_code, down.json()["outcome"]) == (503, "storage_unavailable")
     assert await ViewingRepository(db).photos(viewing["id"]) == []
+
+
+async def test_a_photo_is_given_its_room_and_caption(api, db):  # noqa: F811
+    await _scraped(db, IDS[0], "ITEST-M-ROMANS")
+    viewing = await _viewing(api, IDS[0])
+    url = f"/api/viewings/{viewing['id']}/photos"
+    await api.post(url, files=_files(("IMG_0001.jpg", jpeg()), ("IMG_0002.jpg", jpeg())), headers=AUTH)
+    first, second = [p["id"] for p in (await api.get(url, headers=AUTH)).json()["photos"]]
+
+    body = {"room_kind": "bathroom", "caption": "Stain on the ceiling above the shower"}
+    assert (await api.patch(f"{url}/{first}", json=body)).status_code == 401
+    r = await api.patch(f"{url}/{first}", json=body, headers=AUTH)
+    assert r.status_code == 200
+    assert {k: r.json()[k] for k in ("id", "file", "room_kind", "caption")} == {
+        "id": first, "file": "IMG_0001.jpg", **body}
+
+    # A field left out stays; null clears one.
+    r = await api.patch(f"{url}/{first}", json={"caption": None}, headers=AUTH)
+    assert (r.json()["room_kind"], r.json()["caption"]) == ("bathroom", None)
+    listed = (await api.get(url, headers=AUTH)).json()["photos"]
+    assert [(p["id"], p["room_kind"]) for p in listed] == [(first, "bathroom"), (second, None)]
+
+    unknown = await api.patch(f"{url}/{second}", json={"room_kind": "cellar"}, headers=AUTH)
+    assert (unknown.status_code, unknown.json()["outcome"]) == (422, "invalid")
+    assert "Unknown room kind 'cellar'" in unknown.json()["detail"]
+    empty = await api.patch(f"{url}/{second}", json={}, headers=AUTH)
+    assert (empty.status_code, empty.json()["outcome"]) == (422, "invalid")
+    other = await api.patch(f"/api/viewings/{viewing['id']}/photos/2147483647", json=body, headers=AUTH)
+    assert (other.status_code, other.json()["outcome"]) == (404, "photo_not_found")
+    extra = await api.patch(f"{url}/{second}", json={"colour": "red"}, headers=AUTH)
+    assert extra.status_code == 422

@@ -441,6 +441,7 @@ Viewings and their photos (FR-11.9, `api/viewings.py`) go through the same repos
 | `GET /api/viewings?listing_id=` | | the house's viewings, newest first, each with its number of photos |
 | `POST /api/viewings/{viewing_id}/photos` | multipart: one or more `files` | upload photos (201 when one was stored, else 200): stored, skipped, failed and undated, by file name |
 | `GET /api/viewings/{viewing_id}/photos` | | the viewing's photos, in the order they were taken, with their times |
+| `PATCH /api/viewings/{viewing_id}/photos/{photo_id}` | `{"room_kind": "bathroom", "caption": "Stain above the shower"}` | the room the photo shows (the floorplan reader's room kinds) and a caption; a field left out stays, `null` clears it |
 
 Upload the photos straight from a phone or a PC, up to 20 a request and 25 MB each; Caddy lets requests to `/api/viewings/*` run to 200 MB, where every other route stays at 64 KB:
 
@@ -453,7 +454,7 @@ A file name the viewing holds already is skipped, so sending a folder again stor
 
 Every answer is built from a declared model (`api/schemas.py`), so FastAPI checks it before it is sent and `/api/docs` shows each route's answers with their fields. Times are London time with their offset (a zero offset is written `Z`), and a listing's `is_auction` is `null` until it has been read. A field can be added without a new API version; renaming or removing one breaks clients, and `tests/unit/api/test_contract.py` fails when that happens.
 
-Every route is also in a [Bruno](https://www.usebruno.com) collection in `bruno/`. Open the folder in Bruno, copy `bruno/.env.sample` to `bruno/.env` (git ignores it) and fill in the base URL and the token, then choose the Production environment and set `listingId` there. The settings requests use `settingKey`, `photo.white_canvas_share` unless you set another, and the photo requests `viewingId`; Bruno sends an upload's files from Body > Multipart Form. The requests inherit the token from the collection; Health sends none.
+Every route is also in a [Bruno](https://www.usebruno.com) collection in `bruno/`. Open the folder in Bruno, copy `bruno/.env.sample` to `bruno/.env` (git ignores it) and fill in the base URL and the token, then choose the Production environment and set `listingId` there. The settings requests use `settingKey`, `photo.white_canvas_share` unless you set another, and the photo requests `viewingId` and `photoId`; Bruno sends an upload's files from Body > Multipart Form. The requests inherit the token from the collection; Health sends none.
 
 `API_DOCS=true` in the container's environment serves the OpenAPI schema and docs at `/api/docs`; they are off by default, because they need no token. An ntfy topic named `api` would be hidden behind the API, so the topic must have another name.
 

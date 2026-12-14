@@ -166,6 +166,26 @@ class ViewingRepository:
             return {r["image_key"] for r in await conn.fetch(
                 "SELECT image_key FROM viewing_photos WHERE viewing_id = $1", viewing_id)}
 
+    async def describe_photo(self, viewing_id: int, photo_id: int, **changes) -> Optional[Dict]:
+        """Set what a viewing's photo shows: room_kind (FR-7.21's kinds) and
+        caption, either of them None to clear it. Returns the photo, or None
+        when the viewing has no photo with that id."""
+        unknown = set(changes) - {"room_kind", "caption"}
+        if unknown:
+            raise ValueError(f"A photo has no {', '.join(sorted(unknown))}: only room_kind and caption")
+        _one_of("room kind", changes.get("room_kind"), ROOM_KINDS)
+        async with self.pool.acquire() as conn:
+            if not changes:
+                row = await conn.fetchrow(
+                    "SELECT * FROM viewing_photos WHERE id = $1 AND viewing_id = $2", photo_id, viewing_id)
+            else:
+                fields = sorted(changes)
+                assignments = ", ".join(f"{f} = ${i}" for i, f in enumerate(fields, start=3))
+                row = await conn.fetchrow(
+                    f"UPDATE viewing_photos SET {assignments} WHERE id = $1 AND viewing_id = $2 RETURNING *",
+                    photo_id, viewing_id, *[changes[f] for f in fields])
+        return dict(row) if row else None
+
     async def photos(self, viewing_id: int) -> List[Dict]:
         """A viewing's photos, in the order they were taken."""
         async with self.pool.acquire() as conn:

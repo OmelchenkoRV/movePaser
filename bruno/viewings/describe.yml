@@ -1,0 +1,30 @@
+info:
+  name: Describe a photo
+  type: http
+  seq: 5
+
+http:
+  method: PATCH
+  url: "{{baseUrl}}/viewings/{{viewingId}}/photos/{{photoId}}"
+  body:
+    type: json
+    data: |-
+      {
+        "room_kind": "bathroom",
+        "caption": "Stain on the ceiling above the shower"
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: |-
+  Set the room photo `photoId` of viewing `viewingId` shows, and its caption. `photoId` is a photo's `id`
+  from "List a viewing's photos". A field left out stays as it is; `null` clears it.
+
+  room_kind is one of the floorplan reader's room kinds: kitchen, ensuite, bedroom, bathroom, shower, wc,
+  dining, living, conservatory, utility, study, dressing, play, loft, garage, store, hall, landing, porch.
