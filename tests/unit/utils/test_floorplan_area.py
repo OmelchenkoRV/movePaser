@@ -112,6 +112,33 @@ def test_a_small_plan_s_misread_units_and_lost_point(text):
     assert (area.sqft, area.source) == (832, TOTAL)
 
 
+# Plans as OCR read them on the server, where a floor's area was taken for the house's.
+@pytest.mark.parametrize("text, sqft", [
+    # 90970356: the "F" of "FLOOR" dropped and sq m read "S0M": the ground floor's pair won.
+    ("1ST FLOOR\nAPPROX FLOOR\nMEASLY,\nSO.M)\n—\nGROUND FLOOR\nAPPROX. FLOOR\nAREA 455 SOFT\n422SQM)\n"
+     "TOTAL APPROX\nLOOR AREA 832 SO.FT.(773S0M)", 832),
+    # 164002256: a scrap between "total" and "floor area".
+    ("Approx. total\nRe\nfloor area\n783 SQ.FT.\nConservatory\n72.84 SQ.M.\n>\nGround Floor\nFirst Floor\n"
+     "Approx. floor area\nApprox. floor area\n438 SQ.FT.\n346 SQ.FT.\n40.68 SQ.M.\n32.16 SQ.M.", 783),
+    # 89125587: a stray "4" before the breakdown hid that it is one.
+    ("Approximate Gross Internal Area\n4\nGround Floor = 76.3 sq m/ 821 sq ft\nFirst Floor = 42.1sq m/ 453 sq ft\n"
+     "Total = 118.4 sq m/1,274 sq ft", 1274),
+    # 95688282: the total before its label, the ground floor's area after it.
+    ("Floor Plans - approx. 97 m? (1045 sq ft) total\nGround Floor\napprox. 51m? - ceiling height 2.62 m\n"
+     "Bathroom\nFirst Floor\n2.24 x 1.73m\napprox. 46 m?", 1045),
+    # 94897356: each floor's area and no total.
+    ("GROUND FLOOR GROSS INTERNAL FLOOR AREA\n347 SQ FT/32.21 SQM\nFIRST FLOOR GROSS INTERNAL FLOOR AREA\n"
+     "406 SQ FT/37.78 SQM", 753),
+    # A floor's figures before "Total" are no total.
+    ("First Floor 35.0 sq m / 377 sq ft Total\n832 sq ft / 77.3 sq m", 832),
+    # One floor's area printed twice is no sum.
+    ("GROUND FLOOR GROSS INTERNAL FLOOR AREA 347 SQ FT/32.21 SQM\n"
+     "GROUND FLOOR GROSS INTERNAL FLOOR AREA 347 SQ FT/32.21 SQM", 347),
+])
+def test_the_house_s_total_is_not_a_floor_s(text, sqft):
+    assert area_from_text(text).sqft == sqft
+
+
 def test_a_lost_point_is_only_taken_on_a_whole_number_of_metres():
     # 102.3 sq m is no misread of 10.23: the pair agrees as printed.
     assert area_from_text("Total floor area 1,101 sq ft / 102.3 sq m").sqft == 1101
