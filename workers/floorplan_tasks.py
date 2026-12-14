@@ -40,10 +40,11 @@ def walls_of(listing_id: str, key: str, data: bytes) -> Optional[bytes]:
 
 
 def area_of(listing_id: str, key: str,
-            data: bytes) -> Tuple[Optional[int], Optional[str], Optional[bool], Optional[int]]:
+            data: bytes) -> Tuple[Optional[int], Optional[str], Optional[bool], Optional[int], Optional[int]]:
     """(square feet, TOTAL or ROOMS, whether it leaves the garage out, the
-    garage's own area) read from the plan, or (None, None, None, None),
-    logged, when it gives no figure or cannot be read."""
+    garage's own area, the total with the parts printed apart) read from
+    the plan, or five Nones, logged, when it gives no figure or cannot be
+    read."""
     try:
         from utils.floorplan_area import read_area
         area = read_area(data)
@@ -53,12 +54,12 @@ def area_of(listing_id: str, key: str,
             extra={"listing_id": listing_id, "object_key": key},
             exc_info=True,
         )
-        return None, None, None, None
+        return None, None, None, None, None
     if area.sqft is None:
         logger.info("Floorplan gives no floor area",
                     extra={"listing_id": listing_id, "object_key": key, "reason": area.problem})
-        return None, None, None, None
-    return area.sqft, area.source, area.excludes_garage, area.garage_sqft
+        return None, None, None, None, None
+    return area.sqft, area.source, area.excludes_garage, area.garage_sqft, area.with_parts_sqft
 
 
 def rooms_of(listing_id: str, key: str, data: bytes) -> Optional[List[Dict[str, Any]]]:
@@ -112,15 +113,15 @@ def download_floorplans(listing_id: str, urls: List[str]) -> Tuple[List[StoredPl
                 )
                 failed += 1
                 continue
-            area, source, excludes_garage, garage = area_of(listing_id, key, body)
+            area, source, excludes_garage, garage, with_parts = area_of(listing_id, key, body)
             rooms = rooms_of(listing_id, key, body)
             stored.append(StoredPlan(key, url, walls_of(listing_id, key, body), area, source, rooms, excludes_garage,
-                                     garage))
+                                     garage, with_parts))
             logger.info(
                 "Stored floorplan",
                 extra={"listing_id": listing_id, "object_key": key, "bytes": len(body),
                        "area_sqft": area, "area_source": source, "area_excludes_garage": excludes_garage,
-                       "area_garage_sqft": garage,
+                       "area_garage_sqft": garage, "area_with_parts_sqft": with_parts,
                        "rooms_read": None if rooms is None else len(rooms)},
             )
     return stored, failed

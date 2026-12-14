@@ -222,6 +222,9 @@ async def test_fr719_the_task_stores_each_plan_s_floor_area(db, monkeypatch):
     ([(541, "TOTAL"), (385, "TOTAL")], None),                   # one floor each (GIRAFFE360)
     ([(481, "TOTAL"), (427, "TOTAL"), (908, "TOTAL")], 908),    # and one of the whole house besides
     ([(702, "TOTAL"), (334, "TOTAL"), (854, "TOTAL"), (152, "TOTAL")], None),   # no sum: several houses
+    ([(1128, "TOTAL"), (None, None), (1128, "TOTAL"), (1128, "TOTAL")], 1128),  # the house's plan thrice, and one
+    ([(132, "TOTAL"), (857, "TOTAL"), (857, "TOTAL")], 857),    # twice, and an outbuilding
+    ([(874, "TOTAL"), (874, "TOTAL"), (950, "ROOMS")], None),   # a plan without a total
     ([(874, "TOTAL"), (950, "ROOMS")], None),                   # a plan without a total
     ([(874, "TOTAL"), (None, None)], None),                     # a plan that gave nothing
     ([(950, "ROOMS")], None),
@@ -266,9 +269,10 @@ async def test_floorplan_areas_reads_the_plans_without_one(db, monkeypatch, caps
     assert f"floorplans/{IDS[3]}/broken.png: could not be read" in out
     assert ("Read 6 floorplan(s): 3 printed a total, 1 gave their rooms' sum, 1 gave no floor area, "
             "1 could not be read.") in out
-    assert ("Listings with a printed total: 2. Their plans give the size of 1, every plan printing one total or one "
-            "the sum of the others; 1 give none") in out
-    assert ("Of the 1, with an agent's size too: 1, of which 0 within 5% (0 by the living area or the garage only) and "
+    assert ("Listings with a printed total: 2. Their plans give the size of 1, every plan printing one total, or one "
+            "the sum of the others, or two the largest; 1 give none") in out
+    assert ("Of the 1, with an agent's size too: 1, of which 0 within 5% (0 by the living area or the parts printed "
+            "apart only) and "
             "1 further apart; "
             "0 with no agent's size") in out
     assert f"  {IDS[0]}: plan 874 sq ft, agent 1,020 sq ft (14% apart)" in out
@@ -353,7 +357,8 @@ async def test_fr414_a_listing_s_plans_give_its_living_area_too(db, capsys):
     assert (features["measured_size"], features["measured_living"], features["size"]) == (1181, 912, 893)
 
     await cli._totals_against_agents(db, [IDS[0]])
-    assert "of which 1 within 5% (1 by the living area or the garage only) and 0 further apart" in capsys.readouterr().out
+    assert ("of which 1 within 5% (1 by the living area or the parts printed apart only) and 0 further apart"
+            in capsys.readouterr().out)
 
 
 async def test_fr414_the_plan_of_the_whole_house_gives_its_living_area_and_size_with_the_garage(db):
@@ -381,7 +386,38 @@ async def test_fr414_a_plan_printing_its_garage_apart_gives_its_size_with_the_ga
     assert (features["measured_size"], features["measured_living"], features["measured_gross"]) == (935, 935, 1203)
 
     await cli._totals_against_agents(db, [IDS[0]])
-    assert "of which 1 within 5% (1 by the living area or the garage only)" in capsys.readouterr().out
+    assert "of which 1 within 5% (1 by the living area or the parts printed apart only)" in capsys.readouterr().out
+
+
+async def test_fr414_a_plan_printing_its_parts_apart_gives_its_size_with_them(db, capsys):
+    # "Approximate Area = 814 sq ft / Outbuilding = 357 sq ft / Total = 1171 sq ft"; the agent quotes 1,163.
+    await _scraped(db, IDS[0], "ITEST-M-ROMANS", size=1163)
+    async with db.acquire() as conn:
+        await record(conn, IDS[0], [StoredPlan(f"floorplans/{IDS[0]}/a.png", "https://media/1", None, 814, "TOTAL",
+                                               [], False, None, 1171)])
+        # the parts' total first, else the garage added to the total
+        await record(conn, IDS[1], [StoredPlan(f"floorplans/{IDS[1]}/b.png", "https://media/2", None, 874, "TOTAL",
+                                               [], True, 151, 1025)])
+        assert await measured_grosses(conn, IDS[:2]) == {IDS[0]: 1171, IDS[1]: 1025}
+        await set_area(conn, IDS[1], f"floorplans/{IDS[1]}/b.png", None, None, True, 151, 1025)   # no area, no total
+        assert await measured_grosses(conn, [IDS[1]]) == {IDS[1]: None}
+    features = await MatchRepository(db).features(IDS[0])
+    assert (features["measured_size"], features["measured_gross"], features["size"]) == (814, 1171, 1163)
+
+    await cli._totals_against_agents(db, [IDS[0]])
+    assert "of which 1 within 5% (1 by the living area or the parts printed apart only)" in capsys.readouterr().out
+
+
+async def test_fr414_a_house_s_plan_printed_twice_gives_its_living_area_and_size_with_the_garage(db):
+    async with db.acquire() as conn:
+        await record(conn, IDS[0], [
+            StoredPlan(f"floorplans/{IDS[0]}/a.png", "https://media/1", None, 857, "TOTAL", [], True, 150),
+            StoredPlan(f"floorplans/{IDS[0]}/b.png", "https://media/2", None, 132, "TOTAL", [], False),
+            StoredPlan(f"floorplans/{IDS[0]}/c.png", "https://media/3"),
+            StoredPlan(f"floorplans/{IDS[0]}/d.png", "https://media/4", None, 857, "TOTAL", [], True, 150)])
+        assert await measured_sizes(conn, [IDS[0]]) == {IDS[0]: 857}
+        assert await measured_livings(conn, [IDS[0]]) == {IDS[0]: 857}
+        assert await measured_grosses(conn, [IDS[0]]) == {IDS[0]: 1007}
 
 
 async def test_compare_shows_each_listing_s_floor_area(db, capsys):

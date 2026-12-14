@@ -124,6 +124,12 @@ def test_a_total_stated_without_its_garage_is_stored_as_such(minio, monkeypatch)
     assert (stored.area_sqft, stored.area_excludes_garage, stored.area_garage_sqft) == (1018, True, 152)
 
 
+def test_a_total_with_the_parts_printed_apart_is_stored(minio, monkeypatch):
+    monkeypatch.setattr(floorplan_area, "read_area", lambda data: FloorArea(814, "TOTAL", with_parts_sqft=1171))
+    [stored], _ = tasks.download_floorplans("100", [GOOD])
+    assert (stored.area_sqft, stored.area_with_parts_sqft) == (814, 1171)
+
+
 def test_a_failed_or_non_image_download_is_skipped(minio, caplog):
     stored, failed = tasks.download_floorplans("100", [GONE, PDF, GOOD])
 

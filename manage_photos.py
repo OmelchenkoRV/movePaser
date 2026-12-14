@@ -585,7 +585,8 @@ async def floorplan_areas(pool, everything: bool, limit: Optional[int], dry_run:
             print(f"  {key}: {area.problem}. OCR read: {seen}")
         if not dry_run:
             async with pool.acquire() as conn:
-                await set_area(conn, listing_id, key, area.sqft, area.source, area.excludes_garage, area.garage_sqft)
+                await set_area(conn, listing_id, key, area.sqft, area.source, area.excludes_garage, area.garage_sqft,
+                               area.with_parts_sqft)
     print(f"\nRead {len(todo)} floorplan(s): {counts[TOTAL]} printed a total, {counts['ROOMS']} gave their "
           f"rooms' sum, {counts['none']} gave no floor area, {counts['unread']} could not be read."
           + (" Dry run: nothing stored." if dry_run else ""))
@@ -675,9 +676,10 @@ async def _totals_against_agents(pool, listing_ids: Sequence[str]) -> None:
     def gap(size: int, agent: int) -> float:
         return abs(size - agent) / max(size, agent)
 
-    # The total, the living area or the total with the garage, whichever is
-    # nearest the agent's size: plans count a garage and a porch or leave the
-    # garage out, and agents' sizes go either way (Alembic 043, 044).
+    # The total, the living area or the total with the parts printed apart,
+    # whichever is nearest the agent's size: plans count a garage and a porch
+    # or leave a garage, outbuildings or low space out, and agents' sizes go
+    # either way (Alembic 043, 044, 045).
     def nearest(x: str, v: int) -> float:
         return min(gap(s, agents[x]) for s in (v, living.get(x), gross.get(x)) if s)
 
@@ -686,10 +688,10 @@ async def _totals_against_agents(pool, listing_ids: Sequence[str]) -> None:
     close = sum(1 for g in gaps if g[0] <= SIZES_AGREE)
     by_living = sum(1 for g, x, v, _, agent in gaps if g <= SIZES_AGREE < gap(v, agent))
     print(f"Listings with a printed total: {len(listing_ids)}. Their plans give the size of {len(used)}, every plan "
-          f"printing one total or one the sum of the others; {len(unused)} give none, their plans printing different "
-          f"totals, one a floor each, or one printing none.")
+          f"printing one total, or one the sum of the others, or two the largest; {len(unused)} give none, their "
+          f"plans printing different totals, one a floor each, or one printing none.")
     print(f"Of the {len(used)}, with an agent's size too: {len(gaps)}, of which {close} within {SIZES_AGREE:.0%} "
-          f"({by_living} by the living area or the garage only) and {len(gaps) - close} further apart; "
+          f"({by_living} by the living area or the parts printed apart only) and {len(gaps) - close} further apart; "
           f"{len(used) - len(gaps)} "
           f"with no agent's size, which the plan now gives.")
     for nearest, listing_id, size, lived, agent in gaps[:SIZES_SHOWN]:

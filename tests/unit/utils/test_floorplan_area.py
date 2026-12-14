@@ -139,6 +139,29 @@ def test_the_house_s_total_is_not_a_floor_s(text, sqft):
     assert area_from_text(text).sqft == sqft
 
 
+# Alembic 045: the total with the parts a plan prints apart from its area.
+@pytest.mark.parametrize("text, sqft, with_parts", [
+    # 96190890, RICS IPMS 2: the agent quotes 1,163, the total with the outbuilding.
+    ("Approximate Area = 814 sq ft / 75.6 sqm\nOutbuilding = 357 sq ft / 33.1sqm\nTotal = 1171 sq ft / 108.7 sqm\n"
+     "For identification only\nDenotes restricted\nhead height", 814, 1171),
+    # 94536594: space of limited headroom and an outbuilding; the agent quotes 1,434.
+    ("Approximate Area = 1071 sq ft / 99.4 sqm\n7\na)\nLimited Use Area(s) = 246 sq ft / 22.8 sqm\n"
+     "Outbuilding = 117 sq ft / 10.8 sqm\nTotal = 1434 sq ft / 133 sqm", 1071, 1434),
+    ("Approximate Area = 874 sq ft / 81.2 sq m\nGarage = 151 sq ft / 14 sq m\nTotal = 1025 sq ft / 95.2 sq m", 874, 1025),
+    # One total: none besides.
+    ("GROUND FLOOR\n1ST FLOOR\n867 sq.ft. (80.5 sq.m.) approx.\n764 sqft. (71.0 sq.m.) approx,\n"
+     "TOTAL FLOOR AREA: 1631 sq.ft. (151.5 sq.m.) approx.", 1631, None),
+    ("Approximate Gross Internal Area\nGround Floor = 76.3 sq m/ 821 sq ft\nFirst Floor = 42.1sq m/ 453 sq ft\n"
+     "Total = 118.4 sq m/1,274 sq ft", 1274, None),
+    ("Approximate Area = 1217 sq ft / 113 sqm\nFor identification only - Not to scale", 1217, None),
+    # A total more than twice the area is no total of its parts.
+    ("Approximate Area = 500 sq ft / 46.5 sqm\nTotal = 1171 sq ft / 108.7 sqm", 500, None),
+])
+def test_the_total_with_the_parts_printed_apart_is_kept(text, sqft, with_parts):
+    area = area_from_text(text)
+    assert (area.sqft, area.with_parts_sqft) == (sqft, with_parts)
+
+
 def test_a_lost_point_is_only_taken_on_a_whole_number_of_metres():
     # 102.3 sq m is no misread of 10.23: the pair agrees as printed.
     assert area_from_text("Total floor area 1,101 sq ft / 102.3 sq m").sqft == 1101
