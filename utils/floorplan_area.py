@@ -16,14 +16,23 @@ approximate area, which counts before a bare "Total": a plan that prints
 "Approximate Area" for the house and "Total" with its garage gives the
 house. Room sizes after the label are left out, and the figures end where
 the plan's parts begin: balconies, reduced headroom, a garage, "(1)
-Excluding ...".
+Excluding ...". A qualifier between the label and its figures ("Approx.
+total floor area (Excl. Garage) 1,254 sq.ft.") is no such part. A label
+whose first figure is a floor's ("Approximate Gross Internal Area /
+Ground Floor = 37.0 sq m / ...") heads a breakdown, and the total is the
+one printed under it ("Total = 90.0 sq m / 969 sq ft").
 
 Most plans count everything they draw in the total, an integral garage
 and a porch too. Some state the total without the garage: they print the
 garage's own area after it ("Approximate total area 1,018 ft² ... Garage
 152 ft²", as GIRAFFE360 does) or say so ("excluding garage"). Such a
 total is marked as excluding the garage, so the living area (Alembic 043)
-does not take the garage off twice. A sum of rooms never counts a garage.
+does not take the garage off twice. A plan that says its total includes
+the garage ("(Including Garage)") counts it, whatever it prints after.
+The garage's own area, when the plan prints one ("Garage Area 201 sq ft
+- 19 sq m"), is kept too (Alembic 044): it is a truer figure to take off
+than the garage's inside dimensions, since it counts its walls and any
+store in it. A sum of rooms never counts a garage.
 
 OCR breaks small grey figures: a superscript ² comes out as "?", "*" or
 nothing, a unit goes missing, "1,159" splits into "1" and "59". So the
@@ -94,20 +103,56 @@ _SIZES = re.compile(
 # Where a total's figures end: the areas printed after it are parts of it,
 # or left out of it.
 _AFTER_TOTAL = re.compile(r"balcon|terrace|headroom|garage|outbuilding|excluding|garden", re.IGNORECASE)
-# A total stated without its garage: the garage's own area printed after it
-# ("Garage 152 ft²", "Garage = 14.1 sq m"), not its dimensions ("Garage
-# 4.82m x 2.59m"), or the plan saying it leaves the garage out.
-_GARAGE_APART = re.compile(
-    rf"garage[^\d]{{0,24}}(?:{_NUMBER})\s*(?:{_FEET}|{_METRES})(?![a-z])(?!\s*(?:\([^)]{{0,16}}\)\s*)?[x×X*])"
-    r"|excl(?:uding|udes|\.)?[^.\n]{0,40}\bgarage|not\s+including\s+(?:the\s+)?garage",
-    re.IGNORECASE)
+# Whether a total counts the garage, from the text after its label: said
+# outright ("excluding garage", "(Including Garage)"), else a garage area
+# printed after it ("Garage 152 ft²", "Garage Area = 14.1 sq m"), which
+# GIRAFFE360 and others leave out of their total. A garage's dimensions
+# ("Garage 4.82m x 2.59m") are no area.
+_GARAGE_OUT = re.compile(r"excl(?:uding|udes|\.)?[^.\n]{0,40}\bgarage|not\s+including\s+(?:the\s+)?garage",
+                         re.IGNORECASE)
+_GARAGE_IN = re.compile(r"incl(?:uding|udes|\.)?\s*(?:the\s+|integral\s+)?garage", re.IGNORECASE)
+_GARAGE_LABEL = re.compile(r"\bgarage(?:\s+area)?\s*[:=–-]?\s*(?=\d)", re.IGNORECASE)
+GARAGE_REACH = 40           # characters after "Garage (Area)" its area's figures are looked for in
+# A qualifier printed between a total's label and its figures, "Approx. total
+# floor area (Excl. Garage) 1,254 SQ.FT." or "(Incl. Garage)": it says what
+# the total counts, and is no part printed after the total, where the
+# figures end. OCR may put a stray mark, or a room's name from the drawing,
+# around it.
+_QUALIFIER = re.compile(r"[(\[][^)\]\d]{0,6}(?:excl|incl|not\s+incl)[^)\]\d]{0,40}[)\]]"
+                        r"|(?:excl(?:uding|udes|\.)?|incl(?:uding|udes|\.)?|not\s+including)\s+"
+                        r"(?:the\s+)?(?:integral\s+)?garage", re.IGNORECASE)
+
+
+# A label whose first figure is a floor's ("Approximate Gross Internal Area /
+# Ground Floor = 37.0 sq m / 398 sq ft / ... / Total = 90.0 sq m / 969 sq
+# ft") heads a breakdown: the total is printed further down, with its own
+# label, and the floor's figure is no total.
+_FLOOR_FIRST = re.compile(
+    r"\b(?:lower\s*ground|upper\s*ground|ground|first|second|third|1st|2nd|3rd|top|basement|cellar|loft|attic|"
+    r"mezzanine)\s*floor(?:\s+area)?\s*[=:\u2013-]?\s*$", re.IGNORECASE)
+
+
+def heads_a_breakdown(window: str) -> bool:
+    """Whether the first figure after a label is a floor's (_FLOOR_FIRST)."""
+    first = re.search(r"\d", window)
+    return bool(first and _FLOOR_FIRST.search(window[:first.start()]))
+
+
+def _without_qualifiers(window: str) -> str:
+    """The text after a label with the qualifiers before its first figure
+    taken out (_QUALIFIER)."""
+    first = re.search(r"\d", window)
+    if not first:
+        return window
+    return _QUALIFIER.sub(" ", window[:first.start()]) + window[first.start():]
 PAIR_AGREE = 0.02           # a figure 10.764 times another, within this share, is a total in both units
 PAIR_REACH = 3              # figures apart, at most, for a pair
 
 # Labels of a total, strongest first (see the module docstring).
 LABELS: Tuple[re.Pattern, ...] = (
     re.compile(r"gross\s+internal\s+(?:floor\s+)?area|\bG\.?I\.?A\b", re.IGNORECASE),
-    re.compile(r"total\s+(?:internal\s+)?(?:floor\s+)?area", re.IGNORECASE),
+    # OCR may put a stray mark between the words ("Approx. total\n—\nfloor area")
+    re.compile(r"total[\s\W]{1,8}(?:internal[\s\W]+)?(?:floor[\s\W]+)?area", re.IGNORECASE),
     re.compile(r"approx(?:imate|\.)?\s*(?:floor\s+)?area", re.IGNORECASE),
     re.compile(r"\btotal\b", re.IGNORECASE),
 )
@@ -139,6 +184,7 @@ class FloorArea:
     confirmed: bool = False                 # a TOTAL read in both units, which agree
     rooms: int = 0                          # rooms summed, for ROOMS
     excludes_garage: bool = False           # the figure leaves the plan's garage out (a sum of rooms always does)
+    garage_sqft: Optional[int] = None       # the garage's own area, when the plan prints one
     problem: Optional[str] = None           # why there is no figure
     text: str = field(default="", repr=False)   # what OCR read
 
@@ -193,10 +239,27 @@ def _total_in(window: str) -> Tuple[Optional[float], Optional[str], bool]:
     return plausible[0], None, len(plausible) == 2
 
 
+def garage_area(text: str) -> Optional[int]:
+    """The garage's own area in square feet, when the plan prints one
+    ("Garage Area 201 sq ft - 19 sq m", "Garage\n152 ft²\n14.1 m²"), read
+    as a total's figures are; None when it prints none, or only the
+    garage's dimensions."""
+    for match in _GARAGE_LABEL.finditer(text):
+        value, _, _ = _total_in(text[match.end():match.end() + GARAGE_REACH])
+        if value is not None:
+            return round(value)
+    return None
+
+
 def garage_apart(window: str) -> bool:
     """Whether the text after a total's label states the total without the
-    garage: the garage's own area printed after it, or "excluding garage"."""
-    return bool(_GARAGE_APART.search(window))
+    garage: "excluding garage", or the garage's own area printed after it
+    when the plan does not say the total includes it."""
+    if _GARAGE_OUT.search(window):
+        return True
+    if _GARAGE_IN.search(window.replace("not including", "")):
+        return False
+    return garage_area(window) is not None
 
 
 def total_area(text: str) -> Tuple[Optional[int], Optional[str], bool, bool]:
@@ -208,7 +271,9 @@ def total_area(text: str) -> Tuple[Optional[int], Optional[str], bool, bool]:
         found = []
         for match in label.finditer(text):
             window = text[match.end():match.end() + AFTER_LABEL]
-            value, why, confirmed = _total_in(window)
+            if heads_a_breakdown(window):
+                continue
+            value, why, confirmed = _total_in(_without_qualifiers(window))
             if value is None:
                 if why != "no figure after it":
                     problem = why
@@ -259,7 +324,8 @@ def area_from_text(text: str) -> FloorArea:
     """The floor area a plan's OCR text gives (see the module docstring)."""
     sqft, problem, confirmed, apart = total_area(text)
     if sqft is not None:
-        return FloorArea(sqft, TOTAL, confirmed=confirmed, excludes_garage=apart, text=text)
+        return FloorArea(sqft, TOTAL, confirmed=confirmed, excludes_garage=apart, garage_sqft=garage_area(text),
+                         text=text)
     rooms_sqft, rooms = rooms_area(text)
     if rooms_sqft is not None:
         return FloorArea(rooms_sqft, ROOMS, rooms=rooms, excludes_garage=True, text=text)

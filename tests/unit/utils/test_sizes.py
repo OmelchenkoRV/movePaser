@@ -6,7 +6,9 @@ import pytest
 
 from utils.sizes import (
     bedroom_count, is_plausible, parse_size, plausible_range, size_from_sizings, to_square_feet,
+    listing_sizes,
     preferred_size,
+    sizes_agree,
     trusted_size,
 )
 
@@ -126,3 +128,27 @@ class TestPreferredSize:
     ])
     def test_the_plan_s_area_comes_first(self, measured, size, expected):
         assert preferred_size(measured, size, "3") == expected
+
+
+class TestListingSizes:
+    """FR-4.14, Alembic 043: a plan's total and living area, else the agent's size."""
+
+    @pytest.mark.parametrize("measured, living, size, expected", [
+        (1181, 912, 893, [912, 1181]),     # the plan's figures; the agent's is not used
+        (874, 874, 1020, [874]),           # no garage or porch: one figure
+        (874, None, 1020, [874]),          # rooms not read
+        (None, None, 1020, [1020]),        # no plan read
+        (81, None, 1020, [1020]),          # an implausible plan figure is not used
+        (None, None, None, []),
+    ])
+    def test_the_plan_s_figures_come_first(self, measured, living, size, expected):
+        assert listing_sizes(measured, living, size, "3") == expected
+
+    @pytest.mark.parametrize("a, b, agree", [
+        ([912, 1181], [893], True),        # by the living area
+        ([1181], [893], False),
+        ([1181], [1170, 900], True),
+        ([], [893], True),                 # unknown: no constraint
+    ])
+    def test_any_figure_within_the_tolerance_agrees(self, a, b, agree):
+        assert sizes_agree(a, b, 0.05) is agree

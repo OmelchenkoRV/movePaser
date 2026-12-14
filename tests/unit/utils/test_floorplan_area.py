@@ -40,9 +40,15 @@ def test_reads_the_printed_total(text, sqft):
     assert (area.sqft, area.source, area.problem) == (sqft, TOTAL, None)
 
 
+EDENHAM = ("Approximate Gross Internal Area 1181 sq ft - 110 sq m\n(Including Garage)\n"
+           "Ground Floor Area 499 sq ft - 46 sq m\nFirst Floor Area 481 sq ft - 45 sq m\n"
+           "Garage Area 201 sq ft - 19 sq m")
+
+
 # Alembic 043: a total stated without its garage is marked, so the living
 # area does not take the garage off twice.
 @pytest.mark.parametrize("text, excludes", [
+    (EDENHAM, False),                                                               # said outright, Alembic 044
     ("Total floor area 109.5 sq.m. (1,179 sq.ft.) approx", False),                # counts what it draws
     ("TOTAL FLOOR AREA : 1176 sq.ft. (109.3 sq.m.) approx.\nGarage 4.82m x 2.59m", False),   # dimensions, no area
     ("TOTAL FLOOR AREA : 1176 sq.ft. (109.3 sq.m.) approx.\nGarage 4.82 x 2.59m", False),
@@ -59,6 +65,55 @@ def test_reads_the_printed_total(text, sqft):
 def test_a_total_stated_without_its_garage_is_marked(text, excludes):
     area = area_from_text(text)
     assert (area.source, area.excludes_garage) == (TOTAL, excludes)
+
+
+# A qualifier between the label and its figures is no part printed after the
+# total; OCR's stray mark between the label's words does not hide it (172702658,
+# whose first floor's 476 sq ft was taken for the house's 1,254).
+@pytest.mark.parametrize("text", [
+    "Approx. total floor area (Excl. Garage) 1,254 SQ.FT. 116.23 SQ.M.",
+    "Approx. total\n\n\u2014\n\nfloor area\n\n(Excl. Garage)\n\n1,254 SQ.FT.\n\n116.23 SQ.M.\n\nGarage\n\nC\n\n"
+    "Approx. floor area\n\n\u2014.\n\n476 SQ.FT.\n\n(Excl. Garage)\n\n778 SQ.FT.\n\n44.25 SQ.M.\n\n72.30 SQ.M.",
+])
+def test_a_qualifier_before_the_total_s_figures_is_read_past(text):
+    area = area_from_text(text)
+    assert (area.sqft, area.source, area.confirmed, area.excludes_garage) == (1254, TOTAL, True, True)
+
+
+def test_a_qualifier_with_a_room_s_name_read_into_it_is_read_past():
+    # 87569811 as OCR read it: a stray mark before "(Incl. Garage)", the
+    # conservatory's name from the drawing after it; the ground floor's 675 is
+    # no total.
+    text = ("Approx. total\n\nfloor area\n\n\u2014\n\n(Incl. Garage)\n\nConservatory\n\n1,100 SQ.FT.\n\n"
+            "102.29 SQ.M.\n\n\u2014,;,\n\nGa\n\nApprox. floor area\n\n425 SQ.FT.\n\n39.52 SQ.M.\n\n"
+            "Ground Floor\n\nApprox. floor area\n\n(Excl. Garage &\n\nConservatory)\n\n675 SQ.FT.\n\n62.77 SQ.M.")
+    area = area_from_text(text)
+    assert (area.sqft, area.confirmed, area.excludes_garage) == (1100, True, False)
+
+
+def test_a_label_heading_a_breakdown_of_floors_is_no_total():
+    # 89125968: the ground floor's 398 sq ft was taken for the house's.
+    text = ("Approximate Gross Internal Area\nGround Floor = 37.0 sq m / 398 sq ft\n"
+            "First Floor = 36.5 sq m / 393 sq ft\nGarage = 16.5 sq m / 178 sq ft\nTotal = 90.0 sq m / 969 sq ft")
+    area = area_from_text(text)
+    assert (area.sqft, area.confirmed, area.excludes_garage, area.garage_sqft) == (969, True, False, 178)
+    # A floor named inside a total's label is no breakdown.
+    assert area_from_text("Total floor area (ground and first floor) 874 sq ft / 81.2 sq m").sqft == 874
+
+
+# Alembic 044: the garage's own area, when the plan prints one.
+@pytest.mark.parametrize("text, garage", [
+    (EDENHAM, 201),
+    ("Approximate total area(1)\n1018 ft?\n94.5 m?\nGarage\n152 ft?\n14.1 m?", 152),          # GIRAFFE360
+    ("Approximate Area = 874 sq ft / 81.2 sq m\nGarage = 151 sq ft / 14 sq m\n"
+     "Total = 1025 sq ft / 95.2 sq m", 151),
+    ("TOTAL FLOOR AREA : 1176 sq.ft. (109.3 sq.m.) approx.\nGarage 4.82m x 2.59m", None),     # dimensions only
+    ("TOTAL FLOOR AREA : 1176 sq.ft. (109.3 sq.m.) approx.\nGarage\n16'5 x 8'10\n5.00 x 2.70m", None),
+    ("Total floor area 109.5 sq.m. (1,179 sq.ft.) approx", None),
+])
+def test_the_garage_s_printed_area_is_kept(text, garage):
+    area = area_from_text(text)
+    assert (area.source, area.garage_sqft) == (TOTAL, garage)
 
 
 def test_a_sum_of_rooms_never_counts_the_garage():

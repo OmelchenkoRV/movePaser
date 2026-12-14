@@ -19,8 +19,8 @@ from PIL import Image
 import manage_photos as cli
 import workers.task_queue as task_queue
 from db.repositories.floorplans import (
-    areas_for, measured_sizes, record, rooms_for, rooms_to_read, set_area, set_rooms, stored_urls, to_backfill,
-    to_map, to_read, walls_for,
+    areas_for, measured_livings, measured_sizes, record, rooms_for, rooms_to_read, set_area, set_rooms, stored_urls,
+    to_backfill, to_map, to_read, walls_for,
 )
 from db.repositories.matches import MatchRepository
 from tests.fixtures.floorplans import HOUSE_B, ROOMS_SQFT, encoded, plan, printed_plan
@@ -266,7 +266,7 @@ async def test_floorplan_areas_reads_the_plans_without_one(db, monkeypatch, caps
             "1 could not be read.") in out
     assert ("Listings with a printed total: 2. Their plans give the size of 1, every plan printing one total; "
             "1 give none") in out
-    assert ("Of the 1, with an agent's size too: 1, of which 0 within 5% and 1 further apart; "
+    assert ("Of the 1, with an agent's size too: 1, of which 0 within 5% (0 by the living area only) and 1 further apart; "
             "0 with no agent's size") in out
     assert f"  {IDS[0]}: plan 874 sq ft, agent 1,020 sq ft (14% apart)" in out
     assert f"  {IDS[5]}: no size from its plans: 541 sq ft printed; 385 sq ft printed" in out
@@ -319,11 +319,38 @@ async def test_alembic043_the_living_area_leaves_the_garage_and_porch_out(db):
         found = await living(conn)
         assert (found["unknown"], found["counts"]) == ((1045, False), (1025, True))
         assert [x for x in await to_read(conn, garage_unknown=True) if x[0] == IDS[0]] == []
-        await set_area(conn, IDS[0], key("apart"), None, None, True)                   # no area, no flag
+        await set_area(conn, IDS[0], key("apart"), None, None, True, 152)              # no area, no flag
         assert (await living(conn))["apart"] == (None, None)
+        assert await conn.fetchval("SELECT area_garage_sqft FROM listing_floorplans WHERE image_key = $1",
+                                   key("apart")) is None
+
+        # Alembic 044: the garage's printed area, walls and store included, before its dimensions.
+        await set_area(conn, IDS[0], key("unknown"), 1179, "TOTAL", False, 201)
+        assert (await living(conn))["unknown"] == (978, False)         # 1,179 less 201; the porch unmeasured
+        await record(conn, IDS[0], [StoredPlan(key("printed"), "https://media/6", None, 1018, "TOTAL", rooms, True,
+                                               152)])
+        assert (await living(conn))["printed"] == (1018, False)        # left out already; the porch unmeasured
         with pytest.raises(Exception):                                                 # a flag needs an area
             await conn.execute("UPDATE listing_floorplans SET area_excludes_garage = true WHERE image_key = $1",
                                key("apart"))
+
+
+async def test_fr414_a_listing_s_plans_give_its_living_area_too(db, capsys):
+    await _scraped(db, IDS[0], "ITEST-M-ROMANS", size=893)
+    garage = [{"name": "Garage", "kind": "garage", "number": None, "size_m": [5.0, 5.0], "x": 0.1, "y": 0.8,
+               "floor": "ground"}]
+    async with db.acquire() as conn:
+        await record(conn, IDS[0], [StoredPlan(f"floorplans/{IDS[0]}/a.png", "https://media/1", None, 1181, "TOTAL",
+                                               garage, False)])
+        await record(conn, IDS[1], [StoredPlan(f"floorplans/{IDS[1]}/b.png", "https://media/2", None, 874, "TOTAL"),
+                                    StoredPlan(f"floorplans/{IDS[1]}/c.png", "https://media/3", None, 874, "TOTAL",
+                                               [], False)])
+        assert await measured_livings(conn, IDS[:2]) == {IDS[0]: 912, IDS[1]: None}    # one plan's rooms not read
+    features = await MatchRepository(db).features(IDS[0])
+    assert (features["measured_size"], features["measured_living"], features["size"]) == (1181, 912, 893)
+
+    await cli._totals_against_agents(db, [IDS[0]])
+    assert "of which 1 within 5% (1 by the living area only) and 0 further apart" in capsys.readouterr().out
 
 
 async def test_compare_shows_each_listing_s_floor_area(db, capsys):

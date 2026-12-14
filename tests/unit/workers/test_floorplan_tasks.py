@@ -118,9 +118,10 @@ def test_a_plan_that_gives_no_area_is_logged(minio, monkeypatch, caplog):
 
 
 def test_a_total_stated_without_its_garage_is_stored_as_such(minio, monkeypatch):
-    monkeypatch.setattr(floorplan_area, "read_area", lambda data: FloorArea(1018, "TOTAL", excludes_garage=True))
+    monkeypatch.setattr(floorplan_area, "read_area",
+                        lambda data: FloorArea(1018, "TOTAL", excludes_garage=True, garage_sqft=152))
     [stored], _ = tasks.download_floorplans("100", [GOOD])
-    assert (stored.area_sqft, stored.area_excludes_garage) == (1018, True)
+    assert (stored.area_sqft, stored.area_excludes_garage, stored.area_garage_sqft) == (1018, True, 152)
 
 
 def test_a_failed_or_non_image_download_is_skipped(minio, caplog):
