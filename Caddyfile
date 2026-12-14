@@ -1,4 +1,13 @@
 {$NTFY_DOMAIN} {
+	# Viewing photos (FR-11.9) are uploaded under /api/viewings: up to 20
+	# phone photos a request. Caddy tries the longer path first.
+	handle /api/viewings/* {
+		request_body {
+			max_size 200MB
+		}
+		reverse_proxy api:8000
+	}
+
 	# Management API (phase 9): every route of the app starts with /api,
 	# so the path is passed on as it is. Its requests are small JSON.
 	handle /api/* {

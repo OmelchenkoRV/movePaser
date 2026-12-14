@@ -132,6 +132,13 @@ services:
       DB_USER: ${DB_USER:-postgres}
       DB_PASSWORD: ${DB_PASSWORD}
       API_TOKEN: ${API_TOKEN:-}
+      # Viewing photos (FR-11.2): uploaded through /api/viewings to their own
+      # bucket, created private on the first upload and refused if it is not.
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+      MINIO_SECURE: ${MINIO_SECURE:-false}
+      MINIO_VIEWING_BUCKET: ${MINIO_VIEWING_BUCKET:-viewing-photos}
       API_HOST: 0.0.0.0
       API_PORT: 8000
       PYTHONUNBUFFERED: 1

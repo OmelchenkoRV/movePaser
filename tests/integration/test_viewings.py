@@ -9,7 +9,9 @@ import pytest
 
 from db.repositories.dwellings import DwellingRepository
 from db.repositories.viewings import NoHouse, ViewingRepository, photo_key
+from tests.fixtures.viewing_photos import Minio, jpeg
 from tests.integration.test_matching import IDS, _dwelling, _scraped, pool  # noqa: F401  (pool is a fixture)
+from utils.viewing_photos import LOCAL_TIME, upload_photos
 
 pytestmark = [pytest.mark.integration, pytest.mark.requires_db, pytest.mark.asyncio]
 
@@ -174,3 +176,29 @@ async def test_the_tables_refuse_what_the_repository_does(db):
                     "INSERT INTO viewings (dwelling_id, viewed_on, impression) VALUES ($1, now(), 'yes')"):
             with pytest.raises(asyncpg.CheckViolationError):
                 await conn.execute(sql, house)
+
+
+async def test_fr112_a_viewing_s_folder_is_uploaded_and_recorded_once(db, tmp_path):
+    a, b = IDS[0], IDS[1]
+    await _scraped(db, a, "ITEST-M-ROMANS", ago=timedelta(days=2))
+    await _scraped(db, b, "ITEST-M-DAVIS", ago=timedelta(days=1))
+    repo = ViewingRepository(db)
+    viewing = await repo.add_viewing(b, VIEWED_ON)
+    (tmp_path / "IMG_0001.jpg").write_bytes(jpeg("2026:12:13 11:05:00"))
+    (tmp_path / "IMG_0002.jpg").write_bytes(jpeg())
+    minio = Minio()
+
+    result = await upload_photos(repo, minio, "bucket", viewing, tmp_path)
+    assert len(result.stored) == 2 and result.undated == ["IMG_0002.jpg"]
+    photos = await repo.photos(viewing["id"])
+    assert [(p["image_key"].rsplit("/", 1)[-1], p["taken_at"]) for p in photos] == [
+        ("IMG_0001.jpg", datetime(2026, 12, 13, 11, 5, tzinfo=LOCAL_TIME)), ("IMG_0002.jpg", None)]
+
+    # The house merges into A's: the viewing, fetched again, has a new dwelling, and nothing is stored twice.
+    await DwellingRepository(db).confirm(a, b)
+    moved = await repo.viewing(viewing["id"])
+    assert moved["dwelling_id"] == await _dwelling(db, a) != viewing["dwelling_id"]
+    minio.objects.clear()
+    again = await upload_photos(repo, minio, "bucket", moved, tmp_path)
+    assert (again.stored, again.skipped, minio.objects) == ([], ["IMG_0001.jpg", "IMG_0002.jpg"], {})
+    assert len(await repo.photos(viewing["id"])) == 2

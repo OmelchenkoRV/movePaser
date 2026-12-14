@@ -4,5 +4,7 @@ variables:
     value: ntfy.my-scrape.co.uk/api
   - name: listingId
     value: "94657419"
+  - name: viewingId
+    value: "1"
   - secret: true
     name: apiToken

@@ -10,6 +10,7 @@ route is under /api, which is the path Caddy sends to this container
     /api/search-areas... the searches of the daily scrape (search_areas.py, FR-10.8)
     /api/settings...     the cross-cutting settings and the watchlist schedule's
                          payload (app_settings.py, FR-10.6)
+    /api/viewings...     viewings of a house and their photos (viewings.py, FR-11.9)
 
 Routes that need the token are added through PROTECTED_ROUTERS, which
 include_router() gives the token check, so a route cannot be added
@@ -27,7 +28,7 @@ from typing import Awaitable, Callable, Iterable, Optional
 import asyncpg
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
 
-from api import app_settings, search_areas, watchlist
+from api import app_settings, search_areas, viewings, watchlist
 from api.audit import AuditLogMiddleware
 from api.schemas import GUARD_RESPONSES, TOKEN_RESPONSES, Health
 from api.security import RateLimitMiddleware, require_token
@@ -39,7 +40,7 @@ PREFIX = "/api"
 HEALTH_TIMEOUT_SECONDS = 3
 
 # Routers whose routes need the token.
-PROTECTED_ROUTERS: tuple = (watchlist.router, search_areas.router, app_settings.router)
+PROTECTED_ROUTERS: tuple = (watchlist.router, search_areas.router, app_settings.router, viewings.router)
 
 
 async def create_pool() -> asyncpg.Pool:
