@@ -65,7 +65,8 @@ def minio(monkeypatch):
 def test_stores_each_plan_under_its_own_prefix_with_its_wall_map_area_and_rooms(minio):
     stored, failed = tasks.download_floorplans("100", [GOOD])
 
-    assert stored == [StoredPlan("floorplans/100/aaaa.png", GOOD, wall_map(PLAN), 874, "TOTAL", [KITCHEN.as_json()])]
+    assert stored == [StoredPlan("floorplans/100/aaaa.png", GOOD, wall_map(PLAN), 874, "TOTAL", [KITCHEN.as_json()],
+                                 False)]
     assert KITCHEN.as_json() == {"name": "Kitchen", "kind": "kitchen", "x": 0.25, "y": 0.3, "number": None,
                                  "size_m": [4.27, 3.66], "floor": "ground"}
     assert failed == 0
@@ -112,8 +113,14 @@ def test_a_plan_that_gives_no_area_is_logged(minio, monkeypatch, caplog):
     monkeypatch.setattr(floorplan_area, "read_area", lambda data: FloorArea(problem="no total printed"))
     [stored], _ = tasks.download_floorplans("100", [GOOD])
 
-    assert (stored.area_sqft, stored.area_source) == (None, None)
+    assert (stored.area_sqft, stored.area_source, stored.area_excludes_garage) == (None, None, None)
     assert any(r.getMessage() == "Floorplan gives no floor area" for r in caplog.records)
+
+
+def test_a_total_stated_without_its_garage_is_stored_as_such(minio, monkeypatch):
+    monkeypatch.setattr(floorplan_area, "read_area", lambda data: FloorArea(1018, "TOTAL", excludes_garage=True))
+    [stored], _ = tasks.download_floorplans("100", [GOOD])
+    assert (stored.area_sqft, stored.area_excludes_garage) == (1018, True)
 
 
 def test_a_failed_or_non_image_download_is_skipped(minio, caplog):

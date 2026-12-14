@@ -40,6 +40,35 @@ def test_reads_the_printed_total(text, sqft):
     assert (area.sqft, area.source, area.problem) == (sqft, TOTAL, None)
 
 
+# Alembic 043: a total stated without its garage is marked, so the living
+# area does not take the garage off twice.
+@pytest.mark.parametrize("text, excludes", [
+    ("Total floor area 109.5 sq.m. (1,179 sq.ft.) approx", False),                # counts what it draws
+    ("TOTAL FLOOR AREA : 1176 sq.ft. (109.3 sq.m.) approx.\nGarage 4.82m x 2.59m", False),   # dimensions, no area
+    ("TOTAL FLOOR AREA : 1176 sq.ft. (109.3 sq.m.) approx.\nGarage 4.82 x 2.59m", False),
+    ("Total area: 1,026 sq ft (95.3 sq m) including garage", False),
+    ("GROUND FLOOR 600 sq.ft.\nGARAGE 150 sq.ft.\nTOTAL FLOOR AREA: 1176 sq.ft. (109.3 sq.m.) approx.",
+     False),                                                                        # a part before the total
+    ("Approximate total area(1)\n1018 ft?\n94.5 m?\nGarage\n152 ft?\n14.1 m?", True),   # GIRAFFE360
+    ("Approximate Area = 874 sq ft / 81.2 sq m\nGarage = 151 sq ft / 14 sq m\n"
+     "Total = 1025 sq ft / 95.2 sq m", True),
+    ("Approximate Area = 874 sq ft / 81.2 sq m (excluding garage)", True),
+    ("Approximate total area 847 ft? 78.7 m? (1) Excluding balconies, terraces and garage", True),
+    ("Approximate total area 847 ft? 78.7 m? (1) Excluding balconies and terraces", False),
+])
+def test_a_total_stated_without_its_garage_is_marked(text, excludes):
+    area = area_from_text(text)
+    assert (area.source, area.excludes_garage) == (TOTAL, excludes)
+
+
+def test_a_sum_of_rooms_never_counts_the_garage():
+    area = area_from_text("Kitchen 4.27m x 3.66m\nBed 3.20m x 2.90m\nGarage 5.30 x 2.50m")
+    assert (area.source, area.excludes_garage) == (ROOMS, True)
+    area = best_of(iter([FloorArea(664, ROOMS, rooms=5, excludes_garage=True), _total(720, False),
+                         _total(780, False)]))
+    assert (area.source, area.excludes_garage) == (ROOMS, True)
+
+
 # OCR text of production plans (GIRAFFE360, Matterport, Metropix), 26 November 2026.
 @pytest.mark.parametrize("text, sqft, confirmed", [
     # a unit lost: the pair 998 and 92.7 (x 10.764) is the total; the balconies after it are not

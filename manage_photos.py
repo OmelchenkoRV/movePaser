@@ -10,7 +10,7 @@ Usage:
     python manage_photos.py low-share
     python manage_photos.py floorplans [--listing ID ...] [--limit N] [--dry-run]
     python manage_photos.py floorplan-walls [--all] [--limit N]
-    python manage_photos.py floorplan-areas [--all | --without-total] [--limit N] [--dry-run]
+    python manage_photos.py floorplan-areas [--all | --without-total | --garage-unknown] [--limit N] [--dry-run]
     python manage_photos.py floorplan-rooms [--all] [--limit N] [--dry-run]
     python manage_photos.py floorplan-match [--listing ID ...] [--apply]
     python manage_photos.py embed [--listing ID ...] [--limit N] [--dry-run]
@@ -73,7 +73,10 @@ floorplan-areas  read the floor area of each stored floorplan that has none
           (FR-7.19, utils/floorplan_area.py): the total printed on it, or
           the sum of its rooms. Plans stored before the floorplan task read
           them, and plans that gave none, are read; --without-total also
-          reads again those that gave only their rooms' sum, and --all
+          reads again those that gave only their rooms' sum,
+          --garage-unknown those with a garage whose total was read
+          before it was known whether it counts the garage (Alembic 043,
+          the living area), and --all
           every plan, after a change to how areas are read. Lists the plans that
           gave no figure, with what OCR read about an area, and ends with
           how the sizes the plans give compare with the agents' sizes, and
@@ -550,14 +553,16 @@ SIZES_SHOWN = 10
 
 
 async def floorplan_areas(pool, everything: bool, limit: Optional[int], dry_run: bool,
-                          without_total: bool = False) -> int:
+                          without_total: bool = False, garage_unknown: bool = False) -> int:
     """FR-7.19: read the floor area of stored plans without one (with
-    without_total, also those with only their rooms' sum), or of every
-    plan, and compare the printed totals with the agents' sizes."""
+    without_total, also those with only their rooms' sum; with
+    garage_unknown, also those with a garage whose total may or may not
+    count it), or of every plan, and compare the printed totals with the
+    agents' sizes."""
     from db.repositories.floorplans import set_area, to_read
     from utils.floorplan_area import TOTAL, read_area
     async with pool.acquire() as conn:
-        todo = await to_read(conn, everything, limit, without_total)
+        todo = await to_read(conn, everything, limit, without_total, garage_unknown)
     if not todo:
         print("No stored floorplan is waiting for its floor area.")
         return 0
@@ -579,7 +584,7 @@ async def floorplan_areas(pool, everything: bool, limit: Optional[int], dry_run:
             print(f"  {key}: {area.problem}. OCR read: {seen}")
         if not dry_run:
             async with pool.acquire() as conn:
-                await set_area(conn, listing_id, key, area.sqft, area.source)
+                await set_area(conn, listing_id, key, area.sqft, area.source, area.excludes_garage)
     print(f"\nRead {len(todo)} floorplan(s): {counts[TOTAL]} printed a total, {counts['ROOMS']} gave their "
           f"rooms' sum, {counts['none']} gave no floor area, {counts['unread']} could not be read."
           + (" Dry run: nothing stored." if dry_run else ""))
@@ -1214,6 +1219,8 @@ def build_parser() -> argparse.ArgumentParser:
     which.add_argument("--all", action="store_true", help="read every plan again")
     which.add_argument("--without-total", action="store_true",
                        help="read again the plans that gave no total, only their rooms' sum or nothing")
+    which.add_argument("--garage-unknown", action="store_true",
+                       help="read again the plans with a garage whose total may or may not count it")
     fa.add_argument("--limit", type=int, help="at most this many plans")
     fa.add_argument("--dry-run", action="store_true", help="read the plans, store nothing")
 
@@ -1262,7 +1269,8 @@ async def run(args) -> int:
         if args.command == "floorplan-areas":
             if args.limit is not None and args.limit < 1:
                 raise UsageError("--limit must be at least 1")
-            return await floorplan_areas(pool, args.all, args.limit, args.dry_run, args.without_total)
+            return await floorplan_areas(pool, args.all, args.limit, args.dry_run, args.without_total,
+                                         args.garage_unknown)
         if args.command == "floorplan-rooms":
             if args.limit is not None and args.limit < 1:
                 raise UsageError("--limit must be at least 1")
