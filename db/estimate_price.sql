@@ -6,6 +6,7 @@
 --   SELECT * FROM estimate_price('93547062', 1.0);                         -- the estimate
 --   SELECT * FROM estimate_price('93547062', 1.0, 0.15, 3, false);         -- by total area instead
 --   SELECT * FROM offer_price('93547062', p_refurb_cost => 27000);          -- the most to offer (below)
+--   SELECT * FROM refurb_estimate('93547062');                             -- the works its viewings found
 --
 -- Areas come from the totals printed on the floorplans (listing_floorplans,
 -- area_source TOTAL). By default the living area is used, the total less
@@ -180,6 +181,51 @@ $$;
 
 
 -- ---------------------------------------------------------------------------
+-- A house's refurbishment estimate from what its viewings found (FR-11.4,
+-- FR-11.5; findings, Alembic 046): the sums of the low and of the high
+-- costs of its open and confirmed findings, optional ones left out. It is
+-- provisional while a counted finding is serious or a deal-breaker, waits
+-- for a specialist, or has no cost; why says which. Any listing of the
+-- house names it. db/repositories/viewings.py reads the same.
+--
+--   SELECT * FROM refurb_estimate('93547062');
+-- ---------------------------------------------------------------------------
+
+DROP FUNCTION IF EXISTS refurb_estimate(text);
+
+CREATE FUNCTION refurb_estimate(p_listing_id text)
+RETURNS TABLE (
+    dwelling_id  bigint,
+    low          integer,
+    high         integer,
+    findings     integer,       -- the findings counted
+    provisional  boolean,
+    why          text[]         -- what makes it provisional
+) LANGUAGE sql STABLE AS $$
+WITH house AS (
+    SELECT l.dwelling_id FROM listings l WHERE l.listing_id = p_listing_id
+), counted AS (
+    SELECT f.* FROM findings f JOIN house h ON h.dwelling_id = f.dwelling_id
+    WHERE f.status IN ('open', 'confirmed') AND NOT f.optional
+), reasons AS (
+    SELECT r, c.id FROM counted c, LATERAL unnest(ARRAY[
+        CASE WHEN c.severity IN ('serious', 'deal_breaker')
+             THEN replace(c.severity, '_', '-') || ': ' || c.description END,
+        CASE WHEN c.specialist IS NOT NULL THEN c.specialist || ' to look first: ' || c.description END,
+        CASE WHEN c.cost_low IS NULL THEN 'no cost yet: ' || c.description END]) AS r
+    WHERE r IS NOT NULL
+)
+SELECT h.dwelling_id,
+       (SELECT coalesce(sum(c.cost_low), 0) FROM counted c)::integer,
+       (SELECT coalesce(sum(c.cost_high), 0) FROM counted c)::integer,
+       (SELECT count(*) FROM counted)::integer,
+       EXISTS (SELECT 1 FROM reasons),
+       coalesce((SELECT array_agg(r ORDER BY id, r) FROM reasons), '{}')
+FROM house h;
+$$;
+
+
+-- ---------------------------------------------------------------------------
 -- The most to offer for a listing, so that the price, the stamp duty on it,
 -- the works, the legal fees and the survey leave a safety margin under what
 -- the house will be worth:
@@ -193,6 +239,13 @@ $$;
 -- p_opening_gap below the most, rounded down to £1,000. No max_offer when
 -- the costs and the margin leave nothing.
 --
+-- The works are p_refurb_cost when it is passed; else the house's estimate
+-- (refurb_estimate, FR-11.7): the middle of its range, or its high end with
+-- p_refurb_high; none without p_needs_refurb. refurb_from says which, and
+-- refurb_provisional whether the estimate used is provisional.
+--
+--   SELECT * FROM offer_price('93547062');                          -- the works its viewings found
+--   SELECT * FROM offer_price('93547062', p_refurb_high => true);   -- their high end
 --   SELECT * FROM offer_price('93547062', p_refurb_cost => 27000);
 --   SELECT * FROM offer_price('96025164', p_refurb_cost => 52000, p_higher_rates => true);
 --   SELECT * FROM offer_price('96271953', p_needs_refurb => false, p_value => 360000);
@@ -200,11 +253,15 @@ $$;
 
 DROP FUNCTION IF EXISTS offer_price(text, boolean, numeric, numeric, numeric, numeric, boolean, boolean, numeric,
                                     numeric, numeric, numeric, double precision, double precision, integer, boolean);
+DROP FUNCTION IF EXISTS offer_price(text, boolean, numeric, boolean, numeric, numeric, numeric, boolean, boolean,
+                                    numeric, numeric, numeric, numeric, double precision, double precision, integer,
+                                    boolean);
 
 CREATE FUNCTION offer_price(
     p_listing_id       text,
     p_needs_refurb     boolean          DEFAULT true,
-    p_refurb_cost      numeric          DEFAULT 0,       -- the works, when p_needs_refurb
+    p_refurb_cost      numeric          DEFAULT NULL,    -- the works; NULL: the house's estimate
+    p_refurb_high      boolean          DEFAULT false,   -- the estimate's high end, not its middle
     p_legal_fees       numeric          DEFAULT 2000,    -- conveyancing, searches, disbursements
     p_survey           numeric          DEFAULT 700,
     p_stamp_duty       numeric          DEFAULT NULL,    -- NULL: worked out at the offer
@@ -224,6 +281,8 @@ CREATE FUNCTION offer_price(
     estimate        numeric,    -- estimate_price, from the comparables' asking prices
     value           numeric,    -- what it will be worth: p_value, or the estimate less p_sold_discount
     refurb_cost     numeric,
+    refurb_from     text,       -- passed, estimate (the house's findings) or none
+    refurb_provisional boolean, -- the estimate used is provisional (refurb_estimate)
     stamp_duty      numeric,    -- at max_offer
     legal_fees      numeric,
     survey          numeric,
@@ -235,12 +294,22 @@ CREATE FUNCTION offer_price(
 ) LANGUAGE sql STABLE AS $$
 WITH e AS (
     SELECT * FROM estimate_price(p_listing_id, p_radius_km, p_size_tol, p_min_comps, p_living)
+), r AS (
+    SELECT * FROM refurb_estimate(p_listing_id)
 ), v AS (
     SELECT e.asking_price,
            e.estimate,
            round(coalesce(p_value, e.estimate * (1 - p_sold_discount))) AS value,
-           CASE WHEN p_needs_refurb THEN coalesce(p_refurb_cost, 0) ELSE 0 END AS refurb
-    FROM (SELECT 1) one LEFT JOIN e ON true
+           CASE WHEN NOT p_needs_refurb THEN 0
+                WHEN p_refurb_cost IS NOT NULL THEN p_refurb_cost
+                WHEN p_refurb_high THEN coalesce(r.high, 0)
+                ELSE coalesce((r.low + r.high) / 2.0, 0) END AS refurb,
+           CASE WHEN NOT p_needs_refurb THEN 'none'
+                WHEN p_refurb_cost IS NOT NULL THEN 'passed'
+                WHEN coalesce(r.findings, 0) > 0 THEN 'estimate'
+                ELSE 'none' END AS refurb_from,
+           p_needs_refurb AND p_refurb_cost IS NULL AND coalesce(r.provisional, false) AS refurb_provisional
+    FROM (SELECT 1) one LEFT JOIN e ON true LEFT JOIN r ON true
 ), budget AS (                  -- what the price and its stamp duty may take together
     SELECT v.*, v.value - v.refurb - p_legal_fees - p_survey - p_margin AS for_price
     FROM v
@@ -257,6 +326,8 @@ SELECT p_listing_id,
        best.estimate,
        best.value,
        best.refurb,
+       best.refurb_from,
+       best.refurb_provisional,
        coalesce(p_stamp_duty, stamp_duty(best.max_offer, p_higher_rates, p_first_time_buyer)),
        p_legal_fees,
        p_survey,

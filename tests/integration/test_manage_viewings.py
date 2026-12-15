@@ -74,6 +74,8 @@ async def test_findings_are_recorded_changed_dismissed_and_shown(db, minio, tmp_
     assert "confirmed · moderate · damp · bathroom   £1,000–£2,000" in out
     assert "ask first: surveyor" in out and "photos: IMG_0001.jpg" in out
     assert "dismissed · cosmetic · garden_fences   £2,000" in out
+    assert "Estimate: £1,000–£2,000 from 1 finding(s), PROVISIONAL" in out           # the fences are dismissed
+    assert "surveyor to look first: Mould on the ceiling" in out
     assert await run("change", 2147483647, "--status", "fixed") == 1
 
 
