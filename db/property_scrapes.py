@@ -160,7 +160,9 @@ class PropertyScrapesManager:
         Returns:
             List of dicts with listing_id, latest_scrape, previous_scrape, hash_changed
         """
-        since_clause = "AND ls.scraped_at >= $1" if since else ""
+        # Inside latest_scrapes, where listing_scrapes has no alias: an
+        # "ls." here failed every call with a since date.
+        since_clause = "AND scraped_at >= $1" if since else ""
         params = [since, limit] if since else [limit]
 
         async with self.pool.acquire() as conn:
@@ -361,10 +363,10 @@ class PropertyScrapesManager:
                             ) as row_num
                         FROM listing_scrapes
                     ) ranked
-                    WHERE scraped_at < now() - interval '%s days'
-                    AND row_num > %s
+                    WHERE scraped_at < now() - make_interval(days => $1)
+                    AND row_num > $2
                 )
-            """ % (older_than_days, keep_latest_per_property))
+            """, older_than_days, keep_latest_per_property)
 
             # Parse result string like "DELETE 42" to get count
             deleted_count = int(result.split()[-1]) if result.split() else 0
