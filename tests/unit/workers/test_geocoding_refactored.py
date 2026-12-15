@@ -380,6 +380,26 @@ class TestPostcodesIOClient:
         assert found["RG30 000"] == (51.4, -1.0) and found["RG30 9ZZ"] is None and len(found) == 151
 
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status, payload, expected", [
+        (200, {"status": 200, "result": {"postcode": "RG2 1AT", "year_terminated": 2026, "latitude": 51.43,
+                                         "longitude": -0.96}}, (51.43, -0.96)),
+        (404, {"status": 404, "error": "Terminated postcode not found"}, None),
+    ])
+    async def test_fr123_a_retired_postcode_keeps_its_last_coordinates(self, status, payload, expected):
+        response = MagicMock()
+        response.status = status
+        response.raise_for_status = MagicMock()
+        response.json = AsyncMock(return_value=payload)
+        response.__aenter__ = AsyncMock(return_value=response)
+        response.__aexit__ = AsyncMock(return_value=False)
+        session = MagicMock()
+        session.get = MagicMock(return_value=response)
+
+        assert await PostcodesIOClient(session=session).lookup_retired_postcode("RG2 1AT") == expected
+        session.get.assert_called_once_with("https://api.postcodes.io/terminated_postcodes/RG2%201AT")
+
+
 # ============================================================================
 # Tests for Repositories
 # ============================================================================

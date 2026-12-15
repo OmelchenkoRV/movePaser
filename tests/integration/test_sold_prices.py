@@ -32,7 +32,8 @@ async def pool():
 
 @pytest.fixture
 def located(monkeypatch):
-    """postcodes.io, answering for ZZ9 postcodes and not knowing the rest."""
+    """postcodes.io, answering for ZZ9 postcodes, knowing ZY8 1AA only as a
+    retired postcode, and not knowing the rest."""
     asked = []
 
     class Client:
@@ -45,6 +46,9 @@ def located(monkeypatch):
         async def lookup_postcodes(self, postcodes):
             asked.extend(postcodes)
             return {p: ((51.45, -1.02) if p.startswith("ZZ9") else None) for p in postcodes}
+
+        async def lookup_retired_postcode(self, postcode):
+            return (51.46, -1.03) if postcode == "ZY8 1AA" else None
 
     monkeypatch.setattr(cli, "postcodes_client", Client)
     return asked
@@ -94,13 +98,23 @@ async def test_ac55_a_month_s_file_adds_changes_and_deletes_and_twice_changes_no
 async def test_a_sale_whose_postcode_changes_is_placed_again(pool, located, tmp_path, capsys):
     repo = SoldPriceRepository(pool)
     first = tmp_path / "a.csv"
-    first.write_text(_line(0, 340000, postcode="ZY8 1AA"))
+    first.write_text(_line(0, 340000, postcode="ZY8 1AA") + _line(1, 300000, postcode="ZY8 2BB")
+                     + _line(2, 280000, postcode=""))
     await cli.load(repo, [], str(first), ["ZY8"])
-    assert "Coordinates: 0 of 1 postcodes found, 0 sales placed; not known: ZY8 1AA" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "1 without a postcode (land and new plots), skipped" in out and "not read" not in out
+    assert "Coordinates: 0 of 2 postcodes found, 1 more as retired postcodes, 1 sales placed; not known: ZY8 2BB" \
+        in out
+    assert await pool.fetchval("SELECT postcode_retired FROM sold_prices WHERE transaction_id = $1::uuid", IDS[0])
+
     again = tmp_path / "b.csv"
     again.write_text(_line(0, 340000, postcode="ZZ9 9AC", status="C"))
     await cli.update(repo, str(again), ["ZY8", "ZZ9"])
     assert (await _stored(pool))[IDS[0]] == (340000, "ZZ9 9AC", 51.45)
+    assert not await pool.fetchval("SELECT postcode_retired FROM sold_prices WHERE transaction_id = $1::uuid", IDS[0])
+
+    await cli.summary(repo)
+    assert "Retired" in capsys.readouterr().out
 
 
 async def test_the_districts_are_those_the_listings_were_placed_in(pool, capsys):

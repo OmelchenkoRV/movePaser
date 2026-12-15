@@ -40,7 +40,6 @@ def test_a_yearly_row_has_no_status_and_is_an_addition():
     ({"category": "C"}, "category 'C'"),
     ({"status": "Z"}, "record status 'Z'"),
     ({"price": "a lot"}, "invalid literal"),
-    ({"postcode": ""}, "no postcode"),
     ({"county": None, "category": None, "status": None}, "13 fields"),
 ])
 def test_a_malformed_row_is_refused(changes, problem):
@@ -59,11 +58,12 @@ def test_the_district_is_the_outward_code(postcode, outward):
 def test_a_load_keeps_the_sales_of_its_districts_and_every_deletion():
     other = "{0D1C2B3A-4E5F-4A6B-8C7D-0123456789AC}"
     lines = [",".join(f'"{f}"' for f in row) for row in (
-        _row(), _row(id=other, postcode="ZY8 1AA"), _row(id=other, postcode="", status="D"), _row(type="X"))]
+        _row(), _row(id=other, postcode="ZY8 1AA"), _row(id=other, postcode="", status="D"), _row(type="X"),
+        _row(id=other, postcode=""))]
     reading = Reading()
     found = list(sales_in(lines + [""], ["zz9"], reading))
     assert [(s.postcode, s.status) for s in found] == [("ZZ9 9AA", "A"), ("", "D")]
-    assert (reading.read, reading.kept, reading.unreadable) == (4, 2, 1)
+    assert (reading.read, reading.kept, reading.no_postcode, reading.unreadable) == (5, 2, 1, 1)
     assert reading.problems == ["line 4: property type 'X'"]
 
 

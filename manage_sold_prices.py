@@ -16,7 +16,8 @@ load         the yearly files, 2022 to this year unless years are named,
 update       the current month's file: the sales lodged in the month, and
              changes to and deletions of earlier ones. Run it monthly.
 coordinates  give the sales without coordinates those of their postcode
-             (postcodes.io); load and update end with it.
+             (postcodes.io), or a retired postcode's last ones, marking
+             the sale postcode_retired; load and update end with it.
 summary      the sales stored, by postcode district.
 
 --file reads a file downloaded already instead, such as one put in
@@ -78,6 +79,8 @@ def _report(name: str, districts: Sequence[str], reading: Reading, applied: Appl
     print(f"{name}: {reading.read:,} rows read, {reading.kept:,} kept in {', '.join(districts)}: "
           f"{applied.added:,} added, {applied.changed:,} changed, {applied.unchanged:,} unchanged, "
           f"{applied.deleted:,} deleted")
+    if reading.no_postcode:
+        print(f"  {reading.no_postcode:,} without a postcode (land and new plots), skipped")
     if reading.unreadable:
         print(f"  {reading.unreadable:,} rows not read: {'; '.join(reading.problems)}")
 
@@ -132,7 +135,8 @@ def postcodes_client():
 
 
 async def coordinates(repo: SoldPriceRepository) -> int:
-    """Give the sales without coordinates those of their postcode."""
+    """Give the sales without coordinates those of their postcode, or the
+    last ones of a postcode since retired, marked so."""
     postcodes = await repo.without_coordinates()
     if not postcodes:
         print("Coordinates: every sale has them")
@@ -140,13 +144,21 @@ async def coordinates(repo: SoldPriceRepository) -> int:
     try:
         async with postcodes_client() as client:
             found = await client.lookup_postcodes(postcodes)
+            missing = [p for p in postcodes if not found.get(p)]
+            retired = {}
+            for postcode in missing:
+                where = await client.lookup_retired_postcode(postcode)
+                if where:
+                    retired[postcode] = where
     except Exception as e:          # postcodes.io down: the next run tries again
         print(f"Coordinates: {len(postcodes):,} postcodes not looked up: {e}")
         return 1
     located = {p: c for p, c in found.items() if c}
-    placed = await repo.set_coordinates(located)
-    unknown = sorted(set(postcodes) - set(located))
-    print(f"Coordinates: {len(located):,} of {len(postcodes):,} postcodes found, {placed:,} sales placed"
+    placed = await repo.set_coordinates(located) + await repo.set_coordinates(retired, retired=True)
+    unknown = sorted(set(missing) - set(retired))
+    print(f"Coordinates: {len(located):,} of {len(postcodes):,} postcodes found"
+          + (f", {len(retired):,} more as retired postcodes" if retired else "")
+          + f", {placed:,} sales placed"
           + (f"; not known: {', '.join(unknown[:10])}{' ...' if len(unknown) > 10 else ''}" if unknown else ""))
     return 0
 
@@ -156,10 +168,10 @@ async def summary(repo: SoldPriceRepository) -> int:
     if not rows:
         print("No sales stored: run load")
         return 0
-    print(f"{'District':<9} {'Sales':>7} {'Cat. A':>7} {'From':<10} {'To':<10} {'Located':>7}")
+    print(f"{'District':<9} {'Sales':>7} {'Cat. A':>7} {'From':<10} {'To':<10} {'Located':>7} {'Retired':>7}")
     for r in rows:
         print(f"{r['district']:<9} {r['sales']:>7,} {r['category_a']:>7,} {r['first']:%Y-%m-%d} "
-              f"{r['last']:%Y-%m-%d} {r['located']:>7,}")
+              f"{r['last']:%Y-%m-%d} {r['located']:>7,} {r['retired']:>7,}")
     print(ATTRIBUTION)
     return 0
 
