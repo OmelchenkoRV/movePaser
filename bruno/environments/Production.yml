@@ -3,7 +3,7 @@ variables:
   - name: baseUrl
     value: ntfy.my-scrape.co.uk/api
   - name: listingId
-    value: "94657419"
+    value: "96025164"
   - name: viewingId
     value: "1"
   - secret: true
