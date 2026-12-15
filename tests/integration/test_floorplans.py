@@ -60,6 +60,13 @@ def downloads(monkeypatch):
     return calls, fail
 
 
+async def _view(conn, listing_ids):
+    """{listing_id: (size, living area)} as v_plan_sizes (Alembic 047) gives them to SQL."""
+    rows = await conn.fetch("SELECT listing_id, size_sqft, living_sqft FROM v_plan_sizes "
+                            "WHERE listing_id = ANY($1::text[])", list(listing_ids))
+    return {r["listing_id"]: (r["size_sqft"], r["living_sqft"]) for r in rows}
+
+
 async def test_the_task_stores_each_plan_once(db, downloads):
     calls, _ = downloads
     result = await floorplans_handler({"listing_id": IDS[0], "floorplan_urls": [PLAN_A]})
@@ -239,6 +246,7 @@ async def test_fr414_a_listing_s_plans_give_its_size_when_every_one_prints_the_s
         await record(conn, IDS[0], [(f"floorplans/{IDS[0]}/{n}.png", f"https://media/{n}", None, sqft, source)
                                     for n, (sqft, source) in enumerate(plans)])
         assert await measured_sizes(conn, [IDS[0]]) == {IDS[0]: measured}
+        assert (await _view(conn, [IDS[0]]))[IDS[0]][0] == measured
     features = await MatchRepository(db).features(IDS[0])
     assert (features["measured_size"], features["size"]) == (measured, 1020)
 
@@ -357,6 +365,7 @@ async def test_fr414_a_listing_s_plans_give_its_living_area_too(db, capsys):
                                     StoredPlan(f"floorplans/{IDS[1]}/c.png", "https://media/3", None, 874, "TOTAL",
                                                [], False)])
         assert await measured_livings(conn, IDS[:2]) == {IDS[0]: 912, IDS[1]: None}    # one plan's rooms not read
+        assert await _view(conn, IDS[:2]) == {IDS[0]: (1181, 912), IDS[1]: (874, None)}
     features = await MatchRepository(db).features(IDS[0])
     assert (features["measured_size"], features["measured_living"], features["size"]) == (1181, 912, 893)
 
@@ -375,6 +384,7 @@ async def test_fr414_the_plan_of_the_whole_house_gives_its_living_area_and_size_
         assert await measured_sizes(conn, [IDS[0]]) == {IDS[0]: 908}
         assert await measured_livings(conn, [IDS[0]]) == {IDS[0]: 908}
         assert await measured_grosses(conn, [IDS[0]]) == {IDS[0]: 1060}
+        assert await _view(conn, [IDS[0]]) == {IDS[0]: (908, 908)}
 
 
 async def test_fr414_a_plan_printing_its_garage_apart_gives_its_size_with_the_garage_too(db, capsys):
@@ -422,6 +432,7 @@ async def test_fr414_a_house_drawn_with_its_garage_apart_gives_its_living_area_a
         assert await measured_sizes(conn, [IDS[0]]) == {IDS[0]: 702}
         assert await measured_livings(conn, [IDS[0]]) == {IDS[0]: 702}
         assert await measured_grosses(conn, [IDS[0]]) == {IDS[0]: 854}
+        assert await _view(conn, [IDS[0]]) == {IDS[0]: (702, 702)}
     features = await MatchRepository(db).features(IDS[0])
     assert (features["measured_size"], features["measured_living"], features["measured_gross"]) == (702, 702, 854)
 
@@ -436,6 +447,7 @@ async def test_fr414_a_house_s_plan_printed_twice_gives_its_living_area_and_size
         assert await measured_sizes(conn, [IDS[0]]) == {IDS[0]: 857}
         assert await measured_livings(conn, [IDS[0]]) == {IDS[0]: 857}
         assert await measured_grosses(conn, [IDS[0]]) == {IDS[0]: 1007}
+        assert await _view(conn, [IDS[0]]) == {IDS[0]: (857, 857)}
 
 
 async def test_compare_shows_each_listing_s_floor_area(db, capsys):

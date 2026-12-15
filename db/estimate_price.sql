@@ -3,16 +3,23 @@
 -- file in DataGrip), then:
 --
 --   SELECT * FROM neighbour_comps('93547062', 1.0) ORDER BY price_per_m2;  -- the comparables
---   SELECT * FROM estimate_price('93547062', 1.0);                         -- the estimate
---   SELECT * FROM estimate_price('93547062', 1.0, 0.15, 3, false);         -- by total area instead
+--   SELECT * FROM estimate_price('93547062');                              -- the estimate
+--   SELECT * FROM estimate_price('93547062', 2.0, 0.25);                   -- a search of your own
+--   SELECT * FROM estimate_price('93547062', p_living => false);           -- by total area instead
 --   SELECT * FROM offer_price('93547062', p_refurb_cost => 27000);          -- the most to offer (below)
 --   SELECT * FROM refurb_estimate('93547062');                             -- the works its viewings found
 --
--- Areas come from the totals printed on the floorplans (listing_floorplans,
--- area_source TOTAL). By default the living area is used, the total less
--- the garage and porch (Alembic 043), as an EPC or a surveyor measures;
--- p_living => false uses the total, garage and porch included. A listing
--- without the area chosen is left out. Prices are asking prices.
+-- A house's area is the one its plans give it, as the location rule
+-- settles it (v_plan_sizes, Alembic 047): by default the living area, the
+-- total less the garage and porch (Alembic 043), as an EPC or a surveyor
+-- measures; p_living => false takes the total. Where the plans settle no
+-- area, the agent's size counts instead (area_from says which); a house
+-- with neither is left out. Prices are asking prices.
+--
+-- estimate_price looks for comparables within 1 km and 15% of the area;
+-- with fewer than p_min_comps it widens the search to 2 km and 25%, then
+-- 3 km and 25%, and says which it used (radius_km, size_tol). A radius or
+-- a tolerance passed searches that once.
 
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer);
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean);
@@ -31,45 +38,44 @@ CREATE FUNCTION neighbour_comps(
     bedrooms        text,
     price           bigint,
     status          text,
-    total_sqft      integer,
-    living_sqft     integer,
+    total_sqft      integer,    -- the size its plans give it, or NULL
+    living_sqft     integer,    -- the living area its plans give it, or NULL
     m2              numeric,    -- of the area chosen
     price_per_m2    numeric,
     distance_km     numeric,
-    url             text
+    url             text,
+    area_from       text        -- plan, or agent: the agent's size, the plans settling none
 ) LANGUAGE sql STABLE AS $$
-WITH fp AS (
-    SELECT lf.listing_id,
-           max(lf.area_sqft)        AS total_sqft,
-           max(lf.living_area_sqft) AS living_sqft
-    FROM listing_floorplans lf
-    WHERE lf.area_source = 'TOTAL'
-    GROUP BY lf.listing_id
-), area AS (
-    SELECT fp.*, CASE WHEN p_living THEN fp.living_sqft ELSE fp.total_sqft END AS sqft
-    FROM fp
-), me AS (
-    SELECT s.latitude, s.longitude, s.offer_type, s.dwelling_id, a.sqft
+WITH area AS (
+    SELECT s.*,
+           ps.size_sqft   AS plan_total,
+           ps.living_sqft AS plan_living,
+           coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END,
+                    NULLIF(s.size, 0))::numeric AS sqft,
+           CASE WHEN (CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END) IS NOT NULL THEN 'plan'
+                WHEN s.size > 0 THEN 'agent' END AS area_from
     FROM properties_summary s
-    JOIN area a ON a.listing_id = s.listing_id
-    WHERE s.listing_id = p_listing_id AND a.sqft IS NOT NULL
+    LEFT JOIN v_plan_sizes ps ON ps.listing_id = s.listing_id
+), me AS (
+    SELECT a.latitude, a.longitude, a.offer_type, a.dwelling_id, a.sqft
+    FROM area a
+    WHERE a.listing_id = p_listing_id AND a.sqft IS NOT NULL
 ), near AS (
     SELECT p.listing_id, p.dwelling_id, p.display_address, p.property_type,
            p.bedrooms, p.price, p.status, p.url, p.created_at,
-           a.total_sqft, a.living_sqft, a.sqft,
+           p.plan_total, p.plan_living, p.sqft, p.area_from,
            6371 * 2 * asin(sqrt(
                power(sin(radians(p.latitude - me.latitude) / 2), 2)
                + cos(radians(me.latitude)) * cos(radians(p.latitude))
                * power(sin(radians(p.longitude - me.longitude) / 2), 2))) AS km
-    FROM properties_summary p
-    JOIN area a ON a.listing_id = p.listing_id
+    FROM area p
     CROSS JOIN me
     WHERE p.listing_id <> p_listing_id
       AND p.offer_type IS NOT DISTINCT FROM me.offer_type          -- sales with sales
       AND (me.dwelling_id IS NULL
            OR p.dwelling_id IS DISTINCT FROM me.dwelling_id)        -- not the same house
       AND p.price > 0
-      AND a.sqft BETWEEN me.sqft * (1 - p_size_tol) AND me.sqft * (1 + p_size_tol)
+      AND p.sqft BETWEEN me.sqft * (1 - p_size_tol) AND me.sqft * (1 + p_size_tol)
       -- cheap box first, exact distance below
       AND abs(p.latitude  - me.latitude)  < p_radius_km / 111.0
       AND abs(p.longitude - me.longitude) < p_radius_km / (111.0 * cos(radians(me.latitude)))
@@ -81,12 +87,13 @@ SELECT DISTINCT ON (coalesce(n.dwelling_id::text, n.listing_id))     -- each hou
        n.bedrooms::text,
        n.price,
        n.status::text,
-       n.total_sqft,
-       n.living_sqft,
+       n.plan_total,
+       n.plan_living,
        round(n.sqft / 10.764, 1),
        round(n.price / (n.sqft / 10.764)),
        round(n.km::numeric, 2),
-       n.url
+       n.url,
+       n.area_from
 FROM near n
 WHERE n.km <= p_radius_km
 ORDER BY coalesce(n.dwelling_id::text, n.listing_id), n.created_at DESC;  -- latest listing
@@ -95,40 +102,60 @@ $$;
 
 CREATE FUNCTION estimate_price(
     p_listing_id text,
-    p_radius_km  double precision DEFAULT 1.0,
-    p_size_tol   double precision DEFAULT 0.15,
+    p_radius_km  double precision DEFAULT NULL,  -- NULL: 1 km, widened when too few
+    p_size_tol   double precision DEFAULT NULL,  -- NULL: 0.15, widened when too few
     p_min_comps  integer          DEFAULT 3,     -- fewer comparables: no estimate
     p_living     boolean          DEFAULT true
 ) RETURNS TABLE (
     listing_id          text,
     asking_price        bigint,
-    total_m2            numeric,
-    living_m2           numeric,
+    total_m2            numeric,   -- the size its plans give it, or NULL
+    living_m2           numeric,   -- the living area its plans give it, or NULL
     comps               integer,
     median_price_per_m2 numeric,
     estimate            numeric,   -- median £/m² × the listing's area
     estimate_low        numeric,   -- 25th percentile £/m² × area
     estimate_high       numeric,   -- 75th percentile £/m² × area
-    asking_vs_estimate  numeric    -- % the asking price is above (+) or below (-) the estimate
+    asking_vs_estimate  numeric,   -- % the asking price is above (+) or below (-) the estimate
+    area_m2             numeric,   -- the area valued
+    area_from           text,      -- plan, or agent: the agent's size, the plans settling none
+    radius_km           double precision,  -- the search that gave the comparables
+    size_tol            double precision
 ) LANGUAGE sql STABLE AS $$
 WITH me AS (
     SELECT s.price,
-           max(lf.area_sqft) / 10.764        AS total_m2,
-           max(lf.living_area_sqft) / 10.764 AS living_m2
+           ps.size_sqft / 10.764   AS total_m2,
+           ps.living_sqft / 10.764 AS living_m2,
+           coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END,
+                    NULLIF(s.size, 0))::numeric / 10.764 AS m2,
+           CASE WHEN (CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END) IS NOT NULL THEN 'plan'
+                WHEN s.size > 0 THEN 'agent' END AS area_from
     FROM properties_summary s
-    JOIN listing_floorplans lf
-      ON lf.listing_id = s.listing_id AND lf.area_source = 'TOTAL'
+    LEFT JOIN v_plan_sizes ps ON ps.listing_id = s.listing_id
     WHERE s.listing_id = p_listing_id
-    GROUP BY s.price
-), c AS (
-    SELECT count(*)::int AS n,
-           percentile_cont(0.25) WITHIN GROUP (ORDER BY nc.price_per_m2) AS q1,
-           percentile_cont(0.50) WITHIN GROUP (ORDER BY nc.price_per_m2) AS q2,
-           percentile_cont(0.75) WITHIN GROUP (ORDER BY nc.price_per_m2) AS q3
-    FROM neighbour_comps(p_listing_id, p_radius_km, p_size_tol, p_living) nc
+), steps (step, km, tol) AS (
+    SELECT * FROM (VALUES (1, 1.0::float8, 0.15::float8), (2, 2.0, 0.25), (3, 3.0, 0.25)) v
+    WHERE p_radius_km IS NULL AND p_size_tol IS NULL
+    UNION ALL
+    SELECT 1, coalesce(p_radius_km, 1.0), coalesce(p_size_tol, 0.15)
+    WHERE p_radius_km IS NOT NULL OR p_size_tol IS NOT NULL
+), tried AS (
+    SELECT s.step, s.km, s.tol, c.*
+    FROM steps s
+    CROSS JOIN LATERAL (
+        SELECT count(*)::int AS n,
+               percentile_cont(0.25) WITHIN GROUP (ORDER BY nc.price_per_m2) AS q1,
+               percentile_cont(0.50) WITHIN GROUP (ORDER BY nc.price_per_m2) AS q2,
+               percentile_cont(0.75) WITHIN GROUP (ORDER BY nc.price_per_m2) AS q3
+        FROM neighbour_comps(p_listing_id, s.km, s.tol, p_living) nc
+    ) c
+), c AS (                       -- the first search with enough, else the widest
+    SELECT * FROM tried
+    ORDER BY tried.n >= p_min_comps DESC,
+             CASE WHEN tried.n >= p_min_comps THEN tried.step ELSE -tried.step END
+    LIMIT 1
 ), ok AS (
-    SELECT c.n, me.price, me.total_m2, me.living_m2,
-           CASE WHEN p_living THEN me.living_m2 ELSE me.total_m2 END AS m2,
+    SELECT c.n, c.km, c.tol, me.price, me.total_m2, me.living_m2, me.m2, me.area_from,
            CASE WHEN c.n >= p_min_comps THEN c.q1 END AS q1,
            CASE WHEN c.n >= p_min_comps THEN c.q2 END AS q2,
            CASE WHEN c.n >= p_min_comps THEN c.q3 END AS q3
@@ -143,7 +170,11 @@ SELECT p_listing_id,
        round((ok.q2 * ok.m2)::numeric, -3),
        round((ok.q1 * ok.m2)::numeric, -3),
        round((ok.q3 * ok.m2)::numeric, -3),
-       round((100 * (ok.price / (ok.q2 * ok.m2) - 1))::numeric, 1)
+       round((100 * (ok.price / (ok.q2 * ok.m2) - 1))::numeric, 1),
+       round(ok.m2, 1),
+       ok.area_from,
+       ok.km,
+       ok.tol
 FROM ok;
 $$;
 
@@ -271,8 +302,8 @@ CREATE FUNCTION offer_price(
     p_sold_discount    numeric          DEFAULT 0.04,    -- asking prices over sold prices
     p_value            numeric          DEFAULT NULL,    -- your own value; NULL: from the estimate
     p_opening_gap      numeric          DEFAULT 0.03,    -- the opening offer, below the most
-    p_radius_km        double precision DEFAULT 1.0,
-    p_size_tol         double precision DEFAULT 0.15,
+    p_radius_km        double precision DEFAULT NULL,    -- NULL: widened when too few (estimate_price)
+    p_size_tol         double precision DEFAULT NULL,
     p_min_comps        integer          DEFAULT 3,
     p_living           boolean          DEFAULT true
 ) RETURNS TABLE (
@@ -290,7 +321,11 @@ CREATE FUNCTION offer_price(
     all_in          numeric,    -- max_offer and every cost
     max_offer       numeric,
     opening_offer   numeric,
-    asking_vs_max   numeric     -- % the asking price is above (+) or below (-) max_offer
+    asking_vs_max   numeric,    -- % the asking price is above (+) or below (-) max_offer
+    comps           integer,    -- the estimate's comparables, and the search that found them
+    radius_km       double precision,
+    size_tol        double precision,
+    area_from       text        -- plan, or agent: the agent's size, the plans settling none
 ) LANGUAGE sql STABLE AS $$
 WITH e AS (
     SELECT * FROM estimate_price(p_listing_id, p_radius_km, p_size_tol, p_min_comps, p_living)
@@ -299,6 +334,7 @@ WITH e AS (
 ), v AS (
     SELECT e.asking_price,
            e.estimate,
+           e.comps, e.radius_km, e.size_tol, e.area_from,
            round(coalesce(p_value, e.estimate * (1 - p_sold_discount))) AS value,
            CASE WHEN NOT p_needs_refurb THEN 0
                 WHEN p_refurb_cost IS NOT NULL THEN p_refurb_cost
@@ -336,6 +372,10 @@ SELECT p_listing_id,
            + best.refurb + p_legal_fees + p_survey,
        best.max_offer,
        floor(best.max_offer * (1 - p_opening_gap) / 1000) * 1000,
-       round(100 * (best.asking_price::numeric / NULLIF(best.max_offer, 0) - 1), 1)
+       round(100 * (best.asking_price::numeric / NULLIF(best.max_offer, 0) - 1), 1),
+       best.comps,
+       best.radius_km,
+       best.size_tol,
+       best.area_from
 FROM best;
 $$;
