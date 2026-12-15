@@ -202,3 +202,41 @@ async def test_fr112_a_viewing_s_folder_is_uploaded_and_recorded_once(db, tmp_pa
     again = await upload_photos(repo, minio, "bucket", moved, tmp_path)
     assert (again.stored, again.skipped, minio.objects) == ([], ["IMG_0001.jpg", "IMG_0002.jpg"], {})
     assert len(await repo.photos(viewing["id"])) == 2
+
+
+async def test_fr118_what_an_email_card_shows_of_a_viewed_house(db):
+    from db.repositories.viewings import viewing_summaries
+
+    a, b, c = IDS[0], IDS[1], IDS[2]
+    await _scraped(db, a, "ITEST-M-ROMANS", ago=timedelta(days=2))
+    await _scraped(db, b, "ITEST-M-DAVIS", ago=timedelta(days=1))
+    await _scraped(db, c, "ITEST-M-ROMANS", building="Itest Other Road")
+    await DwellingRepository(db).confirm(a, b)
+    repo = ViewingRepository(db)
+    await repo.add_viewing(a, date(2026, 12, 5), impression="maybe")
+    await repo.add_viewing(b, VIEWED_ON, impression="go_on")
+    await repo.add_finding(a, category="roof", severity="moderate", description="Worn felt", cost_low=3000,
+                           cost_high=5000)
+    await repo.add_finding(a, category="cracks", severity="deal_breaker", description="Subsidence")
+    await repo.add_finding(a, category="windows", severity="serious", description="Blown units", cost_low=2000,
+                           cost_high=4000, status="dismissed")
+
+    async with db.acquire() as conn:
+        found = await viewing_summaries(conn, [a, b, c])
+    assert set(found) == {a, b}                                         # c's house was never viewed
+    card = found[b]
+    assert (card["last_viewed"], card["impression"], card["viewings"]) == (VIEWED_ON, "go_on", 2)
+    assert [f["description"] for f in card["findings"]] == ["Subsidence", "Worn felt"]   # gravest first, dismissed out
+    assert card["deal_breakers"] == ["Subsidence"]
+    assert (card["estimate"]["low"], card["estimate"]["high"], card["estimate"]["provisional"]) == (3000, 5000, True)
+    from workers.email.models import ChangeType, PropertySnapshot
+    from workers.email.repositories import PropertyRepository
+    snapshot = PropertySnapshot(snapshot_id=1, listing_id=a, url="https://example", price=300000, bedrooms="3",
+                                property_type="Semi-detached house", offer_type="For sale", status=None,
+                                display_address="Itest", description="", added_on=None, reduced_on=None,
+                                created_at=datetime.now(), change_type=ChangeType.NEW)
+    async with db.acquire() as conn:
+        await PropertyRepository(conn)._mark_viewed([snapshot])
+    assert snapshot.viewing_badge_text == "VIEWED 13 DEC · DEAL-BREAKER"
+    assert snapshot.viewing_lines[:3] == ["Viewed 13 Dec 2026 · go on · 2 viewings",
+                                          "Estimate: £3,000–£5,000 · provisional", "Deal-breaker: Subsidence"]

@@ -494,3 +494,38 @@ class ViewingRepository:
             await conn.executemany(
                 "INSERT INTO finding_photos (finding_id, photo_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
                 [(finding_id, i) for i in sorted(set(ids))])
+
+
+# FR-11.8: findings on an email card, the gravest first.
+_SEVERITY_ORDER = "CASE f.severity WHEN 'deal_breaker' THEN 0 WHEN 'serious' THEN 1 WHEN 'moderate' THEN 2 ELSE 3 END"
+
+
+async def viewing_summaries(conn, listing_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """FR-11.8: for each of listing_ids whose house was viewed, what its
+    email card shows: {"last_viewed", "impression", "viewings" (how many),
+    "findings" (open and confirmed, the gravest first: severity, category,
+    description, cost_low, cost_high, optional), "deal_breakers"
+    (descriptions) and "estimate" (as ViewingRepository.estimate)}.
+    Listings of houses never viewed are not in it."""
+    rows = await conn.fetch(
+        """SELECT l.listing_id, l.dwelling_id FROM listings l
+           WHERE l.listing_id = ANY($1::text[])
+             AND EXISTS (SELECT 1 FROM viewings v WHERE v.dwelling_id = l.dwelling_id)""", list(listing_ids))
+    houses: Dict[int, Dict[str, Any]] = {}
+    for dwelling_id in {r["dwelling_id"] for r in rows}:
+        viewings = await conn.fetch(
+            "SELECT viewed_on, impression FROM viewings WHERE dwelling_id = $1 ORDER BY viewed_on DESC, id DESC",
+            dwelling_id)
+        findings = [dict(r) for r in await conn.fetch(
+            f"""SELECT f.severity, f.category, f.description, f.cost_low, f.cost_high, f.optional
+                FROM findings f WHERE f.dwelling_id = $1 AND f.status IN ('open', 'confirmed')
+                ORDER BY {_SEVERITY_ORDER}, f.id""", dwelling_id)]
+        houses[dwelling_id] = {
+            "last_viewed": viewings[0]["viewed_on"],
+            "impression": viewings[0]["impression"],
+            "viewings": len(viewings),
+            "findings": findings,
+            "deal_breakers": [f["description"] for f in findings if f["severity"] == "deal_breaker"],
+            "estimate": dict(await conn.fetchrow(_ESTIMATE_SQL, dwelling_id)),
+        }
+    return {r["listing_id"]: houses[r["dwelling_id"]] for r in rows}

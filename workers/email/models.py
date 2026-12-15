@@ -16,6 +16,10 @@ from utils.description_flags import DEFAULT_FLAGS, FlagPhrases
 RECENT_REDUCTION_WINDOW = timedelta(days=7)
 
 
+# FR-11.8: open findings listed on a viewed house's card; the rest are counted.
+VIEWING_FINDINGS_SHOWN = 6
+
+
 class ChangeType(str, Enum):
     """Types of property changes"""
     NEW = 'new'
@@ -116,8 +120,62 @@ class PropertySnapshot:
     # is left out of the email, so only other verdicts reach a card.
     verdict: Optional[str] = None
 
+    # FR-11.8: what the viewings of the listing's house found
+    # (db/repositories/viewings.viewing_summaries), or None when it was
+    # never viewed.
+    viewing: Optional[Dict[str, Any]] = None
+
     # FR-10.4: the email run's flag phrases, from app_settings.
     flags: FlagPhrases = field(default=DEFAULT_FLAGS, repr=False, compare=False)
+
+    @property
+    def viewing_badge_text(self) -> str:
+        """'VIEWED 13 DEC', and '· DEAL-BREAKER' when a viewing found one."""
+        if not self.viewing:
+            return ""
+        day = self.viewing["last_viewed"]
+        text = f"VIEWED {day.day} {day.strftime('%b').upper()}"
+        return text + " · DEAL-BREAKER" if self.viewing["deal_breakers"] else text
+
+    @property
+    def viewing_lines(self) -> List[str]:
+        """What the viewings found, a line each, for the VIEWED badge's
+        tooltip and, on a phone, the lines under it (FR-11.8): the last
+        viewing's date and impression, the estimate's range, any
+        deal-breaker, and the open findings, the gravest first."""
+        v = self.viewing
+        if not v:
+            return []
+        day = v["last_viewed"]
+        impression = {"go_on": "go on", "maybe": "maybe", "no": "no"}.get(v["impression"])
+        lines = [f"Viewed {day.day} {day.strftime('%b %Y')}" + (f" · {impression}" if impression else "")
+                 + (f" · {v['viewings']} viewings" if v["viewings"] > 1 else "")]
+        e = v["estimate"]
+        if e["findings"]:
+            low, high = e["low"], e["high"]
+            cost = f"£{low:,}" if low == high else f"£{low:,}–£{high:,}"
+            lines.append(f"Estimate: {cost}" + (" · provisional" if e["provisional"] else ""))
+        else:
+            lines.append("Estimate: no works counted")
+        lines += [f"Deal-breaker: {d}" for d in v["deal_breakers"]]
+        findings = [f for f in v["findings"] if f["severity"] != "deal_breaker"]
+        if findings:
+            lines.append(f"Open findings ({len(findings)}):")
+            for f in findings[:VIEWING_FINDINGS_SHOWN]:
+                cost = ""
+                if f["cost_low"] is not None:
+                    cost = (f" (£{f['cost_low']:,})" if f["cost_low"] == f["cost_high"]
+                            else f" (£{f['cost_low']:,}–£{f['cost_high']:,})")
+                optional = ", optional" if f["optional"] else ""
+                lines.append(f"• {f['severity']} {f['category'].replace('_', ' ')}: {f['description']}{cost}{optional}")
+            if len(findings) > VIEWING_FINDINGS_SHOWN:
+                lines.append(f"• … and {len(findings) - VIEWING_FINDINGS_SHOWN} more")
+        return lines
+
+    @property
+    def viewing_title(self) -> str:
+        """The VIEWED badge's tooltip."""
+        return "\n".join(self.viewing_lines)
 
     @property
     def relation_badge(self) -> Optional[Badge]:

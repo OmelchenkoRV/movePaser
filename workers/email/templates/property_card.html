@@ -1,8 +1,9 @@
 {# Property card component - used in property update emails #}
 
-{# One badge: a coloured label on a single line. #}
-{% macro badge(background, color, text, border=false) -%}
-<span style="display: inline-block; margin: 0 2px 6px 0; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold; line-height: 16px; white-space: nowrap; background: {{ background }}; color: {{ color }};{% if border %} border: 1px solid {{ color }};{% endif %}">{{ text }}</span>
+{# One badge: a coloured label on a single line; title, when given, is
+   its tooltip. #}
+{% macro badge(background, color, text, border=false, title=none) -%}
+<span{% if title %} title="{{ title }}"{% endif %} style="display: inline-block; margin: 0 2px 6px 0; padding: 4px 8px; border-radius: 3px; font-size: 12px; font-weight: bold; line-height: 16px; white-space: nowrap; background: {{ background }}; color: {{ color }};{% if border %} border: 1px solid {{ color }};{% endif %}{% if title %} cursor: help;{% endif %}">{{ text }}</span>
 {%- endmacro %}
 
 <div style="border: 1px solid #ddd; padding: 15px; margin-bottom: 20px; border-radius: 5px; background-color: #fafafa;">
@@ -18,6 +19,14 @@
            watched house (FR-5.12); it never replaces it. #}
         {% if snapshot.watched %}
             {{ badge(badge_styles.watchlist.background, badge_styles.watchlist.color, badge_styles.watchlist.text) }}
+        {% endif %}
+
+        {# VIEWED on every card of a viewed house (FR-11.8): hovering it
+           shows what the viewings found; a phone shows it under the
+           badges instead (viewing-details below, base.html). #}
+        {% if snapshot.viewing %}
+            {% set style = badge_styles.viewed_deal_breaker if snapshot.viewing.deal_breakers else badge_styles.viewed %}
+            {{ badge(style.background, style.color, snapshot.viewing_badge_text, title=snapshot.viewing_title) }}
         {% endif %}
 
         {# RELISTED, DUPLICATE LISTING, POSSIBLE MATCH on a new listing's
@@ -117,6 +126,16 @@
             {% endif %}
         {% endif %}
 
+    </div>
+    {% endif %}
+
+    {# FR-11.8: what the viewings found, for a phone, where nothing can be
+       hovered: hidden here, shown by the viewing-details rule in base.html
+       on a narrow screen. Desktop clients show the badge's tooltip. #}
+    {% if snapshot.viewing %}
+    <div class="viewing-details" style="display: none; max-height: 0; overflow: hidden; mso-hide: all;
+                font-size: 12px; line-height: 17px; color: #343a40;">
+        {% for line in snapshot.viewing_lines %}{{ line }}<br>{% endfor %}
     </div>
     {% endif %}
 

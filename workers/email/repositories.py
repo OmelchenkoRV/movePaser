@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 
 from db.repositories.app_settings import load_app_settings
 from db.repositories.neighbours import neighbours_of_listings
+from db.repositories.viewings import viewing_summaries
 from db.repositories.relations import POSSIBLE_MATCH, relations_with_sources
 from db.repositories.verdicts import REJECT, rejected_possible_matches, verdicts_for
 from db.repositories.watchlist import CHECK_FAILING_AFTER, FAILING_CHECKS_SQL, WATCHED_LISTINGS_SQL
@@ -144,6 +145,7 @@ class PropertyRepository:
         await self._mark_watched(snapshots)
         await self._mark_relations(snapshots)
         await self._mark_neighbours(snapshots)
+        await self._mark_viewed(snapshots)
         return order_for_email(snapshots)
 
     async def _apply_verdicts(self, snapshots: List[PropertySnapshot]) -> List[PropertySnapshot]:
@@ -200,6 +202,15 @@ class PropertyRepository:
         found = await neighbours_of_listings(self.conn, [s.listing_id for s in snapshots])
         for snapshot in snapshots:
             snapshot.neighbours = found.get(snapshot.listing_id, [])
+
+    async def _mark_viewed(self, snapshots: List[PropertySnapshot]) -> None:
+        """FR-11.8: on the card of each listing of a viewed house, what the
+        viewings found, for its VIEWED badge."""
+        if not snapshots:
+            return
+        found = await viewing_summaries(self.conn, [s.listing_id for s in snapshots])
+        for snapshot in snapshots:
+            snapshot.viewing = found.get(snapshot.listing_id)
 
     async def _mark_watched(self, snapshots: List[PropertySnapshot]) -> None:
         """
