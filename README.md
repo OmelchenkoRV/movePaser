@@ -186,6 +186,8 @@ Relist, duplicate listing and possible match are derived from the dwelling and s
 
 **Valuation.** `estimate_price` in `db/estimate_price.sql` values a house by the asking prices per m² of similar-size houses near it. A house's area is the one its plans give it, as the location rule settles it (`v_plan_sizes`, Alembic `047`; the living area by default, the total with `p_living => false`), else the agent's size; `area_from` says which. It looks within 1 km and 15% of the area first, and with fewer than three comparables widens to 2 km and 25%, then 3 km and 25%, naming the search it used in `radius_km` and `size_tol`; a radius or tolerance passed searches that once. `neighbour_comps` lists the comparables. Run the file again after a change.
 
+**Sold prices.** `manage_sold_prices.py` loads HM Land Registry's Price Paid Data into `sold_prices` (Alembic `048`, FR-12.1): the yearly files from 2022 (`pp-2025.csv`, about 130 MB, read as it downloads) and each month's update file, keeping the sales in the postcode districts of the postcodes the listings were placed in, or those named with `--district`. A sale is stored by the Land Registry's transaction ID, so a file loaded twice changes nothing; the monthly file adds, changes and deletes sales by it. Category B sales (repossessions, buy-to-lets, transfers to companies) are stored, marked, and only category A sales value a house. Each sale takes its postcode's coordinates from postcodes.io's bulk lookup (FR-12.3); a sale whose postcode changes is placed again. Sales reach the files two weeks to two months after they complete. Wherever these prices are shown: "Contains HM Land Registry data © Crown copyright and database right 2021. This data is licensed under the Open Government Licence v3.0."
+
 **Refurbishment estimate.** A house's estimate is the sum of the low and the sum of the high costs of its open and confirmed findings, optional ones left out; it is provisional while a counted finding is serious or a deal-breaker, waits for a specialist, or has no cost (FR-11.4, FR-11.5). `manage_viewings.py show` prints it with what makes it provisional, and `offer_price` in `db/estimate_price.sql` (run the file again to update the functions) takes it when no `p_refurb_cost` is passed: the middle of the range, or its high end with `p_refurb_high => true`, saying so in `refurb_from` and `refurb_provisional`. A cost passed by hand still wins: `SELECT * FROM offer_price('123456789')`, `SELECT * FROM refurb_estimate('123456789')`.
 
 `manage_viewings.py` records a viewing (`add`, which uses again a viewing of the house on the same date, so the same command run twice stores nothing new), uploads a folder of photos to it, shows the house's viewings and findings, and records, changes and dismisses findings. A finding names the photos that show it by file name or id. On the server the photos come from `/opt/movepaser/viewings_inbox`, mounted read-only in the worker as `/app/viewings_inbox`; from a phone or a PC the API takes them directly.
@@ -328,6 +330,9 @@ python manage_viewings.py finding 123456789 --category damp --severity moderate 
        --room bathroom --cost 300-800 --photo 20261205_144543.jpg    # also --fix, --specialist, --optional, --viewing
 python manage_viewings.py change 12 --status confirmed --cost 1k-2k    # or dismiss 12
 python manage_viewings.py import 123456789 assessment.json [--dry-run]   # findings from a file, all or none
+python manage_sold_prices.py load               # the Land Registry's yearly files from 2022, for the listings' districts
+python manage_sold_prices.py update             # the current month's file: additions, changes and deletions
+python manage_sold_prices.py summary            # the sales stored, by postcode district
 python manage_photos.py backfill                 # hash every photo in MinIO not hashed yet (resumable)
 python manage_photos.py whitest --top 30 --save /tmp/whitest   # the whitest images, to set the white-canvas share
 python manage_photos.py compare 123456789 987654321   # two listings' photos side by side, with the share
@@ -608,6 +613,7 @@ movePaser/
 │                                    #       finding_photos (FR-11)
 │                                    # 047 = v_plan_sizes, the size and living area a
 │                                    #       listing's plans give it, for estimate_price
+│                                    # 048 = sold_prices and house_price_index (FR-12)
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner
