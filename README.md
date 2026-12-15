@@ -5,10 +5,10 @@
 ![python](https://img.shields.io/badge/python-3.12-blue)
 ![postgres](https://img.shields.io/badge/postgres-15-336791)
 ![playwright](https://img.shields.io/badge/playwright-chromium-2eaa4a)
-![tests](https://img.shields.io/badge/tests-576%20unit-success)
+![tests](https://img.shields.io/badge/tests-1973%20unit%20%2B%20351%20integration-success)
 ![ci](https://img.shields.io/badge/ci-github%20actions-2088ff)
 
-The system scrapes configurable Rightmove search URLs, normalises property data into a hierarchical geographic schema, only writes a snapshot when something actually changed, geocodes addresses to enrich partial postcodes, and emails interested users when a property they're watching changes. It runs unattended via a built-in PostgreSQL cron-style scheduler, ships to an IONOS VPS over GitHub Actions, and survives Playwright/browser crashes mid-batch.
+The system scrapes configurable Rightmove search URLs, normalises property data into a hierarchical geographic schema, only writes a snapshot when something actually changed, geocodes addresses to enrich partial postcodes, emails interested users when a property they're watching changes, and values a house from what similar houses near it sold for (HM Land Registry sales, EPC floor areas, the UK House Price Index). It runs unattended via a built-in PostgreSQL cron-style scheduler, ships to an IONOS VPS over GitHub Actions, and survives Playwright/browser crashes mid-batch.
 
 ---
 
@@ -18,12 +18,13 @@ The system scrapes configurable Rightmove search URLs, normalises property data 
 - **Two-phase hash-based scraping** — Phase 1 discovers URLs and hashes each search-result card; Phase 2 only fetches detail pages whose card hash changed. Cuts detail-page traffic by ~10× and keeps the scraper polite.
 - **Immutable snapshot history** — the `listing_snapshots` table is append-only. A new row is written only when meaningful fields differ from the latest snapshot, giving a full audit trail of price drops, status changes, and re-listings.
 - **Hierarchical places, recursive-CTE friendly** — county → town → locality → postcode in one self-referential table, backfilled from coordinates via Postcodes.io. Geographic queries are clean.
-- **576 unit tests, PR-gated CI, self-gated deploy** — GitHub Actions runs lint (ruff) + unit + integration on every PR; the production deploy workflow has its own unit-test gate before SSH-deploying via Docker Compose. E2E runs nightly on schedule, not on every PR, to keep Actions minutes under control on the free plan.
+- **1,973 unit and 351 integration tests, PR-gated CI, self-gated deploy** — GitHub Actions runs lint (ruff) + unit + integration on every PR; the production deploy workflow has its own unit-test gate before SSH-deploying via Docker Compose. E2E runs nightly on schedule, not on every PR, to keep Actions minutes under control on the free plan.
 - **Per-property watchdog with restart** — every detail-page scrape is wrapped in an `asyncio.wait_for(..., 120s)`. On timeout, the property is marked failed, the Playwright browser is restarted (the tab is poisoned), and the loop continues with the next property — silent Playwright hangs can't take the whole batch down.
 - **Nightly database housekeeping** — a `cleanup` task type runs at 03:00 against a retention policy in code (`workers/task_handlers.py::RETENTION`). Walks `task_queue`, `listing_scrapes`, `processed_events`, `user_notifications`, `email_batches` and `push_log` (90 days); each step runs in its own transaction so one failure doesn't roll back the rest.
 - **Daily freshness audit** — a lightweight HTTP-only `freshness_audit` task runs at 08:00, walks the 1,500 oldest `completed` properties (skipping already off-the-market ones), which covers all of them every day, parses Rightmove's SSR `__PAGE_MODEL`, and re-queues for Phase 2 anything showing a removal banner or price/status drift vs the latest snapshot. Closes the gap where Phase 1's card-hash check stops seeing a property once it leaves the searchable pages — without this, removed and sold-STC properties stayed frozen at their last-known-good snapshot forever.
 - **Watchlist check** — a `watchlist_check` task runs every 15 minutes and checks each listing of every watched house with the same plain HTTP request as the freshness audit: a watched house every 8 hours by default, hourly in a hot window, and its off-the-market listings once a day. Requests go one at a time with a random pause of up to 2 minutes between them, only from 07:00 to 21:00 London time, never within 30 minutes of the daily scrape or while any scraper task is running, and at most 300 a day. Anything that changed (price, status, removal, or an off-the-market listing back on sale) gets one targeted scrape at high priority, so the change is confirmed with the full scraper in minutes.
 - **Instant pushes for watched houses** — every new snapshot of a watched house (price, status, removal, a second agent's listing, anything) is pushed to the phone at the end of the scrape that wrote it, through a self-hosted [ntfy](https://ntfy.sh) server behind Caddy with anonymous access denied. The push names the street but not the house number, and lists the house's other listings with the lowest live asking price. The daily email still carries every change, with watched houses first under a WATCHLIST badge.
+- **Valuation from sold prices** — 62,000 HM Land Registry sales in the searches' postcode districts, each given its Energy Performance Certificate's floor area (98% of the last two years' house sales matched, misspelt streets and named houses included) and brought to today by the UK House Price Index for its local authority and type. `estimate_price` values a house from the sales of its type and size near it, nearer ones and its own street weighing more, and falls back to asking prices where too few sold; `offer_price` turns that and the viewing's refurbishment findings into a maximum offer. A weekly task applies each month's files within a week of their coming out.
 - **Alembic-only schema** — a single consolidated baseline (`alembic/versions/012`) creates the entire current schema idempotently. The old `init_schema()` Python method (~395 lines of CREATE statements) and 16 standalone `db/migrate_*.sql` files were deleted; the dual source of truth caused repeated drift bugs (CREATE INDEX on a table the DB had dropped, etc.). Fresh databases run `alembic stamp 011 && alembic upgrade head`; production runs `alembic upgrade head` on every deploy. One place to look, one place to edit.
 
 ---
@@ -56,7 +57,7 @@ The system scrapes configurable Rightmove search URLs, normalises property data 
                 └────────────┘
 ```
 
-Workers subscribe via `LISTEN <channel>`; producers enqueue tasks and `NOTIFY` the channel. Claim is atomic (`UPDATE ... WHERE status = 'idle' RETURNING ...`), so the same task never runs twice. The scheduler itself is a row in `scheduled_tasks` with a `next_run_at` column, polled by the worker — cron without cron.
+Workers subscribe via `LISTEN <channel>`; producers enqueue tasks and `NOTIFY` the channel. Claim is atomic (`UPDATE ... WHERE status = 'idle' RETURNING ...`), so the same task never runs twice. The scheduler itself is a row in `scheduled_tasks` with a `next_run_at` column, polled by the worker — cron without cron. Besides the three above, the worker runs `image`, `floorplans` and `embedding` (photo and floorplan matching), `cleanup` (nightly), `freshness_audit` (daily), `watchlist_check` (every 15 minutes) and `sold_prices_update` (weekly).
 
 ---
 
@@ -70,6 +71,8 @@ Workers subscribe via `LISTEN <channel>`; producers enqueue tasks and `NOTIFY` t
 | Task queue | Built on `LISTEN/NOTIFY` | Removes Celery+Redis; lower op surface |
 | Object storage | MinIO | S3-compatible, self-hosted, free |
 | Geocoding | Postcodes.io | Free, fast (~600 rpm), accurate UK coverage |
+| Sold prices | HM Land Registry Price Paid Data + UK House Price Index | Open data (OGL v3.0), monthly files; attributed wherever shown |
+| Floor areas | EPC register API (GOV.UK) | A certificate's total floor area turns a sale into £/m² |
 | Email | SMTP + Jinja2 | Plain SMTP works with IONOS / Gmail / Outlook; templates render the badge matrix |
 | Management API | FastAPI + uvicorn | A second container from the same image, over the same repositories as the CLIs |
 | Container | Docker Compose | One file describes the production topology |
@@ -283,8 +286,8 @@ Consolidated in `alembic/versions/012_consolidated_baseline.py` — one idempote
 
 ## Quality & CI/CD
 
-- **576 unit tests** in `tests/unit/`, pytest + pytest-asyncio, deterministic mocks.
-- **Integration tests** spin up Postgres in-job and exercise the real DB layer.
+- **1,973 unit tests** in `tests/unit/`, pytest + pytest-asyncio, deterministic mocks.
+- **351 integration tests** spin up Postgres in-job and exercise the real DB layer, the SQL valuation functions included.
 - **E2E** runs Playwright against a sandbox URL — nightly, not per-PR.
 - **CI** (`.github/workflows/ci.yml`): every PR runs `Linting` (ruff), `Unit Tests`, `Integration Tests`. The lint config in `pyproject.toml` enforces critical pyflakes/syntax rules plus `T20` (no stray `print()`) — files still being migrated from `print()` to `logger` are grandfathered via `per-file-ignores`, which doubles as the migration backlog. Concurrency cancels superseded runs; `paths-ignore` skips docs/markdown changes.
 - **Deploy** (`.github/workflows/deploy-production.yml`): triggers on `push: main`, runs its **own** unit-test job as a gate, then SSHes to the IONOS VPS, backs up the database (`backup_database.sh`: a compressed `pg_dump` in `backups/`, the newest 10 kept; a failed backup stops the deploy), transfers the tree with rsync, runs Alembic migrations inside a container, rebuilds images, rolls the stack, and after a successful deploy prunes Docker's build cache to the most recently used 10 GB (each build leaves about 1 GB of layers; a failed prune never fails the deploy). Decoupled from CI — no fragile `workflow_run` chain. MinIO's API and console are published on loopback only, so the bucket, which allows downloads without a login, is never on a public address; the console is reached through an SSH tunnel (`ssh -L 9001:127.0.0.1:9001 root@<vps>`).
@@ -305,8 +308,8 @@ Tests:
 
 ```bash
 pip install -r requirements-test.txt
-pytest tests/unit/ -q                       # 576 unit tests, ~5s
-pytest tests/integration/ -q                # requires Postgres
+pytest tests/unit/ -q                       # 1,973 unit tests, ~20s
+pytest tests/integration/ -q                # 351 integration tests; requires Postgres
 ```
 
 Common operational commands:
@@ -539,9 +542,12 @@ movePaser/
 │   ├── floorplan_matching.py        # floorplan matching after the floorplan task: POSSIBLE by FLOORPLAN
 │   ├── embedding_matching.py        # tier 2: two listings' photos by the cosine of their embeddings
 │   ├── app_settings.py              # the cross-cutting settings: keys, rules, code defaults (FR-10.4)
+│   ├── estimate_price.sql           # valuation: neighbour_comps, sold_comps, estimate_price,
+│   │                                # refurb_estimate, offer_price (run again after a change)
 │   ├── watchlist_commands.py        # watchlist add/rm/hot/interval, shared by the CLI and the API
 │   ├── repositories/                # agents, listings, dwellings (merge/split), matches,
-│   │                                # relations (relist/duplicate), verdicts, viewings, watchlist, push_log
+│   │                                # relations (relist/duplicate), verdicts, viewings, watchlist, push_log,
+│   │                                # sold_prices (Price Paid, coordinates, HPI), epc (certificates, matching)
 │   ├── create_properties_view.sql   # latest_properties_with_full_location, one row per house
 │   │                                # (re-apply after Alembic 023: the views gain `verdict`)
 │   ├── create_context_views.sql     # properties_summary_market (uses place_transitions), one row per house
@@ -631,9 +637,11 @@ movePaser/
 │   ├── embedding_tasks.py           # tier 2 embeddings: starts the child process per batch of photos
 │   ├── embed_child.py               # the only process that loads ONNX Runtime and the model
 │   ├── scheduler.py                 # in-DB cron
-│   ├── task_handlers.py             # scraper/geocoding/email/image/cleanup/freshness_audit/watchlist_check dispatch
+│   ├── task_handlers.py             # scraper/geocoding/email/image/floorplans/embedding/cleanup/
+│   │                                # freshness_audit/watchlist_check/sold_prices_update dispatch
 │   ├── freshness_audit.py           # HTTP-only daily check for stale completed properties
 │   ├── watchlist.py                 # 15-minute light check of watched houses
+│   ├── sold_prices_update.py        # weekly: the month's Price Paid file, EPC areas, the HPI
 │   ├── push/                        # ntfy pushes for watched houses
 │   │   ├── content.py               # title and message of a push
 │   │   ├── ntfy.py                  # JSON publish with retries
@@ -648,6 +656,14 @@ movePaser/
 │       ├── api_client.py            # Postcodes.io bulk client
 │       └── repositories.py          # PlaceRepository, AddressRepository
 │
+├── utils/
+│   ├── price_paid.py                # Land Registry Price Paid files: parse, district, download
+│   ├── epc.py / epc_api.py          # EPC certificates: address matching, bulk files, the register's API
+│   ├── hpi.py                       # UK House Price Index full file reader
+│   ├── floorplan_*.py, room_comparison.py, photo_fingerprint.py, image_embedding.py  # matching
+│   └── sizes.py, address_parts.py, description_flags.py, viewing_photos.py, ...
+│
+├── manage_*.py                      # CLIs: dwellings, photos, watchlist, viewings, sold_prices, scheduler, ...
 ├── tests/                           # unit | integration | e2e
 ├── .github/workflows/               # ci.yml + deploy-production.yml
 ├── docker-compose.yml | Dockerfile
@@ -711,6 +727,7 @@ Honest priorities, given more time:
 - **Add a small "page version" probe** that diffs scraped DOM signals against a recorded baseline once a day. The freshness audit (decision #11) already detects status/price drift via HTTP; extending it to flag PAGE_MODEL schema changes would catch a Rightmove DOM rename before it triggers a wave of false-positive notifications.
 - **Bot-resilience layer**: when a detail-page scrape returns less data than the scraper saw an hour ago, treat as a transient failure with backoff instead of writing a snapshot. Easier to add now that `has_property_details()` is the single gate.
 - **Proactive cross-town merge audit**. The single-canonical-row fallback in `get_or_create_address` was guarded after the Lincoln Road incident (decision in *Lessons learned*), but historical merges from before the guard still surface one at a time as users notice ("this Reading property shows a Stevenage address"). A weekly job that fetches a sample URL per multi-property `address_id` and compares the rendered address to the stored `display_address` would find them all in one pass.
+- **A Land Registry type for every listing**. A listing typed only "House", "Bungalow" or "Cottage" (about 3% of snapshots) gets no sold comparables and is valued from asking prices unless a type is passed by hand. Its EPC certificate's built form (detached, semi-detached, terrace) would settle it once the house's own certificate is matched.
 - **Self-host the e2e nightly** against a tiny fixture page rather than the live site, so CI doesn't depend on Rightmove's uptime.
 
 ---
