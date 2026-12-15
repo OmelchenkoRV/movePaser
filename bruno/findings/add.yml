@@ -1,0 +1,39 @@
+info:
+  name: Add a finding
+  type: http
+  seq: 2
+
+http:
+  method: POST
+  url: "{{baseUrl}}/findings"
+  body:
+    type: json
+    data: |-
+      {
+        "listing_id": "{{listingId}}",
+        "category": "roof",
+        "severity": "moderate",
+        "description": "Slipped tiles over the bay",
+        "room_kind": "loft",
+        "fix": "Re-fix the tiles",
+        "cost_low": 400,
+        "cost_high": 900,
+        "viewing_id": {{viewingId}},
+        "photos": ["IMG_0001.jpg"]
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: |-
+  Record a finding on the house of `listing_id`: 201 with the finding and its `id`.
+
+  `category`, `severity` and `description` are needed. The rest are optional: `room_kind`, `fix`,
+  `cost_low` and `cost_high` (one figure stands for both), `specialist` (who must look first),
+  `optional` (listed, not counted in the estimate), `status` (open by default), `viewing_id` and
+  `photos`.

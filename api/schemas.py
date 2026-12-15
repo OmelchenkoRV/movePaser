@@ -14,7 +14,7 @@ null until a full scrape has read Rightmove's auction flag for the
 listing (FR-3.8).
 """
 from datetime import date, datetime
-from typing import List, Literal, Optional, Union
+from typing import Annotated, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictFloat, StrictInt, StrictStr
 
@@ -25,7 +25,8 @@ from scraper.search_urls import HOUSE_TYPES
 SuccessOutcome = Literal["added", "reactivated", "updated", "deactivated", "hot_set", "hot_cleared", "interval_set"]
 RefusalOutcome = Literal["not_watched", "limit_reached", "listing_not_found", "listing_removed", "no_agent",
                          "fetch_failed", "invalid", "area_exists", "area_not_found", "setting_not_found",
-                         "no_house", "viewing_not_found", "storage_unavailable", "photo_not_found"]
+                         "no_house", "viewing_not_found", "storage_unavailable", "photo_not_found",
+                         "finding_not_found"]
 
 
 # Requests
@@ -258,6 +259,124 @@ class PhotoUpload(BaseModel):
     skipped: List[str] = Field(description="Names the viewing holds already: nothing is stored twice")
     failed: List[PhotoFailure] = Field(description="Not stored: not a photo, too large, or storage failed")
     undated: List[str] = Field(description="Stored without a time: their EXIF data has none")
+
+
+# Findings (FR-11.3 to FR-11.5, FR-11.9)
+
+Category = Literal["damp", "cracks", "roof", "heating", "electrics", "plumbing", "windows", "asbestos",
+                   "garden_fences", "trees", "layout", "other"]
+Severity = Literal["cosmetic", "moderate", "serious", "deal_breaker"]
+FindingStatus = Literal["open", "confirmed", "dismissed", "fixed"]
+Cost = Annotated[StrictInt, Field(ge=0, le=10_000_000)]
+PhotoRef = Union[Annotated[StrictInt, Field(ge=1, le=2_147_483_647)], Annotated[StrictStr, Field(max_length=200)]]
+
+
+
+def _room():
+    return Field(None, max_length=20, examples=["bathroom"], description="One of the floorplan reader's room kinds")
+
+
+class FindingIn(_Body):
+    """A finding on a house. A single cost figure stands for both ends of
+    the range."""
+    listing_id: ListingId = Field(description="Any listing of the house")
+    category: Category
+    severity: Severity
+    description: str = Field(min_length=1, max_length=2000, examples=["Stain on the ceiling above the shower"])
+    room_kind: Optional[str] = _room()
+    fix: Optional[str] = Field(None, max_length=2000)
+    cost_low: Optional[Cost] = None
+    cost_high: Optional[Cost] = None
+    specialist: Optional[str] = Field(None, max_length=100, examples=["roofer"],
+                                      description="Who must look first; the estimate is provisional until then")
+    optional: bool = Field(False, description="Listed, but not counted in the estimate")
+    status: FindingStatus = "open"
+    viewing_id: Optional[int] = Field(None, ge=1, le=2_147_483_647, description="The viewing that saw it")
+    photos: List[PhotoRef] = Field([], max_length=50,
+                                   description="Photos of the house's viewings that show it, by id or file name; "
+                                               "a name on several viewings is looked for on viewing_id first")
+
+
+class FindingPatch(_Body):
+    """A change to a finding. A field left out stays as it is; null clears
+    room_kind, fix, a cost, specialist or viewing_id. photos are added to
+    the ones it has."""
+    category: Optional[Category] = None
+    severity: Optional[Severity] = None
+    description: Optional[str] = Field(None, min_length=1, max_length=2000)
+    room_kind: Optional[str] = _room()
+    fix: Optional[str] = Field(None, max_length=2000)
+    cost_low: Optional[Cost] = None
+    cost_high: Optional[Cost] = None
+    specialist: Optional[str] = Field(None, max_length=100)
+    optional: Optional[bool] = None
+    status: Optional[FindingStatus] = Field(None, description="dismissed takes it out of the estimate")
+    viewing_id: Optional[int] = Field(None, ge=1, le=2_147_483_647)
+    photos: List[PhotoRef] = Field([], max_length=50, description="Photos to add, by id or file name")
+
+
+class FindingsImportIn(_Body):
+    """An assessment made elsewhere, as manage_viewings.py import reads it
+    from a file: the same findings, words read loosely ("Garden and
+    fences", "deal-breaker"), a cost as a number, [low, high] or
+    {"low", "high"}."""
+    listing_id: ListingId = Field(description="Any listing of the house")
+    viewing: Optional[int] = Field(None, ge=1, le=2_147_483_647,
+                                   description="The viewing of the findings that name none")
+    findings: List[JsonValue] = Field(min_length=1, max_length=200, examples=[[
+        {"category": "roof", "severity": "moderate", "description": "Slipped tiles over the bay",
+         "room": "loft", "cost": [400, 800], "photos": ["IMG_0001.jpg"]}]])
+
+
+class Finding(BaseModel):
+    """What a viewing saw on a house."""
+    id: int
+    dwelling_id: int
+    viewing_id: Optional[int] = None
+    room_kind: Optional[str] = None
+    category: Category
+    severity: Severity
+    description: str
+    fix: Optional[str] = None
+    cost_low: Optional[int] = None
+    cost_high: Optional[int] = None
+    specialist: Optional[str] = None
+    optional: bool
+    status: FindingStatus
+    photos: List[int] = Field(description="The ids of the photos that show it")
+    created_at: datetime
+    updated_at: datetime
+
+
+class Estimate(BaseModel):
+    """The house's refurbishment estimate (FR-11.4, FR-11.5): the sums of
+    the low and the high costs of its open and confirmed findings,
+    optional ones left out. offer_price takes it when no cost is passed."""
+    low: int
+    high: int
+    findings: int = Field(description="The findings counted")
+    provisional: bool = Field(description="A counted finding is serious or a deal-breaker, waits for a "
+                                          "specialist, or has no cost")
+    why: List[str] = Field(description="What makes it provisional")
+
+
+class Findings(BaseModel):
+    findings: List[Finding] = Field(description="Every finding on the house, oldest first, dismissed ones too")
+    estimate: Estimate
+
+
+class FindingSkipped(BaseModel):
+    category: Category
+    description: str
+
+
+class FindingsImported(BaseModel):
+    """What an import did. With dry_run nothing is stored: added lists what
+    would be, with ids that are not kept."""
+    dry_run: bool
+    added: List[Finding]
+    skipped: List[FindingSkipped] = Field(description="The house holds a finding of the same category and "
+                                                      "description already, case and spacing aside")
 
 
 class Message(BaseModel):

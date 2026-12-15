@@ -480,9 +480,20 @@ curl -H "Authorization: Bearer $API_TOKEN" -F "files=@IMG_0001.jpg" -F "files=@I
 
 A file name the viewing holds already is skipped, so sending a folder again stores nothing. The photos go to their own bucket, `viewing-photos` (`MINIO_VIEWING_BUCKET`), which the API creates on the first upload with no access policy, and refuses to use (503 `storage_unavailable`) if it has one: the listing photos' bucket allows anonymous reads, and viewing photos must not. No answer carries a URL or a photo, so the API container needs MinIO's credentials (`docker-compose.prod.yml`) and FastAPI reads uploads with `python-multipart`.
 
+Findings (FR-11.9, `api/findings.py`) go through the same repository as `manage_viewings.py`. A finding names the photos that show it by id or file name, among the photos of the house's viewings:
+
+| Route | Body | Does |
+|---|---|---|
+| `GET /api/findings?listing_id=` | | the house's findings, oldest first, each with its photos' ids, and its estimate (`low`, `high`, `provisional` and `why`) |
+| `POST /api/findings` | `{"listing_id": "123456789", "category": "roof", "severity": "moderate", "description": "Slipped tiles"}` (+ `room_kind`, `fix`, `cost_low`, `cost_high`, `specialist`, `optional`, `status`, `viewing_id`, `photos`) | record a finding (201); one cost figure stands for both |
+| `PATCH /api/findings/{finding_id}` | `{"status": "dismissed"}`, `{"cost_high": 1200, "photos": ["IMG_0002.jpg"]}` | change it; a field left out stays, `null` clears an optional one, `photos` are added |
+| `POST /api/findings/import[?dry_run=true]` | `{"listing_id": "123456789", "viewing": 7, "findings": [...]}` | an assessment in `manage_viewings.py import`'s format, all of it or none (201 when one was stored, else 200); one the house holds already is skipped |
+
+A photo or viewing not of the house, a cost's figures the wrong way round or an unknown room kind is refused with 422 `invalid`, and nothing is stored; an import names every problem by the finding's number.
+
 Every answer is built from a declared model (`api/schemas.py`), so FastAPI checks it before it is sent and `/api/docs` shows each route's answers with their fields. Times are London time with their offset (a zero offset is written `Z`), and a listing's `is_auction` is `null` until it has been read. A field can be added without a new API version; renaming or removing one breaks clients, and `tests/unit/api/test_contract.py` fails when that happens.
 
-Every route is also in a [Bruno](https://www.usebruno.com) collection in `bruno/`. Open the folder in Bruno, copy `bruno/.env.sample` to `bruno/.env` (git ignores it) and fill in the base URL and the token, then choose the Production environment and set `listingId` there. The settings requests use `settingKey`, `photo.white_canvas_share` unless you set another, and the photo requests `viewingId` and `photoId`; Bruno sends an upload's files from Body > Multipart Form. The requests inherit the token from the collection; Health sends none.
+Every route is also in a [Bruno](https://www.usebruno.com) collection in `bruno/`. Open the folder in Bruno, copy `bruno/.env.sample` to `bruno/.env` (git ignores it) and fill in the base URL and the token, then choose the Production environment and set `listingId` there. The settings requests use `settingKey`, `photo.white_canvas_share` unless you set another, the photo requests `viewingId` and `photoId`, and the finding change `findingId` (`1` unless you set another); Bruno sends an upload's files from Body > Multipart Form. The requests inherit the token from the collection; Health sends none.
 
 `API_DOCS=true` in the container's environment serves the OpenAPI schema and docs at `/api/docs`; they are off by default, because they need no token. An ntfy topic named `api` would be hidden behind the API, so the topic must have another name.
 
@@ -493,7 +504,7 @@ Every route is also in a [Bruno](https://www.usebruno.com) collection in `bruno/
 ```
 movePaser/
 ├── api/                             # management API (phase 9): token, rate limit, write log, health, watchlist,
-│                                    # search area and settings routes
+│                                    # search area, settings, viewing and finding routes
 ├── run_api.py                       # serves the API with uvicorn (the `api` container)
 ├── bruno/                           # Bruno collection of the API routes (token in bruno/.env, git-ignored)
 ├── scraper/

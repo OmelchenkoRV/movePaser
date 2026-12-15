@@ -1,0 +1,28 @@
+info:
+  name: Change a finding
+  type: http
+  seq: 3
+
+http:
+  method: PATCH
+  url: "{{baseUrl}}/findings/{{findingId}}"
+  body:
+    type: json
+    data: |-
+      {
+        "status": "confirmed",
+        "cost_high": 1200
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: |-
+  Change finding `findingId`. A field left out stays as it is; `null` clears `room_kind`, `fix`, a
+  cost, `specialist` or `viewing_id`. `"status": "dismissed"` takes it out of the estimate.
+  `photos` are added to the ones it has, by id or file name.

@@ -46,6 +46,13 @@ PROMISED = {
     schemas.Photos: {"photos"},
     schemas.PhotoUpload: {"viewing_id", "stored", "skipped", "failed", "undated"},
     schemas.PhotoFailure: {"file", "detail"},
+    schemas.Finding: {"id", "dwelling_id", "viewing_id", "room_kind", "category", "severity", "description", "fix",
+                      "cost_low", "cost_high", "specialist", "optional", "status", "photos", "created_at",
+                      "updated_at"},
+    schemas.Estimate: {"low", "high", "findings", "provisional", "why"},
+    schemas.Findings: {"findings", "estimate"},
+    schemas.FindingsImported: {"dry_run", "added", "skipped"},
+    schemas.FindingSkipped: {"category", "description"},
 }
 
 # Fields that may be null: a client has to handle it.
@@ -57,6 +64,7 @@ NULLABLE = {
     schemas.Setting: {"stored", "problem", "updated_at"},
     schemas.Viewing: {"listing_id", "attendees", "impression", "notes"},
     schemas.Photo: {"taken_at", "room_kind", "caption"},
+    schemas.Finding: {"viewing_id", "room_kind", "fix", "cost_low", "cost_high", "specialist"},
 }
 
 
@@ -80,7 +88,8 @@ def test_the_outcomes_are_the_commands_outcomes():
         commands.NO_AGENT, commands.FETCH_FAILED, "invalid",
         "area_exists", "area_not_found",                     # the search area routes
         "setting_not_found",                                 # the settings routes
-        "no_house", "viewing_not_found", "storage_unavailable", "photo_not_found"}  # the viewing routes
+        "no_house", "viewing_not_found", "storage_unavailable", "photo_not_found",  # the viewing routes
+        "finding_not_found"}                                 # the finding routes
 
 
 def _answers():
@@ -130,6 +139,12 @@ DECLARED = {
     "GET /api/viewings/{viewing_id}/photos": {"200": "Photos", "404": "Refused", "422": "Malformed", **GUARDED},
     "PATCH /api/viewings/{viewing_id}/photos/{photo_id}": {"200": "Photo", "404": "Refused",
                                                            "422": REFUSED_OR_MALFORMED, **GUARDED},
+    "GET /api/findings": {"200": "Findings", "404": "Refused", "422": "Malformed", **GUARDED},
+    "POST /api/findings": {"201": "Finding", "404": "Refused", "422": REFUSED_OR_MALFORMED, **GUARDED},
+    "PATCH /api/findings/{finding_id}": {"200": "Finding", "404": "Refused", "422": REFUSED_OR_MALFORMED,
+                                         **GUARDED},
+    "POST /api/findings/import": {"201": "FindingsImported", "200": "FindingsImported", "404": "Refused",
+                                  "422": REFUSED_OR_MALFORMED, **GUARDED},
 }
 
 
