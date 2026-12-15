@@ -373,13 +373,17 @@ def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence
     if not estimate:
         return [f"{listing_id}: no such listing, or it has no area to value"]
     kind = _TYPES.get(estimate["sale_type"] or "")
+    source = {"another listing": "its other listing", "description": "its description"}.get(
+        estimate.get("sale_type_from"))
     if estimate["basis"] == "sold":
         head = (f"{listing_id}: {_pounds(estimate['estimate'])} ({_pounds(estimate['estimate_low'])} to "
                 f"{_pounds(estimate['estimate_high'])}) from {estimate['sold_comps']} {kind} sales within "
                 f"{estimate['radius_km']:g} km and {estimate['size_tol']:.0%} of {estimate['area_m2']} m² "
-                f"({estimate['area_from']}), at £{estimate['median_price_per_m2']:,.0f}/m²")
+                f"({estimate['area_from']}), at £{estimate['median_price_per_m2']:,.0f}/m²"
+                + (f"; {kind} as {source} says" if source else ""))
     else:
-        why = ("its type is none the Land Registry names: pass --type" if estimate["sale_type"] is None
+        why = ("neither its listings nor its description say whether it is detached, semi-detached or "
+               "terraced: pass --type" if estimate["sale_type"] is None
                else f"{estimate['sold_comps']} {kind} sales, too few")
         head = (f"{listing_id}: {why}; valued from {estimate['asking_comps']} asking prices at "
                 f"{_pounds(estimate['estimate'])}"

@@ -97,10 +97,58 @@ async def test_ac57_a_house_is_valued_from_its_sold_comparables(pool, fn):  # no
 async def test_a_type_the_listing_does_not_name_is_passed(pool, fn):  # noqa: F811
     me = await _semi(pool, fn)
     await _type(fn, me, "Cottage")
-    found = await fn.fetchrow("SELECT basis, sold_comps, sale_type FROM estimate_price($1)", me)
-    assert (found["basis"], found["sold_comps"], found["sale_type"]) == ("asking", 0, None)
-    found = await fn.fetchrow("SELECT basis, sold_comps, sale_type FROM estimate_price($1, p_type => 's')", me)
-    assert (found["basis"], found["sold_comps"], found["sale_type"]) == ("sold", 4, "S")
+    found = await fn.fetchrow("SELECT basis, sold_comps, sale_type, sale_type_from FROM estimate_price($1)", me)
+    assert (found["basis"], found["sold_comps"], found["sale_type"], found["sale_type_from"]) == ("asking", 0, None, None)
+    found = await fn.fetchrow("SELECT basis, sold_comps, sale_type, sale_type_from FROM estimate_price($1, p_type => 's')",
+                              me)
+    assert (found["basis"], found["sold_comps"], found["sale_type"], found["sale_type_from"]) == ("sold", 4, "S", "given")
+
+
+@pytest.mark.parametrize("text, kind", [
+    ("A well presented three bedroom semi-detached house close to the station", "S"),
+    ("This semi detached bungalow offers", "S"),
+    ("An extended four bedroom detached family home with a garage", "D"),
+    ("A link-detached house on a quiet road", "D"),
+    ("Set back from the road, this detached property", "D"),
+    ("An end of terrace Victorian cottage", "T"),
+    ("a two bedroom mid-terrace home", "T"),
+    ("CHAIN FREE TERRACED HOUSE", "T"),
+    ("A Victorian terrace house in the town centre", "T"),
+    # not the house's own type
+    ("A bungalow with a detached garage and the house has a garden", None),
+    ("A detached double garage, a detached annexe and a workshop", None),
+    ("The bungalow has a roof terrace, the property also has", None),
+    ("A bungalow on a corner plot", None),
+    (None, None),
+    # the first the text says
+    ("A semi-detached house, unlike the detached houses opposite", "S"),
+])
+async def test_a_house_s_type_from_its_description(fn, text, kind):  # noqa: F811
+    assert await fn.fetchval("SELECT type_from_description($1)", text) == kind
+
+
+async def test_a_listing_that_names_no_type_takes_its_description_s(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)
+    await _type(fn, me, "House")
+    await fn.execute("UPDATE listing_snapshots SET description = $2 WHERE listing_id = $1", me,
+                     "A three bedroom semi-detached house with a detached garage.")
+    found = await fn.fetchrow("SELECT basis, sold_comps, sale_type, sale_type_from FROM estimate_price($1)", me)
+    assert (found["basis"], found["sold_comps"], found["sale_type"], found["sale_type_from"]) == \
+        ("sold", 4, "S", "description")
+    assert await cli.show(fn, me) == 0
+
+
+async def test_a_listing_that_names_no_type_takes_another_listing_s(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)
+    await _type(fn, me, "House")
+    # The same house advertised by a second agent, as a semi.
+    other = IDS[1]
+    await _scraped(pool, other, "ITEST-M-DAVIS", building="Itest Circuit Road", price=430000)
+    await _type(fn, other, "Semi-detached house")
+    await fn.execute("""UPDATE listings SET dwelling_id = (SELECT dwelling_id FROM listings WHERE listing_id = $1)
+                        WHERE listing_id = $2""", me, other)
+    assert tuple(await fn.fetchrow("SELECT kind, kind_from FROM listing_sale_type($1)", me)) == \
+        ("S", "another listing")         # the cheaper listing, typed House, stands for the house
 
 
 async def test_ac58_too_few_sales_value_from_asking_prices_as_before(pool, fn):  # noqa: F811
@@ -202,8 +250,8 @@ async def test_fr128_show_prints_a_house_s_estimate_and_sold_comparables(pool, f
 
     await _type(fn, me, "Cottage")
     await cli.show(fn, me)
-    assert "its type is none the Land Registry names: pass --type; valued from 0 asking prices" \
-        in capsys.readouterr().out
+    assert "neither its listings nor its description say whether it is detached, semi-detached or terraced: " \
+           "pass --type; valued from 0 asking prices" in capsys.readouterr().out
     await cli.show(fn, me, kind="S")
     assert "from 4 semi-detached sales" in capsys.readouterr().out
 
