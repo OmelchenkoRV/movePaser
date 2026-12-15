@@ -91,9 +91,7 @@ def parse(fields: Sequence[str]) -> Sale:
         raise ValueError(f"category {category!r}")
     if status not in STATUSES:
         raise ValueError(f"record status {status!r}")
-    postcode = " ".join(fields[3].upper().split())
-    if status != "D" and not postcode:
-        raise ValueError("no postcode")
+    postcode = " ".join(fields[3].upper().split())       # empty for land and new plots without one
     tenure = fields[6].strip()
     return Sale(
         transaction_id=UUID(fields[0].strip().strip("{}")),
@@ -113,10 +111,12 @@ def parse(fields: Sequence[str]) -> Sale:
 
 @dataclass
 class Reading:
-    """What reading a file found: rows read, rows kept, rows that could not
-    be read (with the first few problems)."""
+    """What reading a file found: rows read, rows kept, sales without a
+    postcode (land and new plots, which no distance can be measured to),
+    and rows that could not be read, with the first few problems."""
     read: int = 0
     kept: int = 0
+    no_postcode: int = 0
     unreadable: int = 0
     problems: List[str] = None
 
@@ -132,8 +132,8 @@ class Reading:
 
 def kept(line: str, number: int, districts: Set[str], reading: Reading) -> Optional[Sale]:
     """The sale of a line when it is in one of districts (outward codes,
-    upper case), counting in reading what was read, kept and not read; a
-    deletion is always kept, having no postcode to go by: deleting a sale
+    upper case), counting in reading what was read, kept, had no postcode
+    and was not read; a deletion is always kept, having no postcode to go by: deleting a sale
     that was never stored changes nothing."""
     if not line.strip():
         return None
@@ -146,6 +146,8 @@ def kept(line: str, number: int, districts: Set[str], reading: Reading) -> Optio
     if sale.status == "D" or sale.district in districts:
         reading.kept += 1
         return sale
+    if not sale.postcode:
+        reading.no_postcode += 1
     return None
 
 

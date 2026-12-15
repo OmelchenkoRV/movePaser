@@ -235,6 +235,27 @@ class PostcodesIOClient:
                                         if result and result.get("latitude") is not None else None)
         return found
 
+    async def lookup_retired_postcode(self, postcode: str) -> Optional[tuple[float, float]]:
+        """
+        The last coordinates of a postcode Royal Mail has retired, which
+        the bulk lookup no longer knows (FR-12.3): postcodes.io's
+        terminated-postcode lookup, one postcode a request. None when it
+        does not know it either; a request that fails otherwise raises.
+        """
+        if not self._session:
+            raise RuntimeError(
+                "Session not initialized. Use 'async with' or pass session to constructor."
+            )
+        from urllib.parse import quote
+        async with self._session.get(f"{self.BASE_URL}/terminated_postcodes/{quote(postcode)}") as response:
+            if response.status == 404:
+                return None
+            response.raise_for_status()
+            result = (await response.json()).get("result") or {}
+        if result.get("latitude") is None:
+            return None
+        return result["latitude"], result["longitude"]
+
     async def batch_reverse_geocode(
         self,
         coordinates: list[tuple[float, float]]

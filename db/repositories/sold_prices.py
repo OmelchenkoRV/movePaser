@@ -11,7 +11,9 @@ the postcode districts the house search covers, in sold_prices.
   coordinates, and one whose address changes loses its certificate's
   floor area, to be found again.
 - without_coordinates and set_coordinates: the postcodes whose sales have
-  no coordinates yet, and their coordinates once looked up (FR-12.3).
+  no coordinates yet, and their coordinates once looked up (FR-12.3),
+  marked postcode_retired when only Royal Mail's retired postcodes knew
+  them (Alembic 049).
 """
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -32,6 +34,7 @@ _UPSERT_SQL = f"""
         {", ".join(f"{c} = EXCLUDED.{c}" for c in _COLUMNS[1:])},
         latitude  = CASE WHEN s.postcode = EXCLUDED.postcode THEN s.latitude END,
         longitude = CASE WHEN s.postcode = EXCLUDED.postcode THEN s.longitude END,
+        postcode_retired = s.postcode_retired AND s.postcode = EXCLUDED.postcode,
         floor_m2 = CASE WHEN (s.postcode, s.paon, s.saon) IS NOT DISTINCT FROM
                              (EXCLUDED.postcode, EXCLUDED.paon, EXCLUDED.saon) THEN s.floor_m2 END,
         epc_lodged_on = CASE WHEN (s.postcode, s.paon, s.saon) IS NOT DISTINCT FROM
@@ -101,28 +104,31 @@ class SoldPriceRepository:
                 "SELECT DISTINCT postcode FROM sold_prices WHERE latitude IS NULL ORDER BY postcode LIMIT $1", limit)
         return [r["postcode"] for r in rows]
 
-    async def set_coordinates(self, found: Dict[str, Tuple[float, float]]) -> int:
-        """Give the sales of each postcode its coordinates. Returns the sales
+    async def set_coordinates(self, found: Dict[str, Tuple[float, float]], retired: bool = False) -> int:
+        """Give the sales of each postcode its coordinates, marked as a
+        retired postcode's when they are (Alembic 049). Returns the sales
         that took them."""
         if not found:
             return 0
         postcodes = list(found)
         async with self.pool.acquire() as conn:
             result = await conn.execute(
-                """UPDATE sold_prices s SET latitude = f.lat, longitude = f.lon
+                """UPDATE sold_prices s SET latitude = f.lat, longitude = f.lon, postcode_retired = $4
                    FROM unnest($1::text[], $2::float8[], $3::float8[]) AS f(postcode, lat, lon)
                    WHERE s.postcode = f.postcode AND s.latitude IS NULL""",
-                postcodes, [found[p][0] for p in postcodes], [found[p][1] for p in postcodes])
+                postcodes, [found[p][0] for p in postcodes], [found[p][1] for p in postcodes], retired)
         return int(result.split()[-1])
 
     async def summary(self) -> List[Dict]:
         """Sales by postcode district: how many, of category A, the first and
-        last date, and how many have coordinates."""
+        last date, how many have coordinates, and how many of those are a
+        retired postcode's."""
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
                 """SELECT split_part(postcode, ' ', 1) AS district, count(*) AS sales,
                           count(*) FILTER (WHERE category = 'A') AS category_a,
                           min(sold_on) AS first, max(sold_on) AS last,
-                          count(latitude) AS located
+                          count(latitude) AS located,
+                          count(*) FILTER (WHERE postcode_retired) AS retired
                    FROM sold_prices GROUP BY 1 ORDER BY 1""")
         return [dict(r) for r in rows]
