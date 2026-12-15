@@ -339,6 +339,19 @@ def measured_gross_sql(alias: str = "f") -> str:
     return _per_plan(f, gross, all_buildings)
 
 
+def plan_sizes_view_sql() -> str:
+    """v_plan_sizes: each listing with a stored plan, with the size and the
+    living area its plans give it (measured_size_sql, measured_living_sql),
+    NULL where they do not. db/estimate_price.sql values a house by them,
+    or else by the agent's size. Alembic creates the view (revision 047)
+    from this rule as it stood: a change to the rule needs a revision that
+    creates it again, which tests/unit/db/test_plan_sizes_view.py asks for."""
+    return ("CREATE OR REPLACE VIEW v_plan_sizes AS\n"
+            f"SELECT f.listing_id,\n       {measured_size_sql()} AS size_sqft,\n"
+            f"       {measured_living_sql()} AS living_sqft\n"
+            "FROM listing_floorplans f\nGROUP BY f.listing_id")
+
+
 async def measured_grosses(conn: asyncpg.Connection, listing_ids: Sequence[str]) -> Dict[str, Optional[int]]:
     """{listing_id: the size with its garage its plans give, or None} for
     the listings with a stored plan (measured_gross_sql)."""
