@@ -67,6 +67,17 @@
             .card-col-right {
                 padding: 12px 0 0 0 !important;
             }
+            /* FR-11.8: nothing can be hovered on a phone, so what the
+               viewings found shows under the VIEWED badge. */
+            .viewing-details {
+                display: block !important;
+                max-height: none !important;
+                overflow: visible !important;
+                margin: 0 0 10px 0 !important;
+                padding: 6px 8px !important;
+                border-left: 3px solid #1864ab !important;
+                background: #f1f3f5 !important;
+            }
         }
     </style>
     {% block extra_styles %}{% endblock %}

@@ -119,5 +119,18 @@ BADGE_STYLES = {
         'background': '#d6336c',
         'color': 'white',
         'text': 'WATCHLIST'
+    },
+    'viewed': {
+        # FR-11.8: on every card of a viewed house, with what the viewings
+        # found in its tooltip, and under it on a phone.
+        'background': '#1864ab',
+        'color': 'white',
+        'text': 'VIEWED'
+    },
+    'viewed_deal_breaker': {
+        # The same, when a viewing found a deal-breaker.
+        'background': '#a61e4d',
+        'color': 'white',
+        'text': 'VIEWED'
     }
 }

@@ -538,3 +538,79 @@ class TestAuctionCard:
         ]
         html = self.html(svc, snapshot)
         assert "First for Auctions</a>: £275,000, available, auction" in html
+
+
+# ---------------------------------------------------------------------------
+# The VIEWED badge (FR-11.8): a tooltip on a desktop, lines under it on a phone
+# ---------------------------------------------------------------------------
+
+
+def _viewing(**changes):
+    from datetime import date
+    viewing = {
+        "last_viewed": date(2026, 12, 13), "impression": "maybe", "viewings": 2,
+        "findings": [
+            {"severity": "serious", "category": "roof", "description": "Flat roof at its end",
+             "cost_low": 4000, "cost_high": 6000, "optional": False},
+            {"severity": "moderate", "category": "garden_fences", "description": "Fences down",
+             "cost_low": 2000, "cost_high": 2000, "optional": False},
+            {"severity": "cosmetic", "category": "layout", "description": "Open up the kitchen",
+             "cost_low": None, "cost_high": None, "optional": True},
+        ],
+        "deal_breakers": [],
+        "estimate": {"low": 6000, "high": 8000, "findings": 2, "provisional": True, "why": ["serious: Flat roof"]},
+    }
+    viewing.update(changes)
+    return viewing
+
+
+class TestViewedCard:
+    def test_the_badge_and_its_tooltip(self, svc):
+        snapshot = _snapshot()
+        snapshot.viewing = _viewing()
+        html = svc.render_property_updates_email("R", [snapshot])
+        assert ">VIEWED 13 DEC<" in html and "background: #1864ab" in html
+        assert ('title="Viewed 13 Dec 2026 · maybe · 2 viewings\nEstimate: £6,000–£8,000 · provisional\n'
+                'Open findings (3):\n• serious roof: Flat roof at its end (£4,000–£6,000)\n'
+                '• moderate garden fences: Fences down (£2,000)\n'
+                '• cosmetic layout: Open up the kitchen, optional"') in html
+        assert "cursor: help" in html
+
+    def test_a_phone_shows_the_same_lines_under_the_badges(self, svc):
+        snapshot = _snapshot()
+        snapshot.viewing = _viewing()
+        html = svc.render_property_updates_email("R", [snapshot])
+        assert 'class="viewing-details" style="display: none; max-height: 0; overflow: hidden; mso-hide: all;' in html
+        assert "Viewed 13 Dec 2026 · maybe · 2 viewings<br>Estimate: £6,000–£8,000 · provisional<br>" in html
+        assert ".viewing-details {" in html and "display: block !important;" in html
+
+    def test_a_deal_breaker_is_named_on_the_badge_and_first(self, svc):
+        snapshot = _snapshot()
+        snapshot.viewing = _viewing(
+            findings=[{"severity": "deal_breaker", "category": "cracks", "description": "Subsidence",
+                       "cost_low": None, "cost_high": None, "optional": False}],
+            deal_breakers=["Subsidence"], viewings=1, impression="no",
+            estimate={"low": 0, "high": 0, "findings": 0, "provisional": False, "why": []})
+        html = svc.render_property_updates_email("R", [snapshot])
+        assert ">VIEWED 13 DEC · DEAL-BREAKER<" in html and "background: #a61e4d" in html
+        assert 'title="Viewed 13 Dec 2026 · no\nEstimate: no works counted\nDeal-breaker: Subsidence"' in html
+
+    def test_a_long_list_is_cut_and_counted(self):
+        snapshot = _snapshot()
+        snapshot.viewing = _viewing(findings=[
+            {"severity": "moderate", "category": "other", "description": f"Item {n}", "cost_low": 100,
+             "cost_high": 200, "optional": False} for n in range(9)])
+        lines = snapshot.viewing_lines
+        assert lines[2] == "Open findings (9):" and lines[-1] == "• … and 3 more" and len(lines) == 10
+
+    def test_quotes_and_brackets_in_a_finding_are_escaped(self, svc):
+        snapshot = _snapshot()
+        snapshot.viewing = _viewing(findings=[{"severity": "moderate", "category": "cracks",
+                                               "description": 'A "wide" crack <5mm', "cost_low": None,
+                                               "cost_high": None, "optional": False}])
+        html = svc.render_property_updates_email("R", [snapshot])
+        assert "A &#34;wide&#34; crack &lt;5mm" in html and 'A "wide" crack' not in html
+
+    def test_a_card_of_a_house_never_viewed_has_none_of_it(self, svc):
+        html = svc.render_property_updates_email("R", [_snapshot()])
+        assert ">VIEWED" not in html and 'class="viewing-details"' not in html
