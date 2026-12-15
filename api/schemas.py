@@ -239,7 +239,8 @@ class PhotoPatch(_Body):
     """What a photo shows. A field left out stays as it is; null clears it."""
     room_kind: Optional[str] = Field(None, max_length=20, examples=["bathroom"],
                                      description="kitchen, bedroom, bathroom, living, dining, hall ... "
-                                                 "(the floorplan reader's room kinds)")
+                                                 "(the floorplan reader's room kinds), or outside: front, "
+                                                 "rear, side, garden, roof")
     caption: Optional[str] = Field(None, max_length=500, examples=["Stain on the ceiling above the shower"])
 
 
@@ -273,7 +274,8 @@ PhotoRef = Union[Annotated[StrictInt, Field(ge=1, le=2_147_483_647)], Annotated[
 
 
 def _room():
-    return Field(None, max_length=20, examples=["bathroom"], description="One of the floorplan reader's room kinds")
+    return Field(None, max_length=20, examples=["bathroom"],
+                 description="One of the floorplan reader's room kinds, or outside: front, rear, side, garden, roof")
 
 
 class FindingIn(_Body):

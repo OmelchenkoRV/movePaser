@@ -58,11 +58,10 @@ import asyncpg
 from db.config import DB_CONFIG
 from db.repositories.dwellings import DwellingRepository
 from db.repositories.viewings import (
-    CATEGORIES, IMPRESSIONS, SEVERITIES, STATUSES, NoHouse, ViewingRepository, findings_from_json,
+    CATEGORIES, IMPRESSIONS, PLACES, SEVERITIES, STATUSES, NoHouse, ViewingRepository, findings_from_json,
 )
 from manage_dwellings import fmt_dwelling
 from manage_watchlist import UsageError, fmt_time, parse_listing_id
-from utils.floorplan_rooms import KINDS as ROOM_KINDS
 from utils.viewing_photos import VIEWING_BUCKET, ensure_private_bucket, photo_files, upload_photos
 
 _TEXT_FIELDS = ("description", "fix", "specialist")
@@ -279,8 +278,8 @@ def _finding_options(parser, change: bool = False) -> None:
     parser.add_argument("--category", choices=CATEGORIES, required=not change)
     parser.add_argument("--severity", choices=SEVERITIES, required=not change)
     parser.add_argument("--description", required=not change, help="what was seen")
-    parser.add_argument("--room", metavar="KIND", choices=ROOM_KINDS + (("-",) if change else ()),
-                        help="the room: " + ", ".join(ROOM_KINDS) + keep)
+    parser.add_argument("--room", metavar="KIND", choices=PLACES + (("-",) if change else ()),
+                        help="the room, or the place outside: " + ", ".join(PLACES) + keep)
     parser.add_argument("--fix", help="the work it needs" + keep)
     parser.add_argument("--cost", help="500, 300-800 or 1.5k-3k" + keep)
     parser.add_argument("--specialist", help="who must look first, e.g. structural engineer" + keep)

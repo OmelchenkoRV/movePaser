@@ -4,7 +4,8 @@ FR-11.3): pure functions, no database.
 """
 import pytest
 
-from db.repositories.viewings import CATEGORIES, _check_finding, _costs, photo_key
+from db.repositories.viewings import CATEGORIES, OUTSIDE, PLACES, _check_finding, _costs, photo_key
+from utils.floorplan_rooms import KINDS as ROOM_KINDS
 
 pytestmark = pytest.mark.unit
 
@@ -31,10 +32,19 @@ def test_fr113_categories():
 @pytest.mark.parametrize("values", [
     {"category": "damp", "severity": "deal_breaker", "status": "confirmed", "room_kind": "bathroom"},
     {"category": "other", "severity": "cosmetic", "cost_low": 0, "cost_high": 0},
+    {"category": "garden_fences", "severity": "moderate", "room_kind": "garden"},
+    {"category": "roof", "severity": "moderate", "room_kind": "rear"},
     {},
 ])
 def test_a_finding_s_allowed_values_pass(values):
     _check_finding(values)
+
+
+def test_a_photo_or_finding_is_in_a_room_or_a_place_outside():
+    # The floorplan reader's kinds stay rooms: a plan shows no garden.
+    assert PLACES == ROOM_KINDS + OUTSIDE
+    assert OUTSIDE == ("front", "rear", "side", "garden", "roof")
+    assert not set(OUTSIDE) & set(ROOM_KINDS)
 
 
 @pytest.mark.parametrize("values, message", [
