@@ -571,9 +571,9 @@ class TestViewedCard:
         html = svc.render_property_updates_email("R", [snapshot])
         assert ">VIEWED 13 DEC<" in html and "background: #1864ab" in html
         assert ('title="Viewed 13 Dec 2026 · maybe · 2 viewings\nEstimate: £6,000–£8,000 · provisional\n'
-                'Open findings (3):\n• serious roof: Flat roof at its end (£4,000–£6,000)\n'
-                '• moderate garden fences: Fences down (£2,000)\n'
-                '• cosmetic layout: Open up the kitchen, optional"') in html
+                'Serious:\n• roof: Flat roof at its end (£4,000–£6,000)\n'
+                'Other findings, by category:\n• garden and fences (1): £2,000\n'
+                'Optional, not counted (1): no cost yet"') in html
         assert "cursor: help" in html
 
     def test_a_phone_shows_the_same_lines_under_the_badges(self, svc):
@@ -595,17 +595,29 @@ class TestViewedCard:
         assert ">VIEWED 13 DEC · DEAL-BREAKER<" in html and "background: #a61e4d" in html
         assert 'title="Viewed 13 Dec 2026 · no\nEstimate: no works counted\nDeal-breaker: Subsidence"' in html
 
-    def test_a_long_list_is_cut_and_counted(self):
+    def test_findings_short_of_serious_are_summed_by_category_the_costliest_first(self):
+        def finding(severity, category, low=None, high=None, optional=False, description="x"):
+            return {"severity": severity, "category": category, "description": description, "cost_low": low,
+                    "cost_high": high, "optional": optional}
         snapshot = _snapshot()
         snapshot.viewing = _viewing(findings=[
-            {"severity": "moderate", "category": "other", "description": f"Item {n}", "cost_low": 100,
-             "cost_high": 200, "optional": False} for n in range(9)])
-        lines = snapshot.viewing_lines
-        assert lines[2] == "Open findings (9):" and lines[-1] == "• … and 3 more" and len(lines) == 10
+            finding("serious", "damp", 1500, 5000, description="Damp in the rear bedroom"),
+            finding("serious", "electrics", 5500, 8500, optional=True),
+            finding("moderate", "windows", 5000, 9200), finding("moderate", "windows", 1200, 2500),
+            finding("moderate", "roof", 1800, 4000), finding("cosmetic", "roof"),
+            finding("moderate", "garden_fences"),
+            finding("cosmetic", "other", 4000, 7500, optional=True)])
+        assert snapshot.viewing_lines[2:] == [
+            "Serious:", "• damp: Damp in the rear bedroom (£1,500–£5,000)",
+            "Other findings, by category:",
+            "• windows (2): £6,200–£11,700",
+            "• roof (2): £1,800–£4,000 + 1 with no cost yet",
+            "• garden and fences (1): no cost yet",
+            "Optional, not counted (2): £9,500–£16,000"]
 
     def test_quotes_and_brackets_in_a_finding_are_escaped(self, svc):
         snapshot = _snapshot()
-        snapshot.viewing = _viewing(findings=[{"severity": "moderate", "category": "cracks",
+        snapshot.viewing = _viewing(findings=[{"severity": "serious", "category": "cracks",
                                                "description": 'A "wide" crack <5mm', "cost_low": None,
                                                "cost_high": None, "optional": False}])
         html = svc.render_property_updates_email("R", [snapshot])

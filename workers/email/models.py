@@ -16,8 +16,30 @@ from utils.description_flags import DEFAULT_FLAGS, FlagPhrases
 RECENT_REDUCTION_WINDOW = timedelta(days=7)
 
 
-# FR-11.8: open findings listed on a viewed house's card; the rest are counted.
-VIEWING_FINDINGS_SHOWN = 6
+# FR-11.8: the costs on a viewed house's card.
+
+def _cost(low: int, high: int) -> str:
+    """'£2,000', or '£300–£800'."""
+    return f"£{low:,}" if low == high else f"£{low:,}–£{high:,}"
+
+
+def _category(category: str) -> str:
+    return "garden and fences" if category == "garden_fences" else category.replace("_", " ")
+
+
+def _sum(findings: List[Dict[str, Any]]) -> Tuple[int, int]:
+    """The low and high costs of the findings that have one."""
+    costed = [f for f in findings if f["cost_low"] is not None]
+    return sum(f["cost_low"] for f in costed), sum(f["cost_high"] for f in costed)
+
+
+def _costs_of(findings: List[Dict[str, Any]]) -> str:
+    """'£1,500–£4,000', '£1,500–£4,000 + 1 with no cost yet', or 'no cost yet'."""
+    uncosted = sum(1 for f in findings if f["cost_low"] is None)
+    if uncosted == len(findings):
+        return "no cost yet"
+    text = _cost(*_sum(findings))
+    return text + (f" + {uncosted} with no cost yet" if uncosted else "")
 
 
 class ChangeType(str, Enum):
@@ -142,7 +164,9 @@ class PropertySnapshot:
         """What the viewings found, a line each, for the VIEWED badge's
         tooltip and, on a phone, the lines under it (FR-11.8): the last
         viewing's date and impression, the estimate's range, any
-        deal-breaker, and the open findings, the gravest first."""
+        deal-breaker, the serious findings in full, the rest of the counted
+        ones by category with their costs, the most costly first, and the
+        optional ones, which the estimate leaves out, on one line."""
         v = self.viewing
         if not v:
             return []
@@ -152,24 +176,29 @@ class PropertySnapshot:
                  + (f" · {v['viewings']} viewings" if v["viewings"] > 1 else "")]
         e = v["estimate"]
         if e["findings"]:
-            low, high = e["low"], e["high"]
-            cost = f"£{low:,}" if low == high else f"£{low:,}–£{high:,}"
-            lines.append(f"Estimate: {cost}" + (" · provisional" if e["provisional"] else ""))
+            lines.append(f"Estimate: {_cost(e['low'], e['high'])}" + (" · provisional" if e["provisional"] else ""))
         else:
             lines.append("Estimate: no works counted")
         lines += [f"Deal-breaker: {d}" for d in v["deal_breakers"]]
-        findings = [f for f in v["findings"] if f["severity"] != "deal_breaker"]
-        if findings:
-            lines.append(f"Open findings ({len(findings)}):")
-            for f in findings[:VIEWING_FINDINGS_SHOWN]:
-                cost = ""
-                if f["cost_low"] is not None:
-                    cost = (f" (£{f['cost_low']:,})" if f["cost_low"] == f["cost_high"]
-                            else f" (£{f['cost_low']:,}–£{f['cost_high']:,})")
-                optional = ", optional" if f["optional"] else ""
-                lines.append(f"• {f['severity']} {f['category'].replace('_', ' ')}: {f['description']}{cost}{optional}")
-            if len(findings) > VIEWING_FINDINGS_SHOWN:
-                lines.append(f"• … and {len(findings) - VIEWING_FINDINGS_SHOWN} more")
+
+        counted = [f for f in v["findings"] if not f["optional"] and f["severity"] != "deal_breaker"]
+        serious = [f for f in counted if f["severity"] == "serious"]
+        if serious:
+            lines.append("Serious:")
+            lines += [f"• {_category(f['category'])}: {f['description']}"
+                      + (f" ({_cost(f['cost_low'], f['cost_high'])})" if f["cost_low"] is not None else "")
+                      for f in serious]
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        for f in counted:
+            if f["severity"] != "serious":
+                groups.setdefault(f["category"], []).append(f)
+        if groups:
+            lines.append("Other findings, by category:")
+            for category, group in sorted(groups.items(), key=lambda g: (-_sum(g[1])[1], g[0])):
+                lines.append(f"• {_category(category)} ({len(group)}): {_costs_of(group)}")
+        optional = [f for f in v["findings"] if f["optional"] and f["severity"] != "deal_breaker"]
+        if optional:
+            lines.append(f"Optional, not counted ({len(optional)}): {_costs_of(optional)}")
         return lines
 
     @property
