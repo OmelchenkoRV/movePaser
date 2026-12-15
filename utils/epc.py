@@ -8,8 +8,13 @@ lines ("12 Itest Road", "Flat 2, 10 Itest Court, Itest Road", "Rose
 Cottage, Itest Lane"). Within one postcode a certificate is the sale's
 when its lines hold the PAON as a whole word or phrase (12 is not 112 or
 12A), the SAON's number or name when the sale has one, no flat when it has
-none (a sale of the whole building is not one flat's certificate), and
-the street's first word.
+none (a sale of the whole building is not one flat's certificate), and,
+for a numbered house, the street's first word: a name is already the
+house's within its postcode, and the register leaves the street out of
+some. Certificates are typed by whoever lodges them, so names match when
+they are close (same_word: Dahila for Dahlia, Annex for Annexe) and a
+street when written as one word or two (Brick House for Brickhouse,
+Edenway for Eden Way); numbers match exactly.
 
 A house has a certificate each time it is sold or let; the one that
 describes it as it sold is the latest lodged before the sale, or within
@@ -25,6 +30,7 @@ import io
 import re
 import zipfile
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from datetime import date, timedelta
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence
 
@@ -32,6 +38,12 @@ LODGED_AFTER = timedelta(days=30)
 
 # Words that mark a flat or unit, in either naming.
 FLAT_WORDS = {"FLAT", "FLATS", "APARTMENT", "APT", "UNIT", "MAISONETTE", "STUDIO", "ROOM"}
+
+# How alike two names of five letters or more must be to be one name
+# misspelt: Dahila is Dahlia (0.83), Faleys is Fayleys (0.92); Brook is not
+# Broom and Church not Churchill (0.80).
+CLOSE = 0.82
+CLOSE_MIN_LETTERS = 5
 
 
 @dataclass(frozen=True)
@@ -53,13 +65,35 @@ class Certificate:
 
 
 def words(text: Optional[str]) -> List[str]:
-    """Upper-case words of letters and digits: '12a, Itest Rd.' -> ['12A', 'ITEST', 'RD']."""
-    return re.sub(r"[^A-Z0-9]+", " ", (text or "").upper()).split()
+    """Upper-case words of letters and digits, apostrophes dropped:
+    "12a, Chitty's Rd." -> ['12A', 'CHITTYS', 'RD']."""
+    text = re.sub(r"['\u2019]", "", (text or "").upper())
+    return re.sub(r"[^A-Z0-9]+", " ", text).split()
+
+
+def same_word(a: str, b: str) -> bool:
+    """One word, or one name misspelt: both of letters only, five or more,
+    and at least CLOSE alike. Numbers must be equal."""
+    if a == b:
+        return True
+    return (a.isalpha() and b.isalpha() and min(len(a), len(b)) >= CLOSE_MIN_LETTERS
+            and SequenceMatcher(None, a, b).ratio() >= CLOSE)
 
 
 def _holds(phrase: Sequence[str], text: Sequence[str]) -> bool:
     n = len(phrase)
-    return n > 0 and any(list(text[i:i + n]) == list(phrase) for i in range(len(text) - n + 1))
+    return n > 0 and any(all(same_word(p, t) for p, t in zip(phrase, text[i:i + n]))
+                         for i in range(len(text) - n + 1))
+
+
+def _names_street(road: Sequence[str], text: Sequence[str]) -> bool:
+    """Whether the address names the street by its first word, misspelt or
+    not, or written as one word or two: Brickhouse Lane is Brick House Lane,
+    Eden Way is Edenway. Run-together words must be spelt alike."""
+    if any(same_word(road[0], w) for w in text):
+        return True
+    joined = {"".join(text[i:i + 2]) for i in range(len(text) - 1)}
+    return road[0] in joined or (len(road) > 1 and road[0] + road[1] in text)
 
 
 def is_certificate_of(certificate: Certificate, paon: Optional[str], saon: Optional[str],
@@ -76,7 +110,8 @@ def is_certificate_of(certificate: Certificate, paon: Optional[str], saon: Optio
     elif text and text[0] in FLAT_WORDS:
         return False
     road = words(street)
-    return not road or road[0] in text
+    named = not any(ch.isdigit() for ch in "".join(house))
+    return named or not road or _names_street(road, text)
 
 
 def in_preference(sold_on: date, certificates: Iterable[Certificate]) -> List[Certificate]:

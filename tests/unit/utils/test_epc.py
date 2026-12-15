@@ -9,6 +9,7 @@ import pytest
 
 from utils.epc import (
     Certificate, certificate_for, certificates_from_file, certificates_in, floor_area_of, in_preference, is_certificate_of,
+    same_word,
 )
 
 pytestmark = [pytest.mark.unit]
@@ -32,10 +33,31 @@ def _cert(address1, address2=None, lodged=date(2024, 5, 1), floor=97.0, cid="c1"
     ("Rose Cottage", "Itest Lane", "ROSE COTTAGE", None, "ITEST LANE", True),
     ("12 Other Road", None, "12", None, "ITEST ROAD", False),          # same postcode, another street
     ("12 Itest Road", None, None, None, "ITEST ROAD", False),
+    # Typed by hand: a street written as one word or two, misspelt, or left out of a named house's address.
+    ("Brambles, Itest House Lane", None, "BRAMBLES", None, "ITESTHOUSE LANE", True),
+    ("5 Itestway", None, "5", None, "ITEST WAY", True),
+    ("28, Itests Walk", None, "28", None, "ITEST'S WALK", True),
+    ("1, Dahila, Woodley", None, "1", None, "DAHLIA", True),
+    ("104a Bekerley Avenue", None, "104A", None, "BERKELEY AVENUE", True),
+    ("Ridge View, North Hill, Itestham", None, "RIDGE VIEW NORTH HILL", None, "ITEST LANE", True),
+    ("The Annex, Itest House, Itest Close", None, "ITEST HOUSE", "ANNEXE", "ITEST CLOSE", True),
+    ("Itest House, Itest Close", None, "ITEST HOUSE", "ANNEXE", "ITEST CLOSE", False),   # the main house
+    ("12 Broom Road", None, "12", None, "BROOK ROAD", False),          # another street, not a typo
+    ("12 Churchill Road", None, "12", None, "CHURCH ROAD", False),
+    ("12 Itest Road", None, "13", None, "ITEST ROAD", False),          # numbers stay exact
 ])
 def test_fr122_a_certificate_is_the_sale_s_by_number_or_name_flat_and_street(address1, address2, paon, saon, street,
                                                                                mine):
     assert is_certificate_of(_cert(address1, address2), paon, saon, street) is mine
+
+
+@pytest.mark.parametrize("a, b, same", [
+    ("DAHLIA", "DAHILA", True), ("FAYLEYS", "FALEYS", True), ("HIGHCOTTS", "HIGHCOT", True), ("ANNEXE", "ANNEX", True),
+    ("BROOK", "BROOM", False), ("CHURCH", "CHURCHILL", False), ("MILL", "HILL", False), ("12", "13", False),
+    ("12A", "12B", False), ("ROAD", "ROAD", True),
+])
+def test_names_match_when_misspelt_but_numbers_only_when_equal(a, b, same):
+    assert same_word(a, b) is same
 
 
 def test_fr122_the_certificate_lodged_last_before_the_sale_describes_the_house_as_sold():
