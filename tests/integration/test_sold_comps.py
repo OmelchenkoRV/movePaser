@@ -11,6 +11,7 @@ from decimal import Decimal
 import pytest
 
 import manage_sold_prices as cli
+from db.repositories.sold_prices import SoldPriceRepository
 from tests.integration.test_estimate_price import KM, _plans, _street, fn  # noqa: F401  (fn is a fixture)
 from tests.integration.test_matching import IDS, _scraped, pool  # noqa: F401  (pool is a fixture)
 
@@ -261,3 +262,45 @@ async def test_show_says_when_the_functions_are_not_loaded(pool):  # noqa: F811
         pytest.skip("the valuation functions are loaded in this database")
     with pytest.raises(cli.UsageError, match="db/estimate_price.sql"):
         await cli.show(pool, IDS[0])
+
+
+async def test_a_type_set_on_the_house_by_hand_comes_before_the_listing_s(pool, fn, tmp_path, capsys):  # noqa: F811
+    me = await _semi(pool, fn)
+    await _type(fn, me, "House")
+    repo = SoldPriceRepository(pool)            # committed; the house goes with the test's listings
+    assert await repo.set_house_type(me, "S") == {
+        "dwelling_id": await fn.fetchval("SELECT dwelling_id FROM listings WHERE listing_id = $1", me), "was": None}
+    found = await fn.fetchrow("SELECT sale_type, sale_type_from, sold_comps FROM estimate_price($1)", me)
+    assert tuple(found) == ("S", "house", 4)
+
+    # Set by hand, it is the house's type even over the listing's own; p_type still wins.
+    await _type(fn, me, "Terraced house")
+    assert tuple(await fn.fetchrow("SELECT kind, kind_from FROM listing_sale_type($1)", me)) == ("S", "house")
+    assert tuple(await fn.fetchrow("SELECT kind, kind_from FROM listing_sale_type($1, 'd')", me)) == ("D", "given")
+
+    # The command, one listing or a list noted from the photos.
+    await cli.house_type(repo, me, "none")
+    assert "is now without a type set (was semi-detached)" in capsys.readouterr().out
+    assert tuple(await fn.fetchrow("SELECT kind, kind_from FROM listing_sale_type($1)", me)) == ("T", "listing")
+    noted = tmp_path / "types.txt"
+    noted.write_text(f"https://www.rightmove.co.uk/properties/{me}#/?channel=RES_BUY, S (semi)\n"
+                     "https://www.rightmove.co.uk/properties/99999999, T\n"
+                     "no listing, T\n")
+    await cli.house_type(repo, None, None, str(noted))
+    out = capsys.readouterr().out
+    assert "1 listings typed, 1 houses; not stored: 99999999" in out
+    assert "skipped, no listing or no type: no listing, T" in out
+    assert await fn.fetchval("SELECT sale_type FROM dwellings WHERE id = (SELECT dwelling_id FROM listings "
+                             "WHERE listing_id = $1)", me) == "S"
+    with pytest.raises(cli.UsageError, match="Not a type: bungalow"):
+        await cli.house_type(repo, me, "bungalow")
+
+    # Other: written so in the list, it is not valued from house sales, though four semis sold near it.
+    noted.write_text(f"https://www.rightmove.co.uk/properties/{me}, Park Home (Bungalow)\n")
+    await cli.house_type(repo, None, None, str(noted))
+    assert "1 listings typed, 1 houses, 1 of them other" in capsys.readouterr().out
+    found = await fn.fetchrow("SELECT basis, sold_comps, sale_type, sale_type_from FROM estimate_price($1)", me)
+    assert tuple(found) == ("asking", 0, "O", "house")
+    await cli.show(fn, me)
+    assert f"{me}: marked other, so not valued from house sales; valued from 0 asking prices" \
+        in capsys.readouterr().out

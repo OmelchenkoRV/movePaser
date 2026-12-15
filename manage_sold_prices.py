@@ -10,6 +10,8 @@ Usage:
     python manage_sold_prices.py areas [--district RG30 ...] [--limit N] [--since YYYY-MM-DD] [--file FILE ...]
     python manage_sold_prices.py hpi [--month YYYY-MM] [--file FILE]
     python manage_sold_prices.py show LISTING_ID [--radius KM] [--tolerance 0.25] [--type D|S|T|F]
+    python manage_sold_prices.py type LISTING_ID D|S|T|F|O|none
+    python manage_sold_prices.py type --file FILE
     python manage_sold_prices.py summary
 
 load         the yearly files, 2022 to this year unless years are named,
@@ -44,6 +46,15 @@ show         a house's estimate from its sold comparables and the sales
              sold_comps give them (load that file first): its own street
              and postcode first, then the rest nearest first, each sold
              price and today's, its area, price per m2 and weight.
+type         set the Land Registry type of a listing's house by hand, for
+             a house whose listings and descriptions do not say it
+             (dwellings.sale_type, Alembic 053): D detached, S semi-
+             detached, T terraced (an end of terrace too), F a flat, O
+             other, a house not to value from house sales; none clears
+             it. --file reads lines of a listing ID or its Rightmove URL,
+             a comma and the type, a letter or words ("T (End of
+             Terrace)", "Link Detached"); a type that is none of these
+             ("removed by agent", "Bungalow", "Park Home") is other.
 summary      the sales stored, by postcode district.
 
 The weekly scheduled task sold_prices_update (workers/sold_prices_update.py)
@@ -62,9 +73,10 @@ import argparse
 import asyncio
 import csv
 import os
+import re
 import sys
 from datetime import date
-from typing import AsyncIterator, List, Optional, Sequence, Tuple
+from typing import AsyncIterator, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import asyncpg
 
@@ -361,7 +373,50 @@ async def hpi(repo: SoldPriceRepository, file: Optional[str] = None, month: Opti
     return 0
 
 
-_TYPES = {"D": "detached", "S": "semi-detached", "T": "terraced", "F": "flat"}
+_TYPES = {"D": "detached", "S": "semi-detached", "T": "terraced", "F": "flat", "O": "other"}
+_LISTING_ID = re.compile(r"(?:properties/)?(\d{6,})")
+
+
+def house_type_of(text: str) -> Optional[str]:
+    """A type as someone writes it: a letter first ("T", "T (End of
+    Terrace)") or words, read as land_registry_type reads a listing's type
+    ("Link Detached" is D). None for one that names none ("Bungalow",
+    "removed by agent")."""
+    words = (text or "").strip()
+    first = words.split()[0].upper() if words else ""
+    if first in _TYPES:
+        return first
+    low = words.lower()
+    if re.match(r"other\b", low):
+        return "O"
+    if re.search(r"flat|apartment|maisonette|studio|penthouse", low):
+        return "F"
+    if "semi" in low:
+        return "S"
+    if re.search(r"terrace|mews|town ?house", low):
+        return "T"
+    if "detached" in low:
+        return "D"
+    return None
+
+
+def house_types_in(lines: Iterable[str]) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """The (listing ID, type) pairs a list gives, and the lines without a
+    listing or a type. A type that is none of D, S, T and F ("removed by
+    agent", "Bungalow", "Park Home") is O, other. A listing named twice
+    takes its last type."""
+    found: Dict[str, str] = {}
+    skipped = []
+    for line in lines:
+        if not line.strip():
+            continue
+        listing = _LISTING_ID.search(line)
+        written = line.rsplit(",", 1)[-1].strip() if "," in line else ""
+        if listing and written:
+            found[listing.group(1)] = house_type_of(written) or "O"
+        else:
+            skipped.append(line.strip())
+    return list(found.items()), skipped
 
 
 def _pounds(value) -> str:
@@ -384,6 +439,7 @@ def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence
     else:
         why = ("neither its listings nor its description say whether it is detached, semi-detached or "
                "terraced: pass --type" if estimate["sale_type"] is None
+               else "marked other, so not valued from house sales" if estimate["sale_type"] == "O"
                else f"{estimate['sold_comps']} {kind} sales, too few")
         head = (f"{listing_id}: {why}; valued from {estimate['asking_comps']} asking prices at "
                 f"{_pounds(estimate['estimate'])}"
@@ -416,6 +472,46 @@ async def show(db, listing_id: str, radius: Optional[float] = None, tolerance: O
     for line in comparables_lines(listing_id, dict(estimate) if estimate else None, [dict(c) for c in comps]):
         print(line)
     print(ATTRIBUTION)
+    return 0
+
+
+async def house_type(repo: SoldPriceRepository, listing_id: Optional[str], kind: Optional[str],
+                     file: Optional[str] = None) -> int:
+    """Set the type of a listing's house by hand, or of each in a list."""
+    if file:
+        try:
+            with open(file, encoding="utf-8-sig") as f:
+                pairs, skipped = house_types_in(f)
+        except OSError as e:
+            raise UsageError(f"{file}: not read: {e}")
+    else:
+        if kind is None:
+            raise UsageError("Name the type: D, S, T, F, O (other), or none to clear it")
+        cleared = kind.strip().lower() == "none"
+        found = None if cleared else house_type_of(kind)
+        if not cleared and found is None:
+            raise UsageError(f"Not a type: {kind}. Use D, S, T, F or O (other), or none")
+        pairs, skipped = [(listing_id, found)], []
+    houses, missing = set(), []
+    for listing, found in pairs:
+        result = await repo.set_house_type(listing, found)
+        if result is None:
+            missing.append(listing)
+            continue
+        houses.add(result["dwelling_id"])
+        if not file:
+            print(f"{listing}: house {result['dwelling_id']} is now "
+                  f"{_TYPES.get(found, 'without a type set')}"
+                  + (f" (was {_TYPES[result['was']]})" if result["was"] else ""))
+    if file:
+        others = sum(1 for listing, found in pairs if found == "O" and listing not in missing)
+        print(f"{file}: {len(pairs) - len(missing)} listings typed, {len(houses)} houses"
+              + (f", {others} of them other" if others else "")
+              + (f"; not stored: {', '.join(missing)}" if missing else ""))
+        for line in skipped:
+            print(f"  skipped, no listing or no type: {line}")
+    elif missing:
+        raise UsageError(f"No listing {listing_id} is stored")
     return 0
 
 
@@ -458,7 +554,12 @@ def build_parser() -> argparse.ArgumentParser:
     sh.add_argument("listing_id")
     sh.add_argument("--radius", type=float, metavar="KM", help="search this radius once; widened by default")
     sh.add_argument("--tolerance", type=float, metavar="0.25", help="the share the area may differ by")
-    sh.add_argument("--type", choices=sorted(_TYPES), type=str.upper, help="the sales' type, if the listing names none")
+    sh.add_argument("--type", choices=sorted(_TYPES), type=str.upper,
+                    help="the sales' type, if the listing names none; O: not from house sales")
+    ty = sub.add_parser("type", help="set the Land Registry type of a listing's house by hand")
+    ty.add_argument("listing_id", nargs="?")
+    ty.add_argument("kind", nargs="?", metavar="D|S|T|F|O|none")
+    ty.add_argument("--file", help="lines of a listing ID or URL, a comma and the type")
     sub.add_parser("summary", help="the sales stored, by postcode district")
     return parser
 
@@ -479,6 +580,10 @@ async def run(args) -> int:
             return await hpi(repo, args.file, args.month)
         if args.command == "show":
             return await show(pool, args.listing_id, args.radius, args.tolerance, args.type)
+        if args.command == "type":
+            if not args.file and not args.listing_id:
+                raise UsageError("Name a listing and its type, or --file")
+            return await house_type(repo, args.listing_id, args.kind, args.file)
         return await summary(repo)
     finally:
         await pool.close()

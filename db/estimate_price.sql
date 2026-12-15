@@ -24,7 +24,8 @@
 -- its Energy Performance Certificate's total floor area (FR-12.2), which
 -- leaves a garage out, so the living area is the like-for-like one. Sales
 -- are category A, of the house's type (listing_sale_type: p_type, else the
--- listing's, another listing's of the house, or its description's) and
+-- one set on the house by hand, the listing's, another listing's of the
+-- house, or its description's) and
 -- from the last 24 months, their prices brought to today by the UK House
 -- Price Index (FR-12.6), the estimate and its range their weighted
 -- quartiles: nearer sales weigh more, and a sale on the house's own street
@@ -160,9 +161,11 @@ $$;
 
 
 -- The Land Registry type to search a listing's sales by, and where it came
--- from: given (p_type), its listing's type (land_registry_type), the type
--- of another listing of the house, or the house's descriptions, latest
--- first. NULL when none says.
+-- from: given (p_type), set on the house by hand (dwellings.sale_type,
+-- Alembic 053, manage_sold_prices.py type; O, other, for a house not to
+-- value from house sales), its listing's type
+-- (land_registry_type), the type of another listing of the house, or the
+-- house's descriptions, latest first. NULL when none says.
 CREATE FUNCTION listing_sale_type(p_listing_id text, p_type text DEFAULT NULL)
 RETURNS TABLE (kind text, kind_from text) LANGUAGE sql STABLE AS $$
 SELECT t.kind, t.kind_from
@@ -170,20 +173,22 @@ FROM properties_summary s
 CROSS JOIN LATERAL (
     SELECT upper(p_type) AS kind, 'given' AS kind_from, 1 AS o WHERE p_type IS NOT NULL
     UNION ALL
-    SELECT land_registry_type(s.property_type), 'listing', 2
+    SELECT (SELECT d.sale_type FROM dwellings d WHERE d.id = s.dwelling_id), 'house', 2
+    UNION ALL
+    SELECT land_registry_type(s.property_type), 'listing', 3
     UNION ALL
     SELECT (SELECT land_registry_type(pt.name)
             FROM listings l
             JOIN listing_snapshots ls ON ls.listing_id = l.listing_id
             JOIN property_types pt ON pt.id = ls.property_type_id
             WHERE l.dwelling_id = s.dwelling_id AND land_registry_type(pt.name) IS NOT NULL
-            ORDER BY ls.created_at DESC LIMIT 1), 'another listing', 3
+            ORDER BY ls.created_at DESC LIMIT 1), 'another listing', 4
     UNION ALL
     SELECT (SELECT type_from_description(ls.description)
             FROM listings l
             JOIN listing_snapshots ls ON ls.listing_id = l.listing_id
             WHERE l.dwelling_id = s.dwelling_id AND type_from_description(ls.description) IS NOT NULL
-            ORDER BY ls.created_at DESC LIMIT 1), 'description', 4
+            ORDER BY ls.created_at DESC LIMIT 1), 'description', 5
 ) t
 WHERE s.listing_id = p_listing_id AND t.kind IS NOT NULL
 ORDER BY t.o
@@ -235,7 +240,7 @@ CREATE FUNCTION sold_comps(
     p_size_tol   double precision DEFAULT NULL,  -- NULL: 0.15, widened when too few
     p_min_comps  integer          DEFAULT 3,
     p_living     boolean          DEFAULT true,  -- the house's living area (true) or total area (false)
-    p_type       text             DEFAULT NULL,  -- D, S, T or F; NULL: the listing's (land_registry_type)
+    p_type       text             DEFAULT NULL,  -- D, S, T, F or O (other: none); NULL: listing_sale_type
     p_months     integer          DEFAULT 24
 ) RETURNS TABLE (
     transaction_id uuid,
@@ -300,6 +305,7 @@ WITH me AS (
         LIMIT 1
     ) idx ON true
     WHERE sp.property_type = me.kind
+      AND me.kind <> 'O'               -- other: not valued from house sales
       AND sp.category = 'A'
       AND sp.sold_on >= current_date - make_interval(months => p_months)
       AND sp.floor_m2 BETWEEN me.m2 * (1 - w.tol) AND me.m2 * (1 + w.tol)
@@ -365,7 +371,7 @@ CREATE FUNCTION estimate_price(
     total_m2            numeric,   -- the size its plans give it, or NULL
     living_m2           numeric,   -- the living area its plans give it, or NULL
     sale_type           text,      -- the Land Registry type of the sales searched; NULL: none searched
-    sale_type_from      text,      -- given, listing, another listing (of the house) or description
+    sale_type_from      text,      -- given, house (set by hand), listing, another listing or description
     radius_km           double precision,  -- the search that gave the basis's comparables
     size_tol            double precision
 ) LANGUAGE sql STABLE AS $$

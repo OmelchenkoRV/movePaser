@@ -6,7 +6,8 @@ Membership changes here, one at a time under an advisory lock:
 
 - merge (FR-4.7, FR-8.4, FR-1.6): a MATCH moves the listings of the newer
   dwelling to the older one, which keeps its own details and takes those
-  it lacks; the newer is marked merged_into the older. A watch on the
+  it lacks (its type set by hand among them, Alembic 053); the newer is
+  marked merged_into the older. A watch on the
   newer moves across unless the older is already watched, and so does a
   verdict (FR-8.14). Viewings and findings all move across (FR-11.1).
 - split (FR-4.8, FR-1.7): a rejected match, or a pair marked as
@@ -281,6 +282,7 @@ async def _merge_dwellings(conn, older: int, newer: int) -> None:
                   postcode = COALESCE(o.postcode, n.postcode),
                   uprn     = COALESCE(o.uprn, n.uprn),
                   notes    = COALESCE(o.notes, n.notes),
+                  sale_type = COALESCE(o.sale_type, n.sale_type),
                   address_source = CASE WHEN o.paon IS NULL AND n.paon IS NOT NULL THEN n.address_source
                                         ELSE COALESCE(o.address_source, n.address_source) END,
                   updated_at = now()
