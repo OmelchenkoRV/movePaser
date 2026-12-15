@@ -23,7 +23,8 @@
 -- sold_comps and asking_comps how many of each it found. A sale's area is
 -- its Energy Performance Certificate's total floor area (FR-12.2), which
 -- leaves a garage out, so the living area is the like-for-like one. Sales
--- are category A, of the house's type (land_registry_type, or p_type) and
+-- are category A, of the house's type (listing_sale_type: p_type, else the
+-- listing's, another listing's of the house, or its description's) and
 -- from the last 24 months, their prices brought to today by the UK House
 -- Price Index (FR-12.6), the estimate and its range their weighted
 -- quartiles: nearer sales weigh more, and a sale on the house's own street
@@ -38,6 +39,8 @@ DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision,
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer);
 DROP FUNCTION IF EXISTS land_registry_type(text);
 DROP FUNCTION IF EXISTS street_key(text);
+DROP FUNCTION IF EXISTS listing_sale_type(text, text);
+DROP FUNCTION IF EXISTS type_from_description(text);
 DROP FUNCTION IF EXISTS neighbour_comps(text, double precision, double precision);
 DROP FUNCTION IF EXISTS neighbour_comps(text, double precision, double precision, boolean);
 
@@ -130,6 +133,64 @@ FROM (SELECT lower(p_name) AS t) x
 $$;
 
 
+-- The house's type as its description gives it, where the listing's type
+-- names none ("House", "Bungalow", or no type at all): the first place the
+-- text calls it detached, semi-detached or terraced, with up to three
+-- words before what it is ("a three bedroom semi-detached family home",
+-- "an end of terrace Victorian cottage"). A detached garage, annexe or
+-- workshop is not the house, and a roof terrace is not a terraced house:
+-- a bare "terrace" counts only right before house, home or cottage.
+CREATE FUNCTION type_from_description(p_description text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+SELECT CASE
+    WHEN w ~ '^semi' THEN 'S'
+    WHEN w ~ 'detached' THEN 'D'
+    WHEN w ~ 'terrace' THEN 'T'
+END
+FROM (SELECT coalesce(m[1], m[2]) AS w
+      FROM (SELECT regexp_match(lower(p_description),
+          '\m(?:(semi[- ]?detached|link[- ]?detached|detached|end[- ]of[- ]terrace|end[- ]terraced?'
+          '|mid[- ]terraced?|terraced)[\s,-]+'
+          '(?:(?!garages?\M|annexe?\M|outbuildings?\M|workshops?\M|studios?\M|offices?\M|summer\M|gardens?\M'
+          '|cabins?\M|sheds?\M|barns?\M|and\M|with\M|or\M|to\M|the\M|which\M|that\M|is\M|has\M|in\M|on\M|of\M)'
+          '[a-z0-9]+[\s,-]+){0,3}'
+          '|(terrace)\s+)'
+          '(?:house|home|bungalow|property|cottage|residence|chalet|dormer|villa|townhouse|dwelling)s?\M') AS m) x
+     ) y
+$$;
+
+
+-- The Land Registry type to search a listing's sales by, and where it came
+-- from: given (p_type), its listing's type (land_registry_type), the type
+-- of another listing of the house, or the house's descriptions, latest
+-- first. NULL when none says.
+CREATE FUNCTION listing_sale_type(p_listing_id text, p_type text DEFAULT NULL)
+RETURNS TABLE (kind text, kind_from text) LANGUAGE sql STABLE AS $$
+SELECT t.kind, t.kind_from
+FROM properties_summary s
+CROSS JOIN LATERAL (
+    SELECT upper(p_type) AS kind, 'given' AS kind_from, 1 AS o WHERE p_type IS NOT NULL
+    UNION ALL
+    SELECT land_registry_type(s.property_type), 'listing', 2
+    UNION ALL
+    SELECT (SELECT land_registry_type(pt.name)
+            FROM listings l
+            JOIN listing_snapshots ls ON ls.listing_id = l.listing_id
+            JOIN property_types pt ON pt.id = ls.property_type_id
+            WHERE l.dwelling_id = s.dwelling_id AND land_registry_type(pt.name) IS NOT NULL
+            ORDER BY ls.created_at DESC LIMIT 1), 'another listing', 3
+    UNION ALL
+    SELECT (SELECT type_from_description(ls.description)
+            FROM listings l
+            JOIN listing_snapshots ls ON ls.listing_id = l.listing_id
+            WHERE l.dwelling_id = s.dwelling_id AND type_from_description(ls.description) IS NOT NULL
+            ORDER BY ls.created_at DESC LIMIT 1), 'description', 4
+) t
+WHERE s.listing_id = p_listing_id AND t.kind IS NOT NULL
+ORDER BY t.o
+LIMIT 1
+$$;
+
+
 -- A street name to compare a listing's with the Land Registry's: upper
 -- case, no punctuation, its last word written out ("Tyle Rd" is TYLE ROAD,
 -- "Chitty's Walk" CHITTYS WALK), as utils/address_parts.py compares them.
@@ -198,7 +259,7 @@ WITH me AS (
     SELECT s.latitude, s.longitude,
            coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END,
                     NULLIF(s.size, 0))::numeric / 10.764 AS m2,
-           coalesce(upper(p_type), land_registry_type(s.property_type)) AS kind,
+           (SELECT t.kind FROM listing_sale_type(p_listing_id, p_type) t) AS kind,
            street_key(d.street) AS street,
            CASE WHEN upper(trim(d.postcode)) ~ '^[A-Z]{1,2}[0-9][A-Z0-9]? [0-9][A-Z]{2}$'
                 THEN upper(trim(d.postcode)) END AS postcode
@@ -304,6 +365,7 @@ CREATE FUNCTION estimate_price(
     total_m2            numeric,   -- the size its plans give it, or NULL
     living_m2           numeric,   -- the living area its plans give it, or NULL
     sale_type           text,      -- the Land Registry type of the sales searched; NULL: none searched
+    sale_type_from      text,      -- given, listing, another listing (of the house) or description
     radius_km           double precision,  -- the search that gave the basis's comparables
     size_tol            double precision
 ) LANGUAGE sql STABLE AS $$
@@ -315,8 +377,9 @@ WITH me AS (
                     NULLIF(s.size, 0))::numeric / 10.764 AS m2,
            CASE WHEN (CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END) IS NOT NULL THEN 'plan'
                 WHEN s.size > 0 THEN 'agent' END AS area_from,
-           coalesce(upper(p_type), land_registry_type(s.property_type)) AS kind
+           t.kind, t.kind_from
     FROM properties_summary s
+    LEFT JOIN LATERAL listing_sale_type(p_listing_id, p_type) t ON true
     LEFT JOIN v_plan_sizes ps ON ps.listing_id = s.listing_id
     WHERE s.listing_id = p_listing_id
 ), sold_rows AS (               -- each sale's share of the weight, cheapest per m² first
@@ -353,7 +416,7 @@ WITH me AS (
              CASE WHEN tried.n >= p_min_comps THEN tried.step ELSE -tried.step END
     LIMIT 1
 ), ok AS (
-    SELECT me.price, me.total_m2, me.living_m2, me.m2, me.area_from, me.kind,
+    SELECT me.price, me.total_m2, me.living_m2, me.m2, me.area_from, me.kind, me.kind_from,
            sold.n AS sold_n, asking.n AS asking_n,
            b.*
     FROM me CROSS JOIN sold CROSS JOIN asking
@@ -384,6 +447,7 @@ SELECT p_listing_id,
        round(ok.total_m2, 1),
        round(ok.living_m2, 1),
        ok.kind,
+       ok.kind_from,
        ok.km,
        ok.tol
 FROM ok;
