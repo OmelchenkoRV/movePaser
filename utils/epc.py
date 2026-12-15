@@ -1,0 +1,184 @@
+"""
+Energy Performance Certificates for sold prices (FR-12.2): which of a
+postcode's certificates is a sale's, and the certificates of a bulk file.
+
+The Land Registry names an address by SAON (a flat or unit), PAON (a house
+number or name) and street; the register by up to three free address
+lines ("12 Itest Road", "Flat 2, 10 Itest Court, Itest Road", "Rose
+Cottage, Itest Lane"). Within one postcode a certificate is the sale's
+when its lines hold the PAON as a whole word or phrase (12 is not 112 or
+12A), the SAON's number or name when the sale has one, no flat when it has
+none (a sale of the whole building is not one flat's certificate), and
+the street's first word.
+
+A house has a certificate each time it is sold or let; the one that
+describes it as it sold is the latest lodged before the sale, or within
+LODGED_AFTER of it, as a certificate may be lodged a little late. Failing
+that, the first lodged after it: an extension since is less likely than
+not. A postcode search gives no floor area: only the full certificate
+holds it (total_floor_area, in every SAP and RdSAP schema), so the
+certificates are taken in that order (in_preference) and the first with
+an area wins.
+"""
+import csv
+import io
+import re
+import zipfile
+from dataclasses import dataclass
+from datetime import date, timedelta
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence
+
+LODGED_AFTER = timedelta(days=30)
+
+# Words that mark a flat or unit, in either naming.
+FLAT_WORDS = {"FLAT", "FLATS", "APARTMENT", "APT", "UNIT", "MAISONETTE", "STUDIO", "ROOM"}
+
+
+@dataclass(frozen=True)
+class Certificate:
+    """A domestic certificate's address, size and date."""
+    certificate_id: str
+    postcode: str
+    address1: Optional[str]
+    address2: Optional[str]
+    address3: Optional[str]
+    uprn: Optional[str]
+    floor_m2: Optional[float]           # None until the full certificate is read
+    lodged_on: Optional[date]
+    address4: Optional[str] = None
+
+    @property
+    def address(self) -> str:
+        return ", ".join(a for a in (self.address1, self.address2, self.address3, self.address4) if a)
+
+
+def words(text: Optional[str]) -> List[str]:
+    """Upper-case words of letters and digits: '12a, Itest Rd.' -> ['12A', 'ITEST', 'RD']."""
+    return re.sub(r"[^A-Z0-9]+", " ", (text or "").upper()).split()
+
+
+def _holds(phrase: Sequence[str], text: Sequence[str]) -> bool:
+    n = len(phrase)
+    return n > 0 and any(list(text[i:i + n]) == list(phrase) for i in range(len(text) - n + 1))
+
+
+def is_certificate_of(certificate: Certificate, paon: Optional[str], saon: Optional[str],
+                      street: Optional[str]) -> bool:
+    """Whether a certificate of the sale's postcode is of the sale's address."""
+    text = words(certificate.address)
+    house = words(paon)
+    if not house or not _holds(house, text):
+        return False
+    if saon:
+        unit = [w for w in words(saon) if w not in FLAT_WORDS] or words(saon)
+        if not _holds(unit, text):
+            return False
+    elif text and text[0] in FLAT_WORDS:
+        return False
+    road = words(street)
+    return not road or road[0] in text
+
+
+def in_preference(sold_on: date, certificates: Iterable[Certificate]) -> List[Certificate]:
+    """A sale's certificates, best first: those lodged by LODGED_AFTER after
+    the sale, the latest first, then those lodged after that, the earliest
+    first. Certificates without a date are left out."""
+    dated = [c for c in certificates if c.lodged_on]
+    before = sorted((c for c in dated if c.lodged_on <= sold_on + LODGED_AFTER),
+                    key=lambda c: (c.lodged_on, c.certificate_id), reverse=True)
+    after = sorted((c for c in dated if c.lodged_on > sold_on + LODGED_AFTER),
+                   key=lambda c: (c.lodged_on, c.certificate_id))
+    return before + after
+
+
+def certificate_for(sold_on: date, certificates: Iterable[Certificate]) -> Optional[Certificate]:
+    """Of a sale's certificates with a floor area, the one that describes
+    the house as it sold (in_preference)."""
+    return next((c for c in in_preference(sold_on, certificates) if c.floor_m2), None)
+
+
+def floor_area_of(certificate: dict) -> Optional[float]:
+    """The total floor area of a full certificate's data, in m2; None when
+    it has none."""
+    return _number(certificate.get("total_floor_area"))
+
+
+# A bulk file's columns, by the names the register has used for them.
+_COLUMNS = {
+    "certificate_id": ("LMK_KEY", "CERTIFICATE_NUMBER", "RRN", "REPORT_REFERENCE_NUMBER"),
+    "postcode": ("POSTCODE",),
+    "address1": ("ADDRESS1", "ADDRESS_LINE_1"),
+    "address2": ("ADDRESS2", "ADDRESS_LINE_2"),
+    "address3": ("ADDRESS3", "ADDRESS_LINE_3"),
+    "address4": ("ADDRESS4", "ADDRESS_LINE_4"),
+    "uprn": ("UPRN",),
+    "floor_m2": ("TOTAL_FLOOR_AREA",),
+    "lodged_on": ("LODGEMENT_DATE", "REGISTRATION_DATE", "LODGEMENT_DATETIME"),
+}
+_REQUIRED = ("certificate_id", "postcode", "address1", "floor_m2", "lodged_on")
+
+
+def _column_map(header: Sequence[str]) -> Dict[str, int]:
+    upper = [h.strip().upper().replace("-", "_").replace(" ", "_") for h in header]
+    found = {}
+    for field, names in _COLUMNS.items():
+        for name in names:
+            if name in upper:
+                found[field] = upper.index(name)
+                break
+    missing = [f for f in _REQUIRED if f not in found]
+    if missing:
+        raise ValueError(f"No column for {', '.join(missing)} among {', '.join(header[:40])}")
+    return found
+
+
+def _number(value) -> Optional[float]:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _date(value: str) -> Optional[date]:
+    try:
+        return date.fromisoformat(value.strip()[:10])
+    except (AttributeError, ValueError):
+        return None
+
+
+def certificates_in(rows: Iterable[Sequence[str]]) -> Iterator[Certificate]:
+    """The certificates of a bulk file's rows, its header first."""
+    rows = iter(rows)
+    columns = _column_map(next(rows))
+
+    def cell(row, field):
+        i = columns.get(field)
+        value = row[i].strip() if i is not None and i < len(row) else ""
+        return value or None
+
+    for row in rows:
+        if not row or not cell(row, "certificate_id") or not cell(row, "postcode"):
+            continue
+        yield Certificate(
+            certificate_id=cell(row, "certificate_id"),
+            postcode=" ".join(cell(row, "postcode").upper().split()),
+            address1=cell(row, "address1"), address2=cell(row, "address2"), address3=cell(row, "address3"),
+            address4=cell(row, "address4"), uprn=cell(row, "uprn"), floor_m2=_number(cell(row, "floor_m2")),
+            lodged_on=_date(cell(row, "lodged_on")))
+
+
+def certificates_from_file(path: str) -> Iterator[Certificate]:
+    """The domestic certificates of a bulk download: a CSV file, or a zip
+    holding one (certificates.csv, or the only CSV in it)."""
+    if path.lower().endswith(".zip"):
+        with zipfile.ZipFile(path) as archive:
+            names = [n for n in archive.namelist() if n.lower().endswith(".csv")]
+            chosen = [n for n in names if n.rsplit("/", 1)[-1].lower() == "certificates.csv"] or names
+            if not chosen:
+                raise ValueError(f"No CSV file in {path}")
+            with archive.open(chosen[0]) as raw:
+                yield from certificates_in(csv.reader(io.TextIOWrapper(raw, encoding="utf-8", errors="replace")))
+        return
+    with open(path, encoding="utf-8", errors="replace", newline="") as f:
+        yield from certificates_in(csv.reader(f))

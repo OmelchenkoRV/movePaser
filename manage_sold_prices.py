@@ -6,6 +6,7 @@ Usage:
     python manage_sold_prices.py load [YEAR ...] [--district RG30 ...] [--file FILE]
     python manage_sold_prices.py update [--district RG30 ...] [--file FILE]
     python manage_sold_prices.py coordinates
+    python manage_sold_prices.py areas [--district RG30 ...] [--limit N] [--since YYYY-MM-DD] [--file FILE ...]
     python manage_sold_prices.py summary
 
 load         the yearly files, 2022 to this year unless years are named,
@@ -18,6 +19,16 @@ update       the current month's file: the sales lodged in the month, and
 coordinates  give the sales without coordinates those of their postcode
              (postcodes.io), or a retired postcode's last ones, marking
              the sale postcode_retired; load and update end with it.
+areas        give the sales that value a house (category A sales of a
+             detached, semi-detached or terraced house in the last 24
+             months, or since --since) the total floor area of their
+             address's Energy Performance Certificate (FR-12.2): each
+             postcode not searched yet is searched in the register's API
+             (EPC_API_TOKEN) and its certificates kept; each sale is matched
+             to one by house number or name, flat and street, and that
+             certificate read in full for its floor area. --file reads a
+             bulk download (a zip or CSV of a local authority's domestic
+             certificates) instead. Stopped, it goes on where it stopped.
 summary      the sales stored, by postcode district.
 
 --file reads a file downloaded already instead, such as one put in
@@ -33,13 +44,15 @@ import asyncio
 import os
 import sys
 from datetime import date
-from typing import AsyncIterator, List, Optional, Sequence
+from typing import AsyncIterator, List, Optional, Sequence, Tuple
 
 import asyncpg
 
 from db.config import DB_CONFIG
+from db.repositories.epc import EpcRepository, NotNow
 from db.repositories.sold_prices import Applied, SoldPriceRepository
 from manage_watchlist import UsageError
+from utils.epc import certificates_from_file
 from utils.price_paid import ATTRIBUTION, FIRST_YEAR, MONTHLY_URL, Reading, district, download_lines, kept, yearly_url
 
 BATCH = 5000            # sales stored in one transaction
@@ -163,15 +176,122 @@ async def coordinates(repo: SoldPriceRepository) -> int:
     return 0
 
 
+def epc_client():
+    """The register's API client (utils/epc_api.py); tests replace it."""
+    from utils.epc_api import EpcApiClient
+    return EpcApiClient.from_env()
+
+
+PROGRESS = 250          # postcodes or certificates between progress lines
+GIVE_UP = 20            # requests failing in a row before stopping
+VALUE_MONTHS = 24       # FR-12.4: the sales that value a house
+
+
+class _Failures:
+    """Requests failing in a row: a few are skipped, too many stop the run."""
+
+    def __init__(self):
+        self.in_a_row = self.total = 0
+
+    def failed(self, e: Exception) -> None:
+        self.in_a_row += 1
+        self.total += 1
+        if self.in_a_row >= GIVE_UP:
+            raise UsageError(f"The EPC register failed {self.in_a_row} requests in a row: {e}")
+
+    def ok(self) -> None:
+        self.in_a_row = 0
+
+
+async def _fetch(epc: EpcRepository, client, postcodes: List[str], failures: _Failures) -> Tuple[int, int]:
+    """Search and keep the certificates of postcodes. Returns (postcodes
+    looked up, certificates kept)."""
+    looked = stored = 0
+    for postcode in postcodes:
+        try:
+            certificates = await client.certificates(postcode)
+        except PermissionError as e:            # the token refused: nothing else will work
+            raise UsageError(f"The EPC register refused the token: {e}")
+        except Exception as e:                  # one postcode failed: the next run tries it again
+            failures.failed(e)
+            continue
+        failures.ok()
+        stored += await epc.store(certificates, [postcode])
+        looked += 1
+        if looked % PROGRESS == 0:
+            print(f"  {looked:,} of {len(postcodes):,} postcodes searched, {stored:,} certificates")
+    return looked, stored
+
+
+def _area_reader(client, failures: _Failures):
+    """fetch_area for EpcRepository.match: a certificate's floor area, a
+    failure skipped for another run."""
+    counter = {"read": 0}
+
+    async def fetch_area(certificate_id: str):
+        try:
+            area = await client.floor_area(certificate_id)
+        except PermissionError as e:
+            raise UsageError(f"The EPC register refused the token: {e}")
+        except Exception as e:
+            failures.failed(e)
+            raise NotNow() from e
+        failures.ok()
+        counter["read"] += 1
+        if counter["read"] % PROGRESS == 0:
+            print(f"  {counter['read']:,} certificates read for their floor area")
+        return area
+    return fetch_area
+
+
+async def areas(repo: SoldPriceRepository, epc: EpcRepository, named: Optional[List[str]],
+                limit: Optional[int], files: Optional[List[str]], since: Optional[date] = None) -> int:
+    """Give the sales that value a house their certificates' floor areas
+    (FR-12.2)."""
+    since = since or _months_ago(VALUE_MONTHS)
+    if files:
+        for path in files:
+            batch, stored = [], 0
+            for certificate in certificates_from_file(path):
+                batch.append(certificate)
+                if len(batch) >= BATCH:
+                    stored += await epc.store(batch)
+                    batch = []
+            stored += await epc.store(batch)
+            print(f"{path.rsplit('/', 1)[-1]}: {stored:,} certificates kept")
+        looked_at, matched, _ = await epc.match(since)
+    else:
+        districts = await _districts(repo, named)
+        postcodes = await epc.postcodes_to_fetch(districts, since, limit)
+        failures = _Failures()
+        async with epc_client() as client:
+            looked, stored = await _fetch(epc, client, postcodes, failures)
+            print(f"Certificates: {looked:,} postcodes searched, {stored:,} certificates kept")
+            looked_at, matched, read = await epc.match(since, _area_reader(client, failures))
+        print(f"  {read:,} certificates read for their floor area"
+              + (f"; {failures.total:,} requests failed (the next run tries them again)" if failures.total else ""))
+    share = f" ({100 * matched / looked_at:.0f}%)" if looked_at else ""
+    print(f"Floor areas: {matched:,} of {looked_at:,} house sales since {since:%d %b %Y} without one "
+          f"given their certificate's{share}")
+    return 0
+
+
+def _months_ago(months: int) -> date:
+    today = date.today()
+    year, month = divmod(today.year * 12 + today.month - 1 - months, 12)
+    return date(year, month + 1, min(today.day, 28))
+
+
 async def summary(repo: SoldPriceRepository) -> int:
     rows = await repo.summary()
     if not rows:
         print("No sales stored: run load")
         return 0
-    print(f"{'District':<9} {'Sales':>7} {'Cat. A':>7} {'From':<10} {'To':<10} {'Located':>7} {'Retired':>7}")
+    print(f"{'District':<9} {'Sales':>7} {'Cat. A':>7} {'From':<10} {'To':<10} {'Located':>7} {'Retired':>7} "
+          f"{'Sized':>7}")
     for r in rows:
         print(f"{r['district']:<9} {r['sales']:>7,} {r['category_a']:>7,} {r['first']:%Y-%m-%d} "
-              f"{r['last']:%Y-%m-%d} {r['located']:>7,} {r['retired']:>7,}")
+              f"{r['last']:%Y-%m-%d} {r['located']:>7,} {r['retired']:>7,} {r['sized']:>7,}")
     print(ATTRIBUTION)
     return 0
 
@@ -187,6 +307,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--district", action="append", metavar="RG30", help="a postcode district to keep; repeat")
         p.add_argument("--file", help="a file downloaded already, read instead")
     sub.add_parser("coordinates", help="look up the coordinates of sales without them")
+    ar = sub.add_parser("areas", help="give the sales their certificates' floor areas")
+    ar.add_argument("--district", action="append", metavar="RG30", help="a postcode district to look up; repeat")
+    ar.add_argument("--limit", type=int, help="look up at most this many postcodes")
+    ar.add_argument("--file", action="append", help="a bulk download of certificates (zip or CSV); repeat")
+    ar.add_argument("--since", type=date.fromisoformat, metavar="YYYY-MM-DD",
+                    help=f"sales from this date; {VALUE_MONTHS} months back by default")
     sub.add_parser("summary", help="the sales stored, by postcode district")
     return parser
 
@@ -201,6 +327,8 @@ async def run(args) -> int:
             return await update(repo, args.file, args.district)
         if args.command == "coordinates":
             return await coordinates(repo)
+        if args.command == "areas":
+            return await areas(repo, EpcRepository(pool), args.district, args.limit, args.file, args.since)
         return await summary(repo)
     finally:
         await pool.close()

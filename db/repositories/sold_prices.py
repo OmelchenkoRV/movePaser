@@ -121,14 +121,15 @@ class SoldPriceRepository:
 
     async def summary(self) -> List[Dict]:
         """Sales by postcode district: how many, of category A, the first and
-        last date, how many have coordinates, and how many of those are a
-        retired postcode's."""
+        last date, how many have coordinates, how many of those are a
+        retired postcode's, and how many have a floor area."""
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
                 """SELECT split_part(postcode, ' ', 1) AS district, count(*) AS sales,
                           count(*) FILTER (WHERE category = 'A') AS category_a,
                           min(sold_on) AS first, max(sold_on) AS last,
                           count(latitude) AS located,
-                          count(*) FILTER (WHERE postcode_retired) AS retired
+                          count(*) FILTER (WHERE postcode_retired) AS retired,
+                          count(floor_m2) AS sized
                    FROM sold_prices GROUP BY 1 ORDER BY 1""")
         return [dict(r) for r in rows]
