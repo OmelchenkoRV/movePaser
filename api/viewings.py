@@ -7,6 +7,7 @@ photos taken on it, over the same repository as the CLI
     GET  /api/viewings?listing_id=              the house's viewings, newest first
     POST /api/viewings/{viewing_id}/photos      multipart, one or more "files": upload photos
     GET  /api/viewings/{viewing_id}/photos      its photos, in the order they were taken
+    PATCH /api/viewings/{viewing_id}/photos/{photo_id}   {"room_kind"?, "caption"?}  what a photo shows
 
 A house is named by any of its listing IDs. Photos are JPEG, PNG, WebP
 or HEIC, at most MAX_PHOTO_MB each and MAX_PHOTOS a request (Caddy lets
@@ -18,8 +19,8 @@ The photos are private: they go to their own bucket, which has no access
 policy, and no answer carries a URL or the photo itself.
 
     201  a viewing added, or at least one photo stored     200  any other answer
-    404  no house is known for the listing, or no such viewing
-    422  too many files, or a malformed request
+    404  no house is known for the listing, no such viewing, or no such photo of it
+    422  too many files, an unknown room kind, or a malformed request
     503  photo storage is not configured, or its bucket is not private
 """
 import asyncio
@@ -29,7 +30,7 @@ from fastapi import APIRouter, File, Path, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
 
 from api.schemas import (
-    Malformed, Message, Photo, PhotoFailure, Photos, PhotoUpload, Refused, Viewing, ViewingIn, Viewings,
+    Malformed, Message, Photo, PhotoFailure, PhotoPatch, Photos, PhotoUpload, Refused, Viewing, ViewingIn, Viewings,
 )
 from api.types import LISTING_ID_PATTERN
 from db.repositories.viewings import NoHouse, ViewingRepository
@@ -42,6 +43,7 @@ MAX_PHOTOS = 20                      # files a request
 MAX_PHOTO_MB = 25                    # a phone's photo is 2 to 8 MB
 
 ViewingIdPath = Path(ge=1, le=2_147_483_647, description="The viewing's id")
+PhotoIdPath = Path(ge=1, le=2_147_483_647, description="The photo's id, from the viewing's photo list")
 
 _NO_HOUSE = {404: {"model": Refused, "description": "No house is known for the listing (outcome no_house)"}}
 _NO_VIEWING = {404: {"model": Refused, "description": "No such viewing (outcome viewing_not_found)"}}
@@ -169,3 +171,23 @@ async def list_photos(request: Request, viewing_id: int = ViewingIdPath):
     if await repo.viewing(viewing_id) is None:
         return _refused(request, "viewing_not_found", f"No viewing {viewing_id}", 404)
     return Photos(photos=[photo_of(r) for r in await repo.photos(viewing_id)])
+
+
+@router.patch("/{viewing_id}/photos/{photo_id}", response_model=Photo, responses={
+    404: {"model": Refused, "description": "No such viewing, or no such photo of it (outcome photo_not_found)"},
+    422: {"model": Union[Malformed, Refused],
+          "description": "An unknown room kind or nothing to change (outcome invalid), or a malformed request"}})
+async def describe_photo(body: PhotoPatch, request: Request, viewing_id: int = ViewingIdPath,
+                         photo_id: int = PhotoIdPath):
+    """Set the room a photo shows and its caption; null clears one."""
+    changes = {field: getattr(body, field) for field in body.model_fields_set}
+    if not changes:
+        return _refused(request, "invalid", "Give room_kind, caption or both", 422)
+    try:
+        row = await ViewingRepository(request.app.state.pool).describe_photo(viewing_id, photo_id, **changes)
+    except ValueError as e:
+        return _refused(request, "invalid", str(e), 422)
+    if row is None:
+        return _refused(request, "photo_not_found", f"Viewing {viewing_id} has no photo {photo_id}", 404)
+    request.state.result = "described"
+    return photo_of(row)

@@ -80,7 +80,7 @@ def test_the_outcomes_are_the_commands_outcomes():
         commands.NO_AGENT, commands.FETCH_FAILED, "invalid",
         "area_exists", "area_not_found",                     # the search area routes
         "setting_not_found",                                 # the settings routes
-        "no_house", "viewing_not_found", "storage_unavailable"}  # the viewing routes
+        "no_house", "viewing_not_found", "storage_unavailable", "photo_not_found"}  # the viewing routes
 
 
 def _answers():
@@ -128,6 +128,8 @@ DECLARED = {
                                                "422": REFUSED_OR_MALFORMED, **GUARDED,
                                                "503": "Message|Refused"},
     "GET /api/viewings/{viewing_id}/photos": {"200": "Photos", "404": "Refused", "422": "Malformed", **GUARDED},
+    "PATCH /api/viewings/{viewing_id}/photos/{photo_id}": {"200": "Photo", "404": "Refused",
+                                                           "422": REFUSED_OR_MALFORMED, **GUARDED},
 }
 
 
