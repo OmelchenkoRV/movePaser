@@ -39,7 +39,7 @@ async def _viewed(db, listing_id):
     second = await repo.add_photo(viewing["id"], key.format("IMG_0002"), taken + timedelta(minutes=1))
     await repo.add_finding(listing_id, category="damp", severity="moderate", description="Mould on the ceiling",
                            fix="Extractor fan and treatment", cost_low=300, cost_high=800, room_kind="bathroom",
-                           viewing_id=viewing["id"], photo_ids=[first])
+                           viewing_id=viewing["id"], photos=[first])
     await repo.add_finding(listing_id, category="garden_fences", severity="cosmetic", description="Fences down",
                            cost_low=1500, cost_high=3000)
     return viewing, [first, second]
@@ -115,7 +115,7 @@ async def test_a_finding_is_changed_dismissed_and_given_its_photos(db):
     damp, fences = await repo.findings(a)
 
     changed = await repo.update_finding(damp["id"], status="confirmed", cost_high=1200, specialist="surveyor",
-                                        photo_ids=[second])
+                                        photos=[second])
     assert (changed["status"], changed["cost_low"], changed["cost_high"], changed["specialist"],
             changed["photo_ids"]) == ("confirmed", 300, 1200, "surveyor", [first, second])
     assert changed["updated_at"] >= damp["updated_at"]
@@ -154,7 +154,7 @@ async def test_photos_and_viewings_of_another_house_are_refused(db):
     viewing_a, (photo_a, _) = await _viewed(db, a)
     repo = ViewingRepository(db)
     with pytest.raises(ValueError, match="Not photos of this house's viewings"):
-        await repo.add_finding(b, category="cracks", severity="serious", description="Crack", photo_ids=[photo_a])
+        await repo.add_finding(b, category="cracks", severity="serious", description="Crack", photos=[photo_a])
     with pytest.raises(ValueError, match="is not of this house"):
         await repo.add_finding(b, category="cracks", severity="serious", description="Crack",
                                viewing_id=viewing_a["id"])

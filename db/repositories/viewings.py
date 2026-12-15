@@ -11,7 +11,10 @@ listings, so a listing matched to the house later shows them too.
 - findings: what was seen, its room, category, severity, fix, cost as a
   low and a high figure, the specialist who must look first, whether it
   is optional, and its status (FR-11.3); finding_photos links the photos
-  that show it.
+  that show it, named by id or by file name.
+- findings_from_json reads an assessment made elsewhere, and
+  import_findings stores it in one go: all of it or nothing, skipping a
+  finding the house holds already (FR-11.6).
 
 On a merge the house that stays takes the other's viewings and findings
 (MERGE_VIEWINGS_SQL). On a split a viewing goes with the listing it was
@@ -20,7 +23,7 @@ booked through, and its findings with it; findings of no viewing stay
 under.
 """
 from datetime import date, datetime
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import asyncpg
 
@@ -37,6 +40,9 @@ STATUSES = ("open", "confirmed", "dismissed", "fixed")
 # What a finding's change may set (update_finding).
 _FINDING_FIELDS = ("room_kind", "category", "severity", "description", "fix", "cost_low", "cost_high",
                    "specialist", "optional", "status", "viewing_id")
+
+# A photo named by its id, or by its file name on the house's viewings.
+PhotoRef = Union[int, str]
 
 # FR-11.1: when dwelling $2 (newer) is merged into $1 (older), its viewings
 # and findings move to the survivor. Run inside the merge transaction.
@@ -101,6 +107,114 @@ def _check_finding(values: Dict[str, Any]) -> None:
 def _costs(low: Optional[int], high: Optional[int]) -> tuple:
     """A single figure stands for both ends of the range."""
     return (high if low is None else low), (low if high is None else high)
+
+
+def _same(category: str, description: str) -> Tuple[str, str]:
+    """A finding's identity on a house, case and spacing aside."""
+    return category, " ".join(description.lower().split())
+
+
+def _finding_spec(values: Dict[str, Any]) -> Dict[str, Any]:
+    """A new finding's values, checked (_check_finding), with every column
+    and its photos; a single cost stands for both ends."""
+    spec = {"fix": None, "cost_low": None, "cost_high": None, "specialist": None, "optional": False,
+            "status": "open", "room_kind": None, "viewing_id": None, "photos": (), **values}
+    for required in ("category", "severity", "description"):
+        if not spec.get(required) or not str(spec[required]).strip():
+            raise ValueError(f"A finding needs a {required}")
+    spec["description"] = spec["description"].strip()
+    spec["cost_low"], spec["cost_high"] = _costs(spec["cost_low"], spec["cost_high"])
+    _check_finding(spec)
+    return spec
+
+
+def _word(value: Any) -> Any:
+    """'Garden and fences' -> 'garden_fences', 'deal-breaker' -> 'deal_breaker'."""
+    if not isinstance(value, str):
+        return value
+    return "_".join(value.strip().lower().replace(" and ", " ").replace("-", " ").replace("&", " ").split())
+
+
+def _cost_range(value: Any) -> Tuple[Optional[int], Optional[int]]:
+    if value is None:
+        return None, None
+    if isinstance(value, bool):
+        raise ValueError("a cost is a number, [low, high] or {\"low\": .., \"high\": ..}")
+    if isinstance(value, (int, float)):
+        return int(value), int(value)
+    if isinstance(value, list) and len(value) == 2:
+        low, high = value
+    elif isinstance(value, dict) and set(value) <= {"low", "high"}:
+        low, high = value.get("low"), value.get("high")
+    else:
+        raise ValueError("a cost is a number, [low, high] or {\"low\": .., \"high\": ..}")
+    if any(v is not None and (isinstance(v, bool) or not isinstance(v, (int, float))) for v in (low, high)):
+        raise ValueError("a cost's figures are numbers")
+    return (None if low is None else int(low)), (None if high is None else int(high))
+
+
+# The keys of a finding in an imported file (findings_from_json).
+JSON_KEYS = ("category", "severity", "description", "room", "fix", "cost", "cost_low", "cost_high", "specialist",
+             "optional", "status", "photos", "viewing")
+
+
+def findings_from_json(doc: Any) -> Tuple[Optional[int], List[Dict[str, Any]]]:
+    """(viewing id or None, findings) from an assessment file: a list of
+    findings, or {"viewing": 12, "findings": [...]}. A finding is
+    {"category", "severity", "description"} with "room", "fix", "cost"
+    (a number, [low, high] or {"low", "high"}), "specialist", "optional",
+    "status", "photos" (file names or ids) and "viewing" if it has them.
+    Words are read loosely ("Garden and fences", "deal-breaker"). Every
+    problem is raised at once, as one ValueError, by the finding's number."""
+    viewing = None
+    if isinstance(doc, dict):
+        unknown = set(doc) - {"viewing", "findings"}
+        if unknown or not isinstance(doc.get("findings"), list):
+            raise ValueError('The file is a list of findings, or {"viewing": 12, "findings": [...]}')
+        viewing, items = doc.get("viewing"), doc["findings"]
+        if viewing is not None and (isinstance(viewing, bool) or not isinstance(viewing, int)):
+            raise ValueError("viewing is a viewing's id, a whole number")
+    elif isinstance(doc, list):
+        items = doc
+    else:
+        raise ValueError('The file is a list of findings, or {"viewing": 12, "findings": [...]}')
+    if not items:
+        raise ValueError("The file holds no findings")
+
+    findings, problems = [], []
+    for n, item in enumerate(items, start=1):
+        try:
+            if not isinstance(item, dict):
+                raise ValueError("a finding is an object")
+            unknown = set(item) - set(JSON_KEYS)
+            if unknown:
+                raise ValueError(f"no field {', '.join(sorted(unknown))}: the fields are {', '.join(JSON_KEYS)}")
+            low, high = _cost_range(item.get("cost"))
+            low = item.get("cost_low", low)
+            high = item.get("cost_high", high)
+            photos = item.get("photos") or []
+            if not isinstance(photos, list) or any(isinstance(p, bool) or not isinstance(p, (int, str))
+                                                   for p in photos):
+                raise ValueError("photos is a list of file names or ids")
+            optional = item.get("optional", False)
+            if not isinstance(optional, bool):
+                raise ValueError("optional is true or false")
+            finding = {
+                "category": _word(item.get("category")), "severity": _word(item.get("severity")),
+                "description": item.get("description"), "room_kind": _word(item.get("room")),
+                "fix": item.get("fix"), "cost_low": low, "cost_high": high, "specialist": item.get("specialist"),
+                "optional": optional, "status": _word(item.get("status")) or "open",
+                "viewing_id": item.get("viewing"), "photos": tuple(photos),
+            }
+            for text in ("description", "fix", "specialist"):
+                if finding[text] is not None and not isinstance(finding[text], str):
+                    raise ValueError(f"{text} is text")
+            findings.append(_finding_spec(finding))
+        except ValueError as e:
+            problems.append(f"finding {n}: {e}")
+    if problems:
+        raise ValueError("; ".join(problems))
+    return viewing, findings
 
 
 class ViewingRepository:
@@ -198,31 +312,63 @@ class ViewingRepository:
                           fix: Optional[str] = None, cost_low: Optional[int] = None, cost_high: Optional[int] = None,
                           specialist: Optional[str] = None, optional: bool = False, status: str = "open",
                           room_kind: Optional[str] = None, viewing_id: Optional[int] = None,
-                          photo_ids: Sequence[int] = ()) -> Dict:
+                          photos: Sequence[PhotoRef] = ()) -> Dict:
         """Record a finding on the house of listing_id, with the photos that
-        show it. A single cost figure stands for both ends of the range."""
-        cost_low, cost_high = _costs(cost_low, cost_high)
-        values = dict(category=category, severity=severity, status=status, room_kind=room_kind,
-                      cost_low=cost_low, cost_high=cost_high)
-        _check_finding(values)
+        show it, by id or file name. A single cost figure stands for both
+        ends of the range."""
+        spec = _finding_spec(dict(category=category, severity=severity, description=description, fix=fix,
+                                  cost_low=cost_low, cost_high=cost_high, specialist=specialist, optional=optional,
+                                  status=status, room_kind=room_kind, viewing_id=viewing_id, photos=photos))
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 dwelling_id = await self._dwelling(conn, listing_id)
-                await self._check_viewing(conn, viewing_id, dwelling_id)
-                row = await conn.fetchrow(
-                    """INSERT INTO findings (dwelling_id, viewing_id, room_kind, category, severity, description, fix,
-                                             cost_low, cost_high, specialist, optional, status)
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id""",
-                    dwelling_id, viewing_id, room_kind, category, severity, description, fix, cost_low, cost_high,
-                    specialist, optional, status)
-                await self._link(conn, row["id"], dwelling_id, photo_ids)
-                return await self._finding(conn, row["id"])
+                return await self._finding(conn, await self._insert(conn, dwelling_id, spec))
 
-    async def update_finding(self, finding_id: int, *, photo_ids: Optional[Sequence[int]] = None,
+    async def import_findings(self, listing_id: str, findings: Sequence[Dict], viewing_id: Optional[int] = None,
+                              dry_run: bool = False) -> Dict[str, List[Dict]]:
+        """Add findings (findings_from_json) to the house of listing_id in one
+        transaction: all of them or, on any error, none. viewing_id is the
+        viewing of those that name none. One whose category and description,
+        case and spacing aside, the house holds already is skipped, so a
+        file imported again adds nothing. Returns {"added": [finding, ...],
+        "skipped": [spec, ...]}; dry_run checks everything and stores
+        nothing."""
+        specs = [_finding_spec({**f, "viewing_id": f.get("viewing_id") or viewing_id}) for f in findings]
+        added, skipped = [], []
+        async with self.pool.acquire() as conn:
+            tx = conn.transaction()
+            await tx.start()
+            try:
+                dwelling_id = await self._dwelling(conn, listing_id)
+                held = {_same(r["category"], r["description"]) for r in await conn.fetch(
+                    "SELECT category, description FROM findings WHERE dwelling_id = $1", dwelling_id)}
+                for spec in specs:
+                    key = _same(spec["category"], spec["description"])
+                    if key in held:
+                        skipped.append(spec)
+                        continue
+                    added.append(await self._finding(conn, await self._insert(conn, dwelling_id, spec)))
+                    held.add(key)
+            except BaseException:
+                await tx.rollback()
+                raise
+            if dry_run:
+                await tx.rollback()
+            else:
+                await tx.commit()
+        return {"added": added, "skipped": skipped}
+
+    async def finding(self, finding_id: int) -> Optional[Dict]:
+        """A finding by its id, with its photos' ids, or None."""
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(_FINDINGS_SQL.format(where="f.id = $1"), finding_id)
+        return dict(row) if row else None
+
+    async def update_finding(self, finding_id: int, *, photos: Optional[Sequence[PhotoRef]] = None,
                              **changes) -> Optional[Dict]:
         """Change a finding's fields (dismiss it with status='dismissed'),
-        and add the photos that show it. Returns the finding, or None when
-        there is none with that id."""
+        and add the photos that show it, by id or file name. Returns the
+        finding, or None when there is none with that id."""
         unknown = set(changes) - set(_FINDING_FIELDS)
         if unknown:
             raise ValueError(f"A finding has no {', '.join(sorted(unknown))}: one of {', '.join(_FINDING_FIELDS)}")
@@ -241,7 +387,7 @@ class ViewingRepository:
                 await conn.execute(
                     f"UPDATE findings SET {assignments}, updated_at = now() WHERE id = $1",
                     finding_id, *[merged[f] for f in fields])
-                await self._link(conn, finding_id, current["dwelling_id"], photo_ids or ())
+                await self._link(conn, finding_id, current["dwelling_id"], photos or (), merged["viewing_id"])
                 return await self._finding(conn, finding_id)
 
     async def findings(self, listing_id: str) -> List[Dict]:
@@ -263,18 +409,53 @@ class ViewingRepository:
         if found != dwelling_id:
             raise ValueError(f"Viewing {viewing_id} is not of this house")
 
+    async def _insert(self, conn, dwelling_id: int, spec: Dict) -> int:
+        """Insert a checked finding (_finding_spec) and link its photos."""
+        await self._check_viewing(conn, spec["viewing_id"], dwelling_id)
+        finding_id = await conn.fetchval(
+            """INSERT INTO findings (dwelling_id, viewing_id, room_kind, category, severity, description, fix,
+                                     cost_low, cost_high, specialist, optional, status)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id""",
+            dwelling_id, spec["viewing_id"], spec["room_kind"], spec["category"], spec["severity"],
+            spec["description"], spec["fix"], spec["cost_low"], spec["cost_high"], spec["specialist"],
+            spec["optional"], spec["status"])
+        await self._link(conn, finding_id, dwelling_id, spec["photos"], spec["viewing_id"])
+        return finding_id
+
     @staticmethod
-    async def _link(conn, finding_id: int, dwelling_id: int, photo_ids: Sequence[int]) -> None:
-        """Link photos of the house's viewings to a finding."""
-        ids = sorted(set(photo_ids))
-        if not ids:
-            return
-        ours = {r["id"] for r in await conn.fetch(
-            """SELECT p.id FROM viewing_photos p JOIN viewings v ON v.id = p.viewing_id
-               WHERE p.id = ANY($1::int[]) AND v.dwelling_id = $2""", ids, dwelling_id)}
-        others = [i for i in ids if i not in ours]
-        if others:
-            raise ValueError(f"Not photos of this house's viewings: {', '.join(map(str, others))}")
-        await conn.executemany(
-            "INSERT INTO finding_photos (finding_id, photo_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-            [(finding_id, i) for i in ids])
+    async def _link(conn, finding_id: int, dwelling_id: int, photos: Sequence[PhotoRef],
+                    viewing_id: Optional[int] = None) -> None:
+        """Link photos of the house's viewings to a finding: ids, or file
+        names, looked for on viewing_id first when a name is on several."""
+        ids = sorted({p for p in photos if isinstance(p, int)})
+        names = sorted({p for p in photos if isinstance(p, str)})
+        if ids:
+            ours = {r["id"] for r in await conn.fetch(
+                """SELECT p.id FROM viewing_photos p JOIN viewings v ON v.id = p.viewing_id
+                   WHERE p.id = ANY($1::int[]) AND v.dwelling_id = $2""", ids, dwelling_id)}
+            others = [i for i in ids if i not in ours]
+            if others:
+                raise ValueError(f"Not photos of this house's viewings: {', '.join(map(str, others))}")
+        if names:
+            found: Dict[str, List[Tuple[int, int]]] = {}
+            for r in await conn.fetch(
+                    """SELECT p.id, p.viewing_id, regexp_replace(p.image_key, '^.*/', '') AS name
+                       FROM viewing_photos p JOIN viewings v ON v.id = p.viewing_id
+                       WHERE v.dwelling_id = $1 AND regexp_replace(p.image_key, '^.*/', '') = ANY($2::text[])""",
+                    dwelling_id, names):
+                found.setdefault(r["name"], []).append((r["id"], r["viewing_id"]))
+            missing = [n for n in names if n not in found]
+            if missing:
+                raise ValueError(f"No photo of this house's viewings is named {', '.join(missing)}")
+            for name in names:
+                hits = found[name]
+                if len(hits) > 1:
+                    hits = [h for h in hits if h[1] == viewing_id] or hits
+                if len(hits) > 1:
+                    raise ValueError(f"{name} is a photo of viewings {', '.join(str(h[1]) for h in hits)}: "
+                                     f"name the viewing")
+                ids.append(hits[0][0])
+        if ids:
+            await conn.executemany(
+                "INSERT INTO finding_photos (finding_id, photo_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                [(finding_id, i) for i in sorted(set(ids))])
