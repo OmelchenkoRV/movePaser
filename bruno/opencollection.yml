@@ -26,6 +26,8 @@ request:
       value: Epsom
     - name: settingKey
       value: photo.white_canvas_share
+    - name: findingId
+      value: "1"
 
 docs:
   content: |-

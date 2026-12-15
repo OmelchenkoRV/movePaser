@@ -1,0 +1,26 @@
+info:
+  name: List a house's findings
+  type: http
+  seq: 1
+
+http:
+  method: GET
+  url: "{{baseUrl}}/findings"
+  params:
+    - name: listing_id
+      value: "{{listingId}}"
+      type: query
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: |-
+  Every finding on the house of `listing_id`, oldest first, dismissed ones too, each with the ids of
+  the photos that show it; and the house's estimate: the sums of the low and high costs of the open
+  and confirmed findings, optional ones left out, provisional while one is serious or a deal-breaker,
+  waits for a specialist, or has no cost (`why` says which).

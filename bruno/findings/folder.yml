@@ -1,0 +1,24 @@
+info:
+  name: Findings
+  type: folder
+  seq: 6
+
+request:
+  auth: inherit
+
+docs:
+  content: |-
+    What the viewings saw on a house, and its refurbishment estimate (FR-11.9). A house is named by any of
+    its listing IDs; a finding by its `id`, which the change request takes as `findingId`.
+
+    A finding points at the photos that show it by id or by file name ("IMG_0001.jpg"), among the
+    photos of the house's viewings.
+
+    category: damp, cracks, roof, heating, electrics, plumbing, windows, asbestos, garden_fences, trees,
+    layout, other. severity: cosmetic, moderate, serious, deal_breaker. status: open, confirmed,
+    dismissed, fixed.
+
+    404 no house is known for the listing (`no_house`) or no such finding (`finding_not_found`);
+    422 `invalid`: a photo or viewing not of this house, a cost's figures the wrong way round, an
+    unknown room kind, or nothing to change.
+  type: text/markdown

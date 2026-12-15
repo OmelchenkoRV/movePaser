@@ -1,0 +1,43 @@
+info:
+  name: Import an assessment
+  type: http
+  seq: 4
+
+http:
+  method: POST
+  url: "{{baseUrl}}/findings/import"
+  params:
+    - name: dry_run
+      value: "true"
+      type: query
+  body:
+    type: json
+    data: |-
+      {
+        "listing_id": "{{listingId}}",
+        "viewing": {{viewingId}},
+        "findings": [
+          {"category": "Garden and fences", "severity": "moderate", "description": "Fences down", "cost": [1500, 2500]},
+          {"category": "damp", "severity": "deal-breaker", "description": "Rising damp in the back wall",
+           "room": "kitchen", "cost": {"low": 3000, "high": 6000}, "photos": ["IMG_0001.jpg"]}
+        ]
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: true
+
+docs: |-
+  Add an assessment made elsewhere to the house of `listing_id`, in the format `manage_viewings.py import`
+  reads: words read loosely ("Garden and fences", "deal-breaker"), `room`, a `cost` as a number,
+  [low, high] or {"low", "high"}, and `photos` by file name or id. `viewing` is the viewing of the
+  findings that name none.
+
+  All of it is stored or, on any problem, none, with every problem named by the finding's number. A
+  finding the house holds already (same category and description) is skipped, so sending it again
+  adds nothing. With `dry_run=true` (as saved here) it checks everything and stores nothing: untick
+  the parameter to import.
