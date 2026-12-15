@@ -4,7 +4,8 @@ database (FR-12.2, AC-56): each postcode is searched once and its
 certificates kept; each sale to value takes the area of the certificate
 of its address lodged last before it sold, read in full once; a sale no
 certificate names keeps none, and sales not used to value a house are
-not looked up.
+not looked up. A postcode is searched again for a sale loaded since it
+was searched (FR-12.8).
 """
 from datetime import date
 
@@ -123,3 +124,23 @@ async def test_a_refused_token_stops_the_run(pool, located, tmp_path, monkeypatc
     monkeypatch.setattr(cli, "epc_client", Refused)
     with pytest.raises(cli.UsageError, match="refused the token: 401"):
         await cli.areas(SoldPriceRepository(pool), EpcRepository(pool), ["ZZ9"], None, None)
+
+
+async def test_fr128_a_postcode_is_searched_again_for_a_sale_loaded_since(pool, epc, located, tmp_path, capsys,
+                                                                          monkeypatch):
+    await _sales(pool, tmp_path, located)
+    repo, certificates = SoldPriceRepository(pool), EpcRepository(pool)
+    await cli.areas(repo, certificates, ["ZZ9"], None, None)
+    monkeypatch.setitem(CERTIFICATES, "ZZ9 9AB", [
+        Certificate("itest-late", "ZZ9 9AB", "6 Itest Road", None, None, None, None, date(2025, 6, 1))])
+    monkeypatch.setitem(AREAS, "itest-late", 120.0)
+
+    monthly = tmp_path / "pp-monthly-update-new-version.csv"
+    monthly.write_text(_line(5, 450000, postcode="ZZ9 9AB", status="A"))         # 6 Itest Road, sold since
+    await cli.update(repo, str(monthly), ["ZZ9"])
+    capsys.readouterr()
+    await cli.areas(repo, certificates, ["ZZ9"], None, None)
+    assert "Certificates: 1 postcodes searched" in capsys.readouterr().out
+    assert epc[3:] == ["ZZ9 9AB", "itest-late"]       # ZZ9 9AA, its sale sized, is not searched again
+    assert float(await pool.fetchval("SELECT floor_m2 FROM sold_prices WHERE transaction_id = $1::uuid",
+                                     IDS[5])) == 120.0

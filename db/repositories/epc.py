@@ -63,12 +63,17 @@ class EpcRepository:
         self.pool = pool
 
     async def postcodes_to_fetch(self, districts: Sequence[str], since: date, limit: Optional[int] = None) -> List[str]:
+        """The postcodes of the sales to value without a floor area that
+        were never searched, or were searched before the sale was loaded or
+        changed: a certificate lodged for a sale since is found then."""
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
                 f"""SELECT DISTINCT s.postcode FROM sold_prices s
                     WHERE {_to_value(2, 3)} AND s.postcode <> ''
                       AND split_part(s.postcode, ' ', 1) = ANY($1::text[])
-                      AND NOT EXISTS (SELECT 1 FROM epc_postcodes p WHERE p.postcode = s.postcode)
+                      -- not searched yet, or searched before this sale came or changed (FR-12.8)
+                      AND NOT EXISTS (SELECT 1 FROM epc_postcodes p
+                                      WHERE p.postcode = s.postcode AND p.fetched_at >= s.updated_at)
                     ORDER BY 1 LIMIT $4""", list(districts), list(VALUED_TYPES), since, limit)
         return [r["postcode"] for r in rows]
 

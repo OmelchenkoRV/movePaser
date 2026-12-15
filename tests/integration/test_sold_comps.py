@@ -10,6 +10,7 @@ from decimal import Decimal
 
 import pytest
 
+import manage_sold_prices as cli
 from tests.integration.test_estimate_price import KM, _plans, _street, fn  # noqa: F401  (fn is a fixture)
 from tests.integration.test_matching import IDS, _scraped, pool  # noqa: F401  (pool is a fixture)
 
@@ -186,3 +187,29 @@ async def test_fr127_the_house_s_own_street_and_postcode_come_first_and_weigh_mo
     # The two dearer sales on its street and in its postcode pull the estimate up more than their number would.
     unweighted = sorted(c["price_per_m2"] for c in comps)[2]
     assert found["median_price_per_m2"] > unweighted
+
+
+async def test_fr128_show_prints_a_house_s_estimate_and_sold_comparables(pool, fn, capsys):  # noqa: F811
+    me = await _semi(pool, fn)
+    assert await cli.show(fn, me) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith(f"{me}: £") and "from 4 semi-detached sales within 1 km and 15% of 92.9 m² (plan)" \
+        in out[0]
+    assert out[1].split()[:4] == ["Sold", "Price", "Today", "Index"]
+    assert [line.rsplit("  ", 1)[-1] for line in out[2:6]] == [
+        "1 ITEST ROAD, ZZ9 9AA", "2 ITEST ROAD, ZZ9 9AA", "3 ITEST ROAD, ZZ9 9AA", "4 ITEST ROAD, ZZ9 9AA"]
+    assert "£380,000" in out[2] and out[-1].startswith("Contains HM Land Registry data")
+
+    await _type(fn, me, "Cottage")
+    await cli.show(fn, me)
+    assert "its type is none the Land Registry names: pass --type; valued from 0 asking prices" \
+        in capsys.readouterr().out
+    await cli.show(fn, me, kind="S")
+    assert "from 4 semi-detached sales" in capsys.readouterr().out
+
+
+async def test_show_says_when_the_functions_are_not_loaded(pool):  # noqa: F811
+    if await pool.fetchval("SELECT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'sold_comps')"):
+        pytest.skip("the valuation functions are loaded in this database")
+    with pytest.raises(cli.UsageError, match="db/estimate_price.sql"):
+        await cli.show(pool, IDS[0])

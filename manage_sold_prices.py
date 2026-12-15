@@ -9,6 +9,7 @@ Usage:
     python manage_sold_prices.py coordinates
     python manage_sold_prices.py areas [--district RG30 ...] [--limit N] [--since YYYY-MM-DD] [--file FILE ...]
     python manage_sold_prices.py hpi [--month YYYY-MM] [--file FILE]
+    python manage_sold_prices.py show LISTING_ID [--radius KM] [--tolerance 0.25] [--type D|S|T|F]
     python manage_sold_prices.py summary
 
 load         the yearly files, 2022 to this year unless years are named,
@@ -38,7 +39,16 @@ hpi          the UK House Price Index for the sales' local authorities,
              downloads), or --month's, or --file: by month and property
              type, from 2020 (FR-12.6). A revised figure replaces the one
              stored. Run it monthly, after the file comes out mid-month.
+show         a house's estimate from its sold comparables and the sales
+             themselves, as db/estimate_price.sql's estimate_price and
+             sold_comps give them (load that file first): its own street
+             and postcode first, then the rest nearest first, each sold
+             price and today's, its area, price per m2 and weight.
 summary      the sales stored, by postcode district.
+
+The weekly scheduled task sold_prices_update (workers/sold_prices_update.py)
+runs update, areas and hpi in turn, so each month's files are applied
+within a week of coming out; applying one again changes nothing.
 
 --file reads a file downloaded already instead, such as one put in
 /opt/movepaser/viewings_inbox on the server (/app/viewings_inbox in the
@@ -351,6 +361,60 @@ async def hpi(repo: SoldPriceRepository, file: Optional[str] = None, month: Opti
     return 0
 
 
+_TYPES = {"D": "detached", "S": "semi-detached", "T": "terraced", "F": "flat"}
+
+
+def _pounds(value) -> str:
+    return "-" if value is None else f"£{value:,.0f}"
+
+
+def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence[dict]) -> List[str]:
+    """A house's estimate and its sold comparables, as show prints them."""
+    if not estimate:
+        return [f"{listing_id}: no such listing, or it has no area to value"]
+    kind = _TYPES.get(estimate["sale_type"] or "")
+    if estimate["basis"] == "sold":
+        head = (f"{listing_id}: {_pounds(estimate['estimate'])} ({_pounds(estimate['estimate_low'])} to "
+                f"{_pounds(estimate['estimate_high'])}) from {estimate['sold_comps']} {kind} sales within "
+                f"{estimate['radius_km']:g} km and {estimate['size_tol']:.0%} of {estimate['area_m2']} m² "
+                f"({estimate['area_from']}), at £{estimate['median_price_per_m2']:,.0f}/m²")
+    else:
+        why = ("its type is none the Land Registry names: pass --type" if estimate["sale_type"] is None
+               else f"{estimate['sold_comps']} {kind} sales, too few")
+        head = (f"{listing_id}: {why}; valued from {estimate['asking_comps']} asking prices at "
+                f"{_pounds(estimate['estimate'])}"
+                + (f" ({_pounds(estimate['estimate_low'])} to {_pounds(estimate['estimate_high'])})"
+                   if estimate["estimate"] is not None else ""))
+    lines = [head]
+    if comps:
+        lines.append(f"{'Sold':<10} {'Price':>9} {'Today':>9} {'Index':>6} {'m²':>6} {'£/m²':>6} {'km':>5} "
+                     f"{'Weight':>6}  Address")
+        for c in comps:
+            index = "-" if c["hpi_change"] is None else f"{c['hpi_change']:+.1f}%"
+            lines.append(f"{c['sold_on']:%Y-%m-%d} {_pounds(c['price']):>9} {_pounds(c['price_today']):>9} "
+                         f"{index:>6} {c['m2']:>6} {c['price_per_m2']:>6,.0f} {c['distance_km']:>5} "
+                         f"{c['weight']:>6}  {c['address']}, {c['postcode']}"
+                         + (f" (its {c['same_as']})" if c["same_as"] else ""))
+    return lines
+
+
+async def show(db, listing_id: str, radius: Optional[float] = None, tolerance: Optional[float] = None,
+               kind: Optional[str] = None) -> int:
+    """Print a house's estimate and its sold comparables (FR-12.8). db is a
+    pool or a connection holding db/estimate_price.sql's functions."""
+    args = (listing_id, radius, tolerance, 3, True, kind)
+    try:
+        estimate = await db.fetchrow("SELECT * FROM estimate_price($1, $2, $3, $4, $5, $6)", *args)
+        comps = await db.fetch("SELECT * FROM sold_comps($1, $2, $3, $4, $5, $6)", *args)
+    except asyncpg.UndefinedFunctionError:
+        raise UsageError("The valuation functions are not loaded: "
+                         "sudo -u postgres psql -d \"$DB\" -f db/estimate_price.sql")
+    for line in comparables_lines(listing_id, dict(estimate) if estimate else None, [dict(c) for c in comps]):
+        print(line)
+    print(ATTRIBUTION)
+    return 0
+
+
 async def summary(repo: SoldPriceRepository) -> int:
     rows = await repo.summary()
     if not rows:
@@ -386,6 +450,11 @@ def build_parser() -> argparse.ArgumentParser:
     hp.add_argument("--month", type=lambda v: date.fromisoformat(f"{v}-01"), metavar="YYYY-MM",
                     help="this month's full file; the latest by default")
     hp.add_argument("--file", help="a full file downloaded already, read instead")
+    sh = sub.add_parser("show", help="a house's estimate and its sold comparables")
+    sh.add_argument("listing_id")
+    sh.add_argument("--radius", type=float, metavar="KM", help="search this radius once; widened by default")
+    sh.add_argument("--tolerance", type=float, metavar="0.25", help="the share the area may differ by")
+    sh.add_argument("--type", choices=sorted(_TYPES), type=str.upper, help="the sales' type, if the listing names none")
     sub.add_parser("summary", help="the sales stored, by postcode district")
     return parser
 
@@ -404,6 +473,8 @@ async def run(args) -> int:
             return await areas(repo, EpcRepository(pool), args.district, args.limit, args.file, args.since)
         if args.command == "hpi":
             return await hpi(repo, args.file, args.month)
+        if args.command == "show":
+            return await show(pool, args.listing_id, args.radius, args.tolerance, args.type)
         return await summary(repo)
     finally:
         await pool.close()

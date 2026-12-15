@@ -866,6 +866,43 @@ async def watchlist_check_handler(
         raise
 
 
+# ═══════════════════════════════════════════════════════════════
+# Sold prices update handler
+# ═══════════════════════════════════════════════════════════════
+
+
+async def sold_prices_update_handler(
+    payload: Dict[str, Any], task_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Run the weekly sold-prices update (workers/sold_prices_update.py,
+    FR-12.8): the month's Price Paid file, the new sales' coordinates and
+    floor areas, and the latest House Price Index.
+
+    The schedule row 'sold_prices_update_weekly' (Alembic 052) enqueues it.
+
+    Args:
+        payload: Optional 'steps', a list of update, areas and hpi; all
+                 three by default.
+        task_id: Optional task ID (used for task chains)
+
+    Returns:
+        Dict with keys: status, and one per step with its exit code or
+        error and the lines it printed.
+    """
+    from workers.sold_prices_update import run_sold_prices_update
+    logger.info("Starting sold prices update", extra={"task_id": task_id})
+    results = await run_sold_prices_update(payload.get('steps'))
+
+    if task_id:
+        from workers.scheduler import handle_task_completion
+        await handle_task_completion(task_id)
+
+    failed = [name for name, r in results.items() if 'error' in r]
+    logger.info("Sold prices update done", extra={"task_id": task_id, "failed_steps": ",".join(failed)})
+    return {'status': 'partial' if failed else 'success', **results}
+
+
 # Export all handlers as a dict for easy registration
 TASK_HANDLERS = {
     'scraper': scraper_handler,
@@ -877,4 +914,5 @@ TASK_HANDLERS = {
     'cleanup': cleanup_handler,
     'freshness_audit': freshness_audit_handler,
     'watchlist_check': watchlist_check_handler,
+    'sold_prices_update': sold_prices_update_handler,
 }
