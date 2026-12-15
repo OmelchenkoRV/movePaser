@@ -305,6 +305,19 @@ jobs:
           echo "- Quality Gate: Passed" >> $GITHUB_STEP_SUMMARY
           echo "- Database Migrations: Applied" >> $GITHUB_STEP_SUMMARY
 
+      - name: Prune Docker build cache
+        # Each build leaves about 1 GB of layers behind: 122 GB had built up by
+        # December 2026. The most recently used 10 GB is kept, so the next build
+        # stays fast. A failure here never fails the deploy.
+        if: success()
+        continue-on-error: true
+        run: |
+          ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} << 'EOF'
+            # --reserved-space is the newer name of --keep-storage
+            docker builder prune -af --keep-storage 10GB || docker builder prune -af --reserved-space 10GB
+            df -h /
+          EOF
+
       - name: Deployment failed
         if: failure()
         run: |
