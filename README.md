@@ -184,6 +184,26 @@ Relist, duplicate listing and possible match are derived from the dwelling and s
 
 **Viewings and findings.** A viewing belongs to the house too (`viewings`, `viewing_photos`, `findings` and `finding_photos`, Alembic `046`, `db/repositories/viewings.py`): the listing it was booked through, the date, who went, a first impression (go_on, maybe or no) and notes; the photos taken on it, uploaded through the API or from a folder by `utils/viewing_photos.py` to the private bucket `viewing-photos` under `viewings/<dwelling_id>/<viewing_id>/<file name>` with the time each was taken from its EXIF data (a time without an offset is UK time; HEIC times need `pillow-heif`), a file name the viewing holds already skipped, and private: never in an email, a push, an issue or a link; and the findings on the house, each with its room, category (damp, cracks, roof, heating, electrics, plumbing, windows, asbestos, garden_fences, trees, layout or other), severity (cosmetic, moderate, serious or deal_breaker), fix, cost as a low and a high figure, the specialist who must look first, whether it is optional, its status (open, confirmed, dismissed or fixed) and the photos that show it. Every listing of the house shows them. A merge moves the other house's viewings and findings to the one that stays; a rejected match sends a viewing, with its findings, back with the listing it was booked through.
 
+`manage_viewings.py` records a viewing (`add`, which uses again a viewing of the house on the same date, so the same command run twice stores nothing new), uploads a folder of photos to it, shows the house's viewings and findings, and records, changes and dismisses findings. A finding names the photos that show it by file name or id. On the server the photos come from `/opt/movepaser/viewings_inbox`, mounted read-only in the worker as `/app/viewings_inbox`; from a phone or a PC the API takes them directly.
+
+**Importing findings.** An assessment written elsewhere, from the photos, comes in with `manage_viewings.py import <listing_id> FILE.json`: a list of findings, or an object naming the viewing they come from.
+
+```json
+{
+  "viewing": 12,
+  "findings": [
+    {"category": "damp", "severity": "moderate", "description": "Mould on the shower-room ceiling",
+     "room": "bathroom", "fix": "Extractor fan, stain block and repaint", "cost": [300, 800],
+     "photos": ["20261205_144543.jpg"]},
+    {"category": "garden and fences", "severity": "moderate", "description": "Fences down", "cost": 2000},
+    {"category": "trees", "severity": "serious", "description": "Large tree close to the house",
+     "specialist": "structural engineer", "status": "open", "optional": false}
+  ]
+}
+```
+
+`category`, `severity` and `description` are required; `room`, `fix`, `cost` (a number, `[low, high]` or `{"low": .., "high": ..}`), `specialist`, `optional`, `status`, `photos` (file names or ids of the house's viewing photos) and `viewing` are not. Words are read loosely ("Garden and fences", "deal-breaker"). The file goes in whole or not at all: every problem is listed by the finding's number and nothing is stored. A finding whose category and description the house holds already is skipped, so a file imported again adds nothing, and `--dry-run` checks the file and its photos without storing.
+
 The analytics views `latest_properties_with_full_location` and `properties_summary_market` return one row per house, from its representative listing in `v_dwelling_latest`: a house advertised by two agents, or relisted, counts once, and is off the market only when all its listings are. They end with `dwelling_id`, `live_listings`, `first_added_on` (the earliest `added_on` across the house's listings) and `verdict`. The two view files live outside Alembic, so after a change they are re-applied by hand, each in one transaction: `psql -1 -v ON_ERROR_STOP=1 -f db/create_properties_view.sql`, then the same for `db/create_context_views.sql`.
 
 `v_listing_history` (Alembic `026`) is every snapshot with `valid_during`, the period it was current: from its `created_at` up to the listing's next snapshot, open for the latest. The listings as they stood at a moment are one filter, `SELECT * FROM v_listing_history WHERE valid_during @> timestamptz '2026-10-01 12:00 Europe/London'`. The period starts when the scraper saw the change, not when it happened on Rightmove.
@@ -298,6 +318,12 @@ python manage_dwellings.py neighbours 123456789 987654321   # different houses n
 python manage_dwellings.py set 123456789 --number 14 --source VIEWING   # also --flat, --postcode, --notes
 python manage_dwellings.py verdict 123456789 REJECT --reason "next to the railway"   # leave the house out of the email
 python manage_dwellings.py verdict 123456789 --clear                     # or no option: show the verdict
+python manage_viewings.py add 123456789 --date 2026-12-13 --impression maybe --photos /app/viewings_inbox/house  # a viewing with its photos
+python manage_viewings.py show 123456789     # the house's viewings and findings
+python manage_viewings.py finding 123456789 --category damp --severity moderate --description "Mould on the ceiling" \
+       --room bathroom --cost 300-800 --photo 20261205_144543.jpg    # also --fix, --specialist, --optional, --viewing
+python manage_viewings.py change 12 --status confirmed --cost 1k-2k    # or dismiss 12
+python manage_viewings.py import 123456789 assessment.json [--dry-run]   # findings from a file, all or none
 python manage_photos.py backfill                 # hash every photo in MinIO not hashed yet (resumable)
 python manage_photos.py whitest --top 30 --save /tmp/whitest   # the whitest images, to set the white-canvas share
 python manage_photos.py compare 123456789 987654321   # two listings' photos side by side, with the share

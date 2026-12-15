@@ -140,3 +140,6 @@ minio_storage
 # Graphify
 /graphify-out/
 
+
+# Folders of viewing photos for manage_viewings.py on the server (FR-11.6)
+viewings_inbox/

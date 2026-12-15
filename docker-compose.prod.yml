@@ -53,6 +53,9 @@ services:
     # Don't mount code volumes in production (code is in container)
     volumes:
       - ./logs:/app/logs
+      # Folders of viewing photos for manage_viewings.py add --photos (FR-11.6),
+      # copied to /opt/movepaser/viewings_inbox; the API takes uploads directly.
+      - ./viewings_inbox:/app/viewings_inbox:ro
 
   minio:
     # Production-specific settings
