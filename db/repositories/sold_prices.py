@@ -18,6 +18,8 @@ the postcode districts the house search covers, in sold_prices.
   sector's sales lie in.
 - area_codes, store_index and index_summary: the local authorities of the
   sales, and the UK House Price Index for them (house_price_index).
+- set_house_type: the Land Registry type of a listing's house, set by hand
+  where nothing else says it (dwellings.sale_type, Alembic 053).
 """
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -182,6 +184,21 @@ class SoldPriceRepository:
                    WHERE s.area_code IS NOT NULL
                      AND NOT EXISTS (SELECT 1 FROM house_price_index h WHERE h.area_code = s.area_code)""")
         return {**dict(row), "unindexed": unindexed}
+
+    async def set_house_type(self, listing_id: str, kind: Optional[str]) -> Optional[Dict]:
+        """Set, or clear with None, the type of the house a listing belongs
+        to. Returns its dwelling and the type it had, or None for a listing
+        not stored."""
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """UPDATE dwellings d SET sale_type = $2, updated_at = now()
+                   FROM (SELECT id, sale_type FROM dwellings
+                         WHERE id = (SELECT dwelling_id FROM listings WHERE listing_id = $1)
+                         FOR UPDATE) before
+                   WHERE d.id = before.id
+                   RETURNING d.id AS dwelling_id, before.sale_type AS was""",
+                listing_id, kind)
+        return dict(row) if row else None
 
     async def summary(self) -> List[Dict]:
         """Sales by postcode district: how many, of category A, the first and
