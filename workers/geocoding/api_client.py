@@ -210,6 +210,31 @@ class PostcodesIOClient:
             )
             return None
 
+    BULK_LIMIT = 100   # postcodes a bulk lookup takes
+
+    async def lookup_postcodes(self, postcodes: list[str]) -> dict[str, Optional[tuple[float, float]]]:
+        """
+        The coordinates of postcodes (FR-12.3), by postcodes.io's bulk
+        lookup, BULK_LIMIT to a request: {postcode: (latitude, longitude)},
+        None for a postcode it does not know (terminated or mistyped).
+        A request that fails raises: the caller stops and tries later.
+        """
+        if not self._session:
+            raise RuntimeError(
+                "Session not initialized. Use 'async with' or pass session to constructor."
+            )
+        found: dict[str, Optional[tuple[float, float]]] = {}
+        for start in range(0, len(postcodes), self.BULK_LIMIT):
+            batch = postcodes[start:start + self.BULK_LIMIT]
+            async with self._session.post(f"{self.BASE_URL}/postcodes", json={"postcodes": batch}) as response:
+                response.raise_for_status()
+                payload = await response.json()
+            for item in payload.get("result") or []:
+                result = item.get("result")
+                found[item["query"]] = ((result["latitude"], result["longitude"])
+                                        if result and result.get("latitude") is not None else None)
+        return found
+
     async def batch_reverse_geocode(
         self,
         coordinates: list[tuple[float, float]]
