@@ -6,7 +6,8 @@ listings, so a listing matched to the house later shows them too.
 - viewings: a viewing of a dwelling, with the listing it was booked
   through, the date, who went, a first impression and notes (FR-11.1).
 - viewing_photos: the rows of the photos taken on a viewing; a key is
-  stored once (FR-11.2). utils/viewing_photos.py uploads them. The
+  stored once (FR-11.2). A photo, like a finding, names its room or the
+  place outside it shows (PLACES). utils/viewing_photos.py uploads them. The
   photos are private: never in an email, a push, an issue or a link.
 - findings: what was seen, its room, category, severity, fix, cost as a
   low and a high figure, the specialist who must look first, whether it
@@ -33,6 +34,10 @@ from utils.floorplan_rooms import KINDS as ROOM_KINDS
 from utils.viewing_photos import photo_key  # noqa: F401  (where a photo is stored; upload_photos stores it)
 
 IMPRESSIONS = ("go_on", "maybe", "no")
+# Where a photo or a finding is: a room kind of the floorplan reader
+# (FR-7.21), or a place outside the house, which no floorplan shows.
+OUTSIDE = ("front", "rear", "side", "garden", "roof")
+PLACES = ROOM_KINDS + OUTSIDE
 # FR-11.3; 'other' takes the rest.
 CATEGORIES = ("damp", "cracks", "roof", "heating", "electrics", "plumbing", "windows", "asbestos",
               "garden_fences", "trees", "layout", "other")
@@ -126,7 +131,7 @@ def _check_finding(values: Dict[str, Any]) -> None:
     _one_of("category", values.get("category"), CATEGORIES)
     _one_of("severity", values.get("severity"), SEVERITIES)
     _one_of("status", values.get("status"), STATUSES)
-    _one_of("room kind", values.get("room_kind"), ROOM_KINDS)
+    _one_of("room kind", values.get("room_kind"), PLACES)
     low, high = values.get("cost_low"), values.get("cost_high")
     if (low is not None and low < 0) or (low is not None and high is not None and high < low):
         raise ValueError(f"A cost runs from 0 up, its low figure first: {low} to {high}")
@@ -294,7 +299,7 @@ class ViewingRepository:
                         room_kind: Optional[str] = None, caption: Optional[str] = None) -> Optional[int]:
         """Record a photo of a viewing. Returns its id, or None when the key
         is stored already."""
-        _one_of("room kind", room_kind, ROOM_KINDS)
+        _one_of("room kind", room_kind, PLACES)
         async with self.pool.acquire() as conn:
             return await conn.fetchval(
                 """INSERT INTO viewing_photos (viewing_id, image_key, taken_at, room_kind, caption)
@@ -309,13 +314,13 @@ class ViewingRepository:
                 "SELECT image_key FROM viewing_photos WHERE viewing_id = $1", viewing_id)}
 
     async def describe_photo(self, viewing_id: int, photo_id: int, **changes) -> Optional[Dict]:
-        """Set what a viewing's photo shows: room_kind (FR-7.21's kinds) and
+        """Set what a viewing's photo shows: room_kind (PLACES) and
         caption, either of them None to clear it. Returns the photo, or None
         when the viewing has no photo with that id."""
         unknown = set(changes) - {"room_kind", "caption"}
         if unknown:
             raise ValueError(f"A photo has no {', '.join(sorted(unknown))}: only room_kind and caption")
-        _one_of("room kind", changes.get("room_kind"), ROOM_KINDS)
+        _one_of("room kind", changes.get("room_kind"), PLACES)
         async with self.pool.acquire() as conn:
             if not changes:
                 row = await conn.fetchrow(

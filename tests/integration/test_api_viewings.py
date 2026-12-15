@@ -165,6 +165,8 @@ async def test_a_photo_is_given_its_room_and_caption(api, db):  # noqa: F811
     listed = (await api.get(url, headers=AUTH)).json()["photos"]
     assert [(p["id"], p["room_kind"]) for p in listed] == [(first, "bathroom"), (second, None)]
 
+    outside = await api.patch(f"{url}/{second}", json={"room_kind": "garden", "caption": "Open pond"}, headers=AUTH)
+    assert (outside.status_code, outside.json()["room_kind"]) == (200, "garden")
     unknown = await api.patch(f"{url}/{second}", json={"room_kind": "cellar"}, headers=AUTH)
     assert (unknown.status_code, unknown.json()["outcome"]) == (422, "invalid")
     assert "Unknown room kind 'cellar'" in unknown.json()["detail"]

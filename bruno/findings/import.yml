@@ -5,7 +5,7 @@ info:
 
 http:
   method: POST
-  url: "{{baseUrl}}/findings/import"
+  url: "{{baseUrl}}/findings/import?dry_run=true"
   params:
     - name: dry_run
       value: "true"

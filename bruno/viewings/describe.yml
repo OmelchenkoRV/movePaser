@@ -27,4 +27,5 @@ docs: |-
   from "List a viewing's photos". A field left out stays as it is; `null` clears it.
 
   room_kind is one of the floorplan reader's room kinds: kitchen, ensuite, bedroom, bathroom, shower, wc,
-  dining, living, conservatory, utility, study, dressing, play, loft, garage, store, hall, landing, porch.
+  dining, living, conservatory, utility, study, dressing, play, loft, garage, store, hall, landing, porch;
+  or a place outside: front, rear, side, garden, roof. A finding's room_kind takes the same.
