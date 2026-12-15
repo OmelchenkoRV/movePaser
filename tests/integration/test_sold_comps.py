@@ -1,0 +1,107 @@
+"""
+Sold comparables in estimate_price and offer_price (db/estimate_price.sql,
+FR-12.4, FR-12.5, AC-57, AC-58): a house is valued from what houses of its
+type and size near it sold for in the last 24 months when there are enough
+of them, else from asking prices as before, and offer_price takes the
+asking-to-sold discount off only an estimate made from asking prices.
+"""
+from decimal import ROUND_HALF_UP, Decimal
+from statistics import median
+
+import pytest
+
+from tests.integration.test_estimate_price import KM, _plans, _street, fn  # noqa: F401  (fn is a fixture)
+from tests.integration.test_matching import IDS, _scraped, pool  # noqa: F401  (pool is a fixture)
+
+pytestmark = [pytest.mark.integration, pytest.mark.requires_db, pytest.mark.asyncio]
+
+LAT, LON = 51.45, -1.02          # where _scraped puts a listing
+
+
+async def _sale(conn, price, m2, *, kind="S", category="A", months=3, km=0.5, paon="1", street="ITEST ROAD"):
+    """A sale with its certificate's floor area, km north of the house."""
+    await conn.execute(
+        """INSERT INTO sold_prices (transaction_id, price, sold_on, postcode, paon, street, property_type,
+                                    new_build, tenure, category, floor_m2, latitude, longitude)
+           VALUES (gen_random_uuid(), $1, current_date - make_interval(months => $2), 'ZZ9 9AA', $3, $4, $5,
+                   false, 'F', $6, $7, $8, $9)""",
+        price, months, paon, street, kind, category, m2, LAT + km * KM, LON)
+
+
+async def _type(conn, listing_id, name):
+    """Give the listing this Rightmove property type."""
+    type_id = await conn.fetchval(
+        """INSERT INTO property_types (name) VALUES ($1)
+           ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id""", name)
+    await conn.execute("UPDATE listing_snapshots SET property_type_id = $2 WHERE listing_id = $1", listing_id, type_id)
+
+
+async def _semi(pool, fn):  # noqa: F811
+    """A semi-detached house of 1,000 sq ft by its plan (92.9 m2), four
+    similar semi-detached sales within 1 km, and three sales that must not
+    count: a terraced one, a repossession and one 30 months old."""
+    me = IDS[0]
+    await _scraped(pool, me, "ITEST-M-ROMANS", building="Itest Circuit Road", price=420000)
+    await _plans(pool, me, 1000)
+    await _type(fn, me, "Semi-detached house")
+    for n, (price, m2) in enumerate([(380000, 90), (390000, 92), (400000, 95), (410000, 98)], start=1):
+        await _sale(fn, price, m2, paon=str(n), km=0.2 * n)
+    await _sale(fn, 300000, 93, kind="T", paon="20")
+    await _sale(fn, 250000, 93, category="B", paon="21")
+    await _sale(fn, 350000, 93, months=30, paon="22")
+    return me
+
+
+@pytest.mark.parametrize("name, kind", [
+    ("Semi-detached house", "S"), ("Semi-detached bungalow", "S"), ("Terraced house", "T"),
+    ("End of terrace house", "T"), ("Mews", "T"), ("Town house", "T"), ("Detached house", "D"),
+    ("Link detached house", "D"), ("Detached bungalow", "D"), ("Flat", "F"), ("Maisonette", "F"),
+    ("Bungalow", None), ("Cottage", None), (None, None),
+])
+async def test_a_listing_s_type_in_the_land_registry_s_terms(fn, name, kind):  # noqa: F811
+    assert await fn.fetchval("SELECT land_registry_type($1)", name) == kind
+
+
+async def test_ac57_a_house_is_valued_from_its_sold_comparables(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)
+    comps = await fn.fetch("SELECT * FROM sold_comps($1)", me)
+    assert [(c["address"], c["property_type"], float(c["m2"]), float(c["distance_km"])) for c in comps] == [
+        ("1 ITEST ROAD", "S", 90.0, 0.2), ("2 ITEST ROAD", "S", 92.0, 0.4),
+        ("3 ITEST ROAD", "S", 95.0, 0.6), ("4 ITEST ROAD", "S", 98.0, 0.8)]
+    assert {(c["radius_km"], c["size_tol"]) for c in comps} == {(1.0, 0.15)}
+
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    per_m2 = median(float(c["price_per_m2"]) for c in comps)
+    assert (found["basis"], found["comps"], found["sold_comps"], found["sale_type"]) == ("sold", 4, 4, "S")
+    assert (found["radius_km"], found["size_tol"], found["median_price_per_m2"]) == \
+        (1.0, 0.15, Decimal(per_m2).quantize(Decimal(1), ROUND_HALF_UP))
+    assert float(found["estimate"]) == round(per_m2 * float(found["area_m2"]), -3)
+
+    # Sold prices are what houses sell for: no discount comes off.
+    offer = await fn.fetchrow("SELECT basis, estimate, value FROM offer_price($1, p_needs_refurb => false)", me)
+    assert (offer["basis"], offer["value"]) == ("sold", offer["estimate"])
+
+
+async def test_a_type_the_listing_does_not_name_is_passed(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)
+    await _type(fn, me, "Cottage")
+    found = await fn.fetchrow("SELECT basis, sold_comps, sale_type FROM estimate_price($1)", me)
+    assert (found["basis"], found["sold_comps"], found["sale_type"]) == ("asking", 0, None)
+    found = await fn.fetchrow("SELECT basis, sold_comps, sale_type FROM estimate_price($1, p_type => 's')", me)
+    assert (found["basis"], found["sold_comps"], found["sale_type"]) == ("sold", 4, "S")
+
+
+async def test_ac58_too_few_sales_value_from_asking_prices_as_before(pool, fn):  # noqa: F811
+    me = await _street(pool)                    # terraced, four listings for sale within 2 km
+    before = await fn.fetchrow("SELECT estimate, comps, radius_km FROM estimate_price($1)", me)
+    await _sale(fn, 330000, 95, kind="T", km=1.5)
+    await _sale(fn, 340000, 92, kind="T", km=2.5, paon="2")
+
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (found["basis"], found["sold_comps"], found["asking_comps"], found["sale_type"]) == ("asking", 2, 4, "T")
+    assert (found["estimate"], found["comps"], found["radius_km"]) == tuple(before)
+    sold = await fn.fetch("SELECT radius_km FROM sold_comps($1)", me)
+    assert [s["radius_km"] for s in sold] == [3.0, 3.0]          # the widest search, which found them
+
+    offer = await fn.fetchrow("SELECT basis, estimate, value FROM offer_price($1, p_needs_refurb => false)", me)
+    assert (offer["basis"], offer["value"]) == ("asking", round(offer["estimate"] * Decimal("0.96")))
