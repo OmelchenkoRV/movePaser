@@ -188,6 +188,8 @@ Relist, duplicate listing and possible match are derived from the dwelling and s
 
 **Sold prices.** `manage_sold_prices.py` loads HM Land Registry's Price Paid Data into `sold_prices` (Alembic `048`, FR-12.1): the yearly files from 2022 (`pp-2025.csv`, about 130 MB, read as it downloads) and each month's update file, keeping the sales in the postcode districts of the postcodes the listings were placed in, or those named with `--district`. A sale is stored by the Land Registry's transaction ID, so a file loaded twice changes nothing; the monthly file adds, changes and deletes sales by it. Category B sales (repossessions, buy-to-lets, transfers to companies) are stored, marked, and only category A sales value a house. Each sale takes its postcode's coordinates from postcodes.io's bulk lookup (FR-12.3); a postcode Royal Mail has since retired, which that lookup drops, takes its last coordinates from postcodes.io's retired-postcode lookup and marks the sale `postcode_retired` (Alembic `049`), and a sale whose postcode changes is placed again. Sales without a postcode (land and new plots) are skipped. Sales reach the files two weeks to two months after they complete. Wherever these prices are shown: "Contains HM Land Registry data © Crown copyright and database right 2021. This data is licensed under the Open Government Licence v3.0."
 
+**Floor areas.** A sale carries no size, so `manage_sold_prices.py areas` gives each house sale (detached, semi or terrace, category A, the last 24 months or since `--since`) the total floor area of its Energy Performance Certificate (FR-12.2, Alembic `050`). It searches the EPC register's API (`https://api.get-energy-performance-data.communities.gov.uk`, the bearer token in `EPC_API_TOKEN`) once per postcode for its certificates, kept in `epc_certificates`, with each postcode searched in `epc_postcodes`. A search gives no area, so a sale's certificates are read in full, best first, until one gives it: the one lodged last before the sale (or up to 30 days after), else the first after. A certificate is a sale's when its address holds the sale's PAON as a whole phrase, the words of its SAON and the first word of its street, so 1 Itest Road is not 11 or Flat 1. Each certificate is read once; `--limit` caps the postcodes searched in a run, and 20 failed requests in a row stop it. `--file` loads the register's bulk download (a zip or its `certificates.csv`) instead of the API. Flats and the Land Registry's "other" type are left out, and a sale no certificate names keeps none.
+
 **Refurbishment estimate.** A house's estimate is the sum of the low and the sum of the high costs of its open and confirmed findings, optional ones left out; it is provisional while a counted finding is serious or a deal-breaker, waits for a specialist, or has no cost (FR-11.4, FR-11.5). `manage_viewings.py show` prints it with what makes it provisional, and `offer_price` in `db/estimate_price.sql` (run the file again to update the functions) takes it when no `p_refurb_cost` is passed: the middle of the range, or its high end with `p_refurb_high => true`, saying so in `refurb_from` and `refurb_provisional`. A cost passed by hand still wins: `SELECT * FROM offer_price('123456789')`, `SELECT * FROM refurb_estimate('123456789')`.
 
 `manage_viewings.py` records a viewing (`add`, which uses again a viewing of the house on the same date, so the same command run twice stores nothing new), uploads a folder of photos to it, shows the house's viewings and findings, and records, changes and dismisses findings. A finding names the photos that show it by file name or id. On the server the photos come from `/opt/movepaser/viewings_inbox`, mounted read-only in the worker as `/app/viewings_inbox`; from a phone or a PC the API takes them directly.
@@ -332,7 +334,8 @@ python manage_viewings.py change 12 --status confirmed --cost 1k-2k    # or dism
 python manage_viewings.py import 123456789 assessment.json [--dry-run]   # findings from a file, all or none
 python manage_sold_prices.py load               # the Land Registry's yearly files from 2022, for the listings' districts
 python manage_sold_prices.py update             # the current month's file: additions, changes and deletions
-python manage_sold_prices.py summary            # the sales stored, by postcode district
+python manage_sold_prices.py areas --limit 50   # floor areas from EPC certificates, 50 postcodes a run (EPC_API_TOKEN)
+python manage_sold_prices.py summary            # the sales stored, by postcode district, and how many have a floor area
 python manage_photos.py backfill                 # hash every photo in MinIO not hashed yet (resumable)
 python manage_photos.py whitest --top 30 --save /tmp/whitest   # the whitest images, to set the white-canvas share
 python manage_photos.py compare 123456789 987654321   # two listings' photos side by side, with the share
@@ -615,6 +618,7 @@ movePaser/
 │                                    #       listing's plans give it, for estimate_price
 │                                    # 048 = sold_prices and house_price_index (FR-12)
 │                                    # 049 = sold_prices.postcode_retired
+│                                    # 050 = epc_certificates and epc_postcodes (FR-12.2)
 │
 ├── workers/
 │   ├── postgres_worker.py           # LISTEN/NOTIFY task runner

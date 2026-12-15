@@ -46,6 +46,10 @@ services:
       NTFY_TOPIC: ${NTFY_TOPIC:-}
       NTFY_TOKEN: ${NTFY_TOKEN:-}
 
+      # Floor areas from the EPC register (FR-12.2). Without it,
+      # manage_sold_prices.py areas stops and says so.
+      EPC_API_TOKEN: ${EPC_API_TOKEN:-}
+
     # Production uses host network to access PostgreSQL on localhost
     extra_hosts:
       - "host.docker.internal:host-gateway"
