@@ -25,7 +25,9 @@
 -- leaves a garage out, so the living area is the like-for-like one. Sales
 -- are category A, of the house's type (land_registry_type, or p_type) and
 -- from the last 24 months, their prices brought to today by the UK House
--- Price Index (FR-12.6). Each search looks within 1 km and 15% of the area first;
+-- Price Index (FR-12.6), the estimate and its range their weighted
+-- quartiles: nearer sales weigh more, and a sale on the house's own street
+-- or in its postcode counts double (FR-12.7). Each search looks within 1 km and 15% of the area first;
 -- with fewer than p_min_comps it widens to 2 km and 25%, then 3 km and
 -- 25%, and says which it used (radius_km, size_tol). A radius or a
 -- tolerance passed searches that once.
@@ -35,6 +37,7 @@ DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision,
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer);
 DROP FUNCTION IF EXISTS land_registry_type(text);
+DROP FUNCTION IF EXISTS street_key(text);
 DROP FUNCTION IF EXISTS neighbour_comps(text, double precision, double precision);
 DROP FUNCTION IF EXISTS neighbour_comps(text, double precision, double precision, boolean);
 
@@ -127,6 +130,24 @@ FROM (SELECT lower(p_name) AS t) x
 $$;
 
 
+-- A street name to compare a listing's with the Land Registry's: upper
+-- case, no punctuation, its last word written out ("Tyle Rd" is TYLE ROAD,
+-- "Chitty's Walk" CHITTYS WALK), as utils/address_parts.py compares them.
+CREATE FUNCTION street_key(p_street text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+SELECT CASE WHEN cardinality(w) = 0 THEN NULL ELSE array_to_string(
+    w[1:cardinality(w) - 1] || CASE w[cardinality(w)]
+        WHEN 'RD' THEN 'ROAD' WHEN 'ST' THEN 'STREET' WHEN 'AVE' THEN 'AVENUE' WHEN 'AV' THEN 'AVENUE'
+        WHEN 'CL' THEN 'CLOSE' WHEN 'DR' THEN 'DRIVE' WHEN 'LN' THEN 'LANE' WHEN 'CRES' THEN 'CRESCENT'
+        WHEN 'CRESC' THEN 'CRESCENT' WHEN 'GDNS' THEN 'GARDENS' WHEN 'CT' THEN 'COURT' WHEN 'PL' THEN 'PLACE'
+        WHEN 'SQ' THEN 'SQUARE' WHEN 'TER' THEN 'TERRACE' WHEN 'TERR' THEN 'TERRACE' WHEN 'PK' THEN 'PARK'
+        WHEN 'GRN' THEN 'GREEN' WHEN 'HL' THEN 'HILL' WHEN 'WY' THEN 'WAY' WHEN 'MWS' THEN 'MEWS'
+        ELSE w[cardinality(w)] END, ' ') END
+FROM (SELECT coalesce(regexp_split_to_array(nullif(trim(regexp_replace(
+          regexp_replace(upper(p_street), '[''’]', '', 'g'), '[^A-Z0-9]+', ' ', 'g')), ''), ' '),
+          '{}'::text[]) AS w) x
+$$;
+
+
 -- The sales near a house (FR-12.4): category A, of its property type, from
 -- the last p_months, with a certificate's floor area within the tolerance
 -- of the house's area, nearest first. With no radius or tolerance passed it
@@ -140,6 +161,13 @@ $$;
 -- area's index of all properties where its type has none. A sale after
 -- the latest month, or in an area without an index, keeps its price
 -- (hpi_change 0, or NULL without an index). price_per_m2 is today's.
+--
+-- Sales on the house's own street (street_key of its dwelling's street) or
+-- in its postcode (when its dwelling has a full one) come first, same_as
+-- says which, then the rest nearest first (FR-12.7). weight is what a
+-- sale counts for in estimate_price: 1 / (1 + km), doubled on the
+-- house's own street or postcode, so a sale next door counts 1 or 2 and
+-- one 2 km off 0.33.
 CREATE FUNCTION sold_comps(
     p_listing_id text,
     p_radius_km  double precision DEFAULT NULL,  -- NULL: 1 km, widened when too few
@@ -161,6 +189,8 @@ CREATE FUNCTION sold_comps(
     m2             numeric,     -- the certificate's total floor area
     price_per_m2   numeric,
     distance_km    numeric,     -- to the sale's postcode
+    same_as        text,        -- street or postcode: on the house's own street, or in its postcode
+    weight         numeric,     -- what it counts for in estimate_price's figures
     radius_km      double precision,
     size_tol       double precision
 ) LANGUAGE sql STABLE AS $$
@@ -168,9 +198,13 @@ WITH me AS (
     SELECT s.latitude, s.longitude,
            coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END,
                     NULLIF(s.size, 0))::numeric / 10.764 AS m2,
-           coalesce(upper(p_type), land_registry_type(s.property_type)) AS kind
+           coalesce(upper(p_type), land_registry_type(s.property_type)) AS kind,
+           street_key(d.street) AS street,
+           CASE WHEN upper(trim(d.postcode)) ~ '^[A-Z]{1,2}[0-9][A-Z0-9]? [0-9][A-Z]{2}$'
+                THEN upper(trim(d.postcode)) END AS postcode
     FROM properties_summary s
     LEFT JOIN v_plan_sizes ps ON ps.listing_id = s.listing_id
+    LEFT JOIN dwellings d ON d.id = s.dwelling_id
     WHERE s.listing_id = p_listing_id
 ), steps (step, km, tol) AS (
     SELECT * FROM (VALUES (1, 1.0::float8, 0.15::float8), (2, 2.0, 0.25), (3, 3.0, 0.25)) v
@@ -182,6 +216,8 @@ WITH me AS (
     SELECT max(km) AS km, max(tol) AS tol FROM steps
 ), near AS (
     SELECT sp.*, me.m2 AS my_m2, idx.then_hpi, idx.now_hpi,
+           CASE WHEN sp.postcode = me.postcode THEN 'postcode'
+                WHEN street_key(sp.street) = me.street THEN 'street' END AS same_as,
            sp.price * coalesce(idx.now_hpi / idx.then_hpi, 1) AS today,
            6371 * 2 * asin(sqrt(
                power(sin(radians(sp.latitude - me.latitude) / 2), 2)
@@ -233,12 +269,14 @@ SELECT n.transaction_id,
        round(n.floor_m2, 1),
        round(n.today / n.floor_m2),
        round(n.km::numeric, 2),
+       n.same_as,
+       round((CASE WHEN n.same_as IS NOT NULL THEN 2 ELSE 1 END / (1 + n.km))::numeric, 3),
        c.km,
        c.tol
 FROM near n
 CROSS JOIN chosen c
 WHERE n.km <= c.km AND n.floor_m2 BETWEEN n.my_m2 * (1 - c.tol) AND n.my_m2 * (1 + c.tol)
-ORDER BY n.km, n.sold_on DESC;
+ORDER BY n.same_as IS NULL, n.km, n.sold_on DESC;
 $$;
 
 
@@ -260,7 +298,7 @@ CREATE FUNCTION estimate_price(
     comps               integer,   -- the comparables of the basis
     sold_comps          integer,   -- the sales found, at the search that found them
     asking_comps        integer,   -- the listings for sale found, likewise
-    median_price_per_m2 numeric,
+    median_price_per_m2 numeric,   -- weighted by sold_comps' weight on basis sold
     area_m2             numeric,   -- the area valued
     area_from           text,      -- plan, or agent: the agent's size, the plans settling none
     total_m2            numeric,   -- the size its plans give it, or NULL
@@ -281,13 +319,18 @@ WITH me AS (
     FROM properties_summary s
     LEFT JOIN v_plan_sizes ps ON ps.listing_id = s.listing_id
     WHERE s.listing_id = p_listing_id
-), sold AS (
-    SELECT count(*)::int AS n,
-           percentile_cont(0.25) WITHIN GROUP (ORDER BY sc.price_per_m2) AS q1,
-           percentile_cont(0.50) WITHIN GROUP (ORDER BY sc.price_per_m2) AS q2,
-           percentile_cont(0.75) WITHIN GROUP (ORDER BY sc.price_per_m2) AS q3,
-           max(sc.radius_km) AS km, max(sc.size_tol) AS tol
+), sold_rows AS (               -- each sale's share of the weight, cheapest per m² first
+    SELECT sc.*,
+           sum(sc.weight) OVER (ORDER BY sc.price_per_m2, sc.transaction_id) AS cum,
+           sum(sc.weight) OVER () AS total
     FROM sold_comps(p_listing_id, p_radius_km, p_size_tol, p_min_comps, p_living, p_type) sc
+), sold AS (                    -- weighted quartiles (FR-12.7)
+    SELECT count(*)::int AS n,
+           min(r.price_per_m2) FILTER (WHERE r.cum >= 0.25 * r.total) AS q1,
+           min(r.price_per_m2) FILTER (WHERE r.cum >= 0.50 * r.total) AS q2,
+           min(r.price_per_m2) FILTER (WHERE r.cum >= 0.75 * r.total) AS q3,
+           max(r.radius_km) AS km, max(r.size_tol) AS tol
+    FROM sold_rows r
 ), steps (step, km, tol) AS (
     SELECT * FROM (VALUES (1, 1.0::float8, 0.15::float8), (2, 2.0, 0.25), (3, 3.0, 0.25)) v
     WHERE p_radius_km IS NULL AND p_size_tol IS NULL

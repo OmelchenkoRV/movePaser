@@ -6,8 +6,7 @@ brought to today by the House Price Index, when there are enough of them,
 else from asking prices as before, and offer_price takes the
 asking-to-sold discount off only an estimate made from asking prices.
 """
-from decimal import ROUND_HALF_UP, Decimal
-from statistics import median
+from decimal import Decimal
 
 import pytest
 
@@ -19,14 +18,26 @@ pytestmark = [pytest.mark.integration, pytest.mark.requires_db, pytest.mark.asyn
 LAT, LON = 51.45, -1.02          # where _scraped puts a listing
 
 
-async def _sale(conn, price, m2, *, kind="S", category="A", months=3, km=0.5, paon="1", street="ITEST ROAD"):
+async def _sale(conn, price, m2, *, kind="S", category="A", months=3, km=0.5, paon="1", street="ITEST ROAD",
+                postcode="ZZ9 9AA"):
     """A sale with its certificate's floor area, km north of the house."""
     await conn.execute(
         """INSERT INTO sold_prices (transaction_id, price, sold_on, postcode, paon, street, property_type,
                                     new_build, tenure, category, floor_m2, latitude, longitude)
-           VALUES (gen_random_uuid(), $1, current_date - make_interval(months => $2), 'ZZ9 9AA', $3, $4, $5,
+           VALUES (gen_random_uuid(), $1, current_date - make_interval(months => $2), $10, $3, $4, $5,
                    false, 'F', $6, $7, $8, $9)""",
-        price, months, paon, street, kind, category, m2, LAT + km * KM, LON)
+        price, months, paon, street, kind, category, m2, LAT + km * KM, LON, postcode)
+
+
+def _weighted(comps, share):
+    """The £/m² at which the sales cheaper per m² reach this share of the
+    weight, as estimate_price works it out."""
+    rows = sorted(comps, key=lambda c: (c["price_per_m2"], str(c["transaction_id"])))
+    total, cum = sum(c["weight"] for c in rows), Decimal(0)
+    for c in rows:
+        cum += c["weight"]
+        if cum >= Decimal(share) * total:
+            return c["price_per_m2"]
 
 
 async def _type(conn, listing_id, name):
@@ -72,11 +83,10 @@ async def test_ac57_a_house_is_valued_from_its_sold_comparables(pool, fn):  # no
     assert {(c["radius_km"], c["size_tol"]) for c in comps} == {(1.0, 0.15)}
 
     found = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
-    per_m2 = median(float(c["price_per_m2"]) for c in comps)
+    per_m2 = _weighted(comps, "0.5")
     assert (found["basis"], found["comps"], found["sold_comps"], found["sale_type"]) == ("sold", 4, 4, "S")
-    assert (found["radius_km"], found["size_tol"], found["median_price_per_m2"]) == \
-        (1.0, 0.15, Decimal(per_m2).quantize(Decimal(1), ROUND_HALF_UP))
-    assert float(found["estimate"]) == round(per_m2 * float(found["area_m2"]), -3)
+    assert (found["radius_km"], found["size_tol"], found["median_price_per_m2"]) == (1.0, 0.15, per_m2)
+    assert float(found["estimate"]) == round(float(per_m2) * float(found["area_m2"]), -3)
 
     # Sold prices are what houses sell for: no discount comes off.
     offer = await fn.fetchrow("SELECT basis, estimate, value FROM offer_price($1, p_needs_refurb => false)", me)
@@ -130,8 +140,7 @@ async def test_fr126_sale_prices_are_brought_to_the_latest_month_of_the_index(po
         (380000, 361000, -5.0), (390000, 370500, -5.0), (400000, 380000, -5.0), (410000, 389500, -5.0)]
     assert [int(c["price_per_m2"]) for c in comps] == [round(c["price_today"] / float(c["m2"])) for c in comps]
     found = await fn.fetchrow("SELECT estimate, area_m2, median_price_per_m2 FROM estimate_price($1)", me)
-    per_m2 = median(float(c["price_per_m2"]) for c in comps)
-    assert float(found["estimate"]) == round(per_m2 * float(found["area_m2"]), -3)
+    assert float(found["estimate"]) == round(float(_weighted(comps, "0.5")) * float(found["area_m2"]), -3)
 
     # A type without an index of its own takes the area's of all properties.
     await fn.execute("DELETE FROM house_price_index WHERE area_code = 'E99999997' AND property_type = 'S'")
@@ -143,3 +152,37 @@ async def test_fr126_sale_prices_are_brought_to_the_latest_month_of_the_index(po
     latest = await fn.fetchrow("SELECT price, price_today, hpi_change FROM sold_comps($1) WHERE address = '5 ITEST ROAD'",
                                me)
     assert (latest["price_today"], float(latest["hpi_change"])) == (395000, 0.0)
+
+
+@pytest.mark.parametrize("street, key", [
+    ("Tyle Rd", "TYLE ROAD"), ("Chitty's Walk", "CHITTYS WALK"), ("St Peters Road", "ST PETERS ROAD"),
+    ("  hatford   road ", "HATFORD ROAD"), ("", None), (None, None),
+])
+async def test_streets_are_compared_written_out(fn, street, key):  # noqa: F811
+    assert await fn.fetchval("SELECT street_key($1)", street) == key
+
+
+async def test_fr127_the_house_s_own_street_and_postcode_come_first_and_weigh_more(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)                  # on Itest Circuit Road
+    await fn.execute("""UPDATE dwellings SET postcode = 'ZZ9 9AB'
+                        WHERE id = (SELECT dwelling_id FROM listings WHERE listing_id = $1)""", me)
+    await _sale(fn, 470000, 94, street="ITEST CIRCUIT RD", paon="7", km=0.9)       # its street, written short
+    await _sale(fn, 455000, 93, street="ITEST CLOSE", paon="8", km=0.7, postcode="ZZ9 9AB")   # its postcode
+
+    comps = await fn.fetch("SELECT * FROM sold_comps($1)", me)
+    assert [(c["address"], c["same_as"]) for c in comps] == [
+        ("8 ITEST CLOSE", "postcode"), ("7 ITEST CIRCUIT RD", "street"), ("1 ITEST ROAD", None),
+        ("2 ITEST ROAD", None), ("3 ITEST ROAD", None), ("4 ITEST ROAD", None)]
+    weights = {c["address"]: float(c["weight"]) for c in comps}
+    assert weights["7 ITEST CIRCUIT RD"] == pytest.approx(2 / 1.9, abs=0.002)     # doubled, 0.9 km off
+    assert weights["1 ITEST ROAD"] == pytest.approx(1 / 1.2, abs=0.002)
+    assert weights["7 ITEST CIRCUIT RD"] > weights["1 ITEST ROAD"] > weights["4 ITEST ROAD"]
+
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (found["median_price_per_m2"], found["comps"]) == (_weighted(comps, "0.5"), 6)
+    assert (float(found["estimate_low"]), float(found["estimate_high"])) == (
+        round(float(_weighted(comps, "0.25")) * float(found["area_m2"]), -3),
+        round(float(_weighted(comps, "0.75")) * float(found["area_m2"]), -3))
+    # The two dearer sales on its street and in its postcode pull the estimate up more than their number would.
+    unweighted = sorted(c["price_per_m2"] for c in comps)[2]
+    assert found["median_price_per_m2"] > unweighted
