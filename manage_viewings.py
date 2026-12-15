@@ -26,7 +26,10 @@ add       record a viewing of the house, booked through the listing, and
           viewing of the house on that date is used again, so the same
           command run twice stores nothing new.
 photos    upload a folder to a viewing; a file name it holds is skipped.
-show      the house's viewings and findings.
+show      the house's viewings and findings, and its refurbishment
+          estimate: the open and confirmed findings' costs, optional ones
+          left out, provisional while one is serious, waits for a
+          specialist, or has no cost.
 finding   record a finding: category damp, cracks, roof, heating,
           electrics, plumbing, windows, asbestos, garden_fences, trees,
           layout or other; severity cosmetic, moderate, serious or
@@ -111,6 +114,16 @@ def fmt_finding(f: Dict, names: Dict[int, str]) -> List[str]:
     return lines
 
 
+def fmt_estimate(e: Dict) -> List[str]:
+    """The refurbishment estimate (FR-11.4, FR-11.5) as show prints it."""
+    if not e["findings"]:
+        return ["  Estimate: nothing counted (no open or confirmed finding that is not optional)."]
+    mark = ", PROVISIONAL" if e["provisional"] else ""
+    lines = [f"  Estimate: {fmt_cost(e['low'], e['high'])} from {e['findings']} finding(s){mark}"]
+    lines += [f"    {why}" for why in e["why"]]
+    return lines
+
+
 def _minio():
     from workers.minio_config import get_minio_client    # needs MinIO's credentials
     client = get_minio_client()
@@ -187,6 +200,9 @@ async def show(pool, listing_id: str) -> int:
     print("  Findings:" if findings else "  No findings.")
     for f in findings:
         for line in fmt_finding(f, names):
+            print(line)
+    if findings:
+        for line in fmt_estimate(await repo.estimate(listing_id)):
             print(line)
     return 0
 

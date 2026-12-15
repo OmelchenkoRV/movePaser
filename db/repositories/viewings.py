@@ -15,6 +15,8 @@ listings, so a listing matched to the house later shows them too.
 - findings_from_json reads an assessment made elsewhere, and
   import_findings stores it in one go: all of it or nothing, skipping a
   finding the house holds already (FR-11.6).
+- estimate: the house's refurbishment estimate (FR-11.4, FR-11.5), as
+  refurb_estimate() in db/estimate_price.sql reads it for offer_price.
 
 On a merge the house that stays takes the other's viewings and findings
 (MERGE_VIEWINGS_SQL). On a split a viewing goes with the listing it was
@@ -70,6 +72,32 @@ SPLIT_VIEWINGS_SQL = (
 )
 
 _DWELLING_OF_LISTING_SQL = "SELECT dwelling_id FROM listings WHERE listing_id = $1"
+
+# FR-11.4, FR-11.5: the sums of the low and the high costs of the open and
+# confirmed findings, optional ones left out; provisional while a counted
+# finding is serious or a deal-breaker, waits for a specialist, or has no
+# cost. The same as refurb_estimate() in db/estimate_price.sql, which
+# offer_price reads; tests/integration/test_refurb_estimate.py holds them
+# to one answer.
+COUNTED = ("open", "confirmed")
+_ESTIMATE_SQL = """
+WITH counted AS (
+    SELECT f.* FROM findings f
+    WHERE f.dwelling_id = $1 AND f.status IN ('open', 'confirmed') AND NOT f.optional
+), reasons AS (
+    SELECT r, c.id FROM counted c, LATERAL unnest(ARRAY[
+        CASE WHEN c.severity IN ('serious', 'deal_breaker')
+             THEN replace(c.severity, '_', '-') || ': ' || c.description END,
+        CASE WHEN c.specialist IS NOT NULL THEN c.specialist || ' to look first: ' || c.description END,
+        CASE WHEN c.cost_low IS NULL THEN 'no cost yet: ' || c.description END]) AS r
+    WHERE r IS NOT NULL
+)
+SELECT (SELECT coalesce(sum(c.cost_low), 0) FROM counted c)::integer AS low,
+       (SELECT coalesce(sum(c.cost_high), 0) FROM counted c)::integer AS high,
+       (SELECT count(*) FROM counted)::integer AS findings,
+       EXISTS (SELECT 1 FROM reasons) AS provisional,
+       coalesce((SELECT array_agg(r ORDER BY id, r) FROM reasons), '{}') AS why
+"""
 
 # Findings with the ids of the photos that show them, by a condition on f.
 _FINDINGS_SQL = """
@@ -357,6 +385,13 @@ class ViewingRepository:
             else:
                 await tx.commit()
         return {"added": added, "skipped": skipped}
+
+    async def estimate(self, listing_id: str) -> Dict[str, Any]:
+        """The house's refurbishment estimate: {"low", "high", "findings"
+        (counted), "provisional", "why" (what makes it provisional)}."""
+        async with self.pool.acquire() as conn:
+            dwelling_id = await self._dwelling(conn, listing_id)
+            return dict(await conn.fetchrow(_ESTIMATE_SQL, dwelling_id))
 
     async def finding(self, finding_id: int) -> Optional[Dict]:
         """A finding by its id, with its photos' ids, or None."""
