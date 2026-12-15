@@ -1,8 +1,9 @@
 """
 Sold comparables in estimate_price and offer_price (db/estimate_price.sql,
-FR-12.4, FR-12.5, AC-57, AC-58): a house is valued from what houses of its
-type and size near it sold for in the last 24 months when there are enough
-of them, else from asking prices as before, and offer_price takes the
+FR-12.4, FR-12.5, FR-12.6, AC-57, AC-58): a house is valued from what
+houses of its type and size near it sold for in the last 24 months,
+brought to today by the House Price Index, when there are enough of them,
+else from asking prices as before, and offer_price takes the
 asking-to-sold discount off only an estimate made from asking prices.
 """
 from decimal import ROUND_HALF_UP, Decimal
@@ -105,3 +106,40 @@ async def test_ac58_too_few_sales_value_from_asking_prices_as_before(pool, fn): 
 
     offer = await fn.fetchrow("SELECT basis, estimate, value FROM offer_price($1, p_needs_refurb => false)", me)
     assert (offer["basis"], offer["value"]) == ("asking", round(offer["estimate"] * Decimal("0.96")))
+
+
+async def _index(conn, months_ago, **types):
+    """The House Price Index of the sales' area in a month: S=100, A=90..."""
+    for kind, hpi in types.items():
+        await conn.execute(
+            """INSERT INTO house_price_index (area_code, month, property_type, hpi)
+               VALUES ('E99999997', date_trunc('month', current_date - make_interval(months => $1))::date, $2, $3)""",
+            months_ago, kind, hpi)
+
+
+async def test_fr126_sale_prices_are_brought_to_the_latest_month_of_the_index(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)
+    comps = await fn.fetch("SELECT price, price_today, hpi_change FROM sold_comps($1)", me)
+    assert {(c["price"] == c["price_today"], c["hpi_change"]) for c in comps} == {(True, None)}   # no index
+
+    await fn.execute("UPDATE sold_prices SET area_code = 'E99999997' WHERE postcode = 'ZZ9 9AA'")
+    await _index(fn, 3, S=100, A=100)           # the month they sold in
+    await _index(fn, 1, S=95, A=90)             # the latest month published
+    comps = await fn.fetch("SELECT * FROM sold_comps($1)", me)
+    assert [(c["price"], c["price_today"], float(c["hpi_change"])) for c in comps] == [
+        (380000, 361000, -5.0), (390000, 370500, -5.0), (400000, 380000, -5.0), (410000, 389500, -5.0)]
+    assert [int(c["price_per_m2"]) for c in comps] == [round(c["price_today"] / float(c["m2"])) for c in comps]
+    found = await fn.fetchrow("SELECT estimate, area_m2, median_price_per_m2 FROM estimate_price($1)", me)
+    per_m2 = median(float(c["price_per_m2"]) for c in comps)
+    assert float(found["estimate"]) == round(per_m2 * float(found["area_m2"]), -3)
+
+    # A type without an index of its own takes the area's of all properties.
+    await fn.execute("DELETE FROM house_price_index WHERE area_code = 'E99999997' AND property_type = 'S'")
+    assert {float(c["hpi_change"]) for c in await fn.fetch("SELECT hpi_change FROM sold_comps($1)", me)} == {-10.0}
+
+    # A sale after the latest month keeps its price.
+    await _sale(fn, 395000, 93, months=0, paon="5", km=0.1)
+    await fn.execute("UPDATE sold_prices SET area_code = 'E99999997' WHERE postcode = 'ZZ9 9AA'")
+    latest = await fn.fetchrow("SELECT price, price_today, hpi_change FROM sold_comps($1) WHERE address = '5 ITEST ROAD'",
+                               me)
+    assert (latest["price_today"], float(latest["hpi_change"])) == (395000, 0.0)

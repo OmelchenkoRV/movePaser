@@ -24,8 +24,8 @@
 -- its Energy Performance Certificate's total floor area (FR-12.2), which
 -- leaves a garage out, so the living area is the like-for-like one. Sales
 -- are category A, of the house's type (land_registry_type, or p_type) and
--- from the last 24 months; their prices are not yet brought to today
--- (FR-12.6). Each search looks within 1 km and 15% of the area first;
+-- from the last 24 months, their prices brought to today by the UK House
+-- Price Index (FR-12.6). Each search looks within 1 km and 15% of the area first;
 -- with fewer than p_min_comps it widens to 2 km and 25%, then 3 km and
 -- 25%, and says which it used (radius_km, size_tol). A radius or a
 -- tolerance passed searches that once.
@@ -132,6 +132,14 @@ $$;
 -- of the house's area, nearest first. With no radius or tolerance passed it
 -- searches as estimate_price does, widening while it finds fewer than
 -- p_min_comps; radius_km and size_tol say which search gave each row.
+--
+-- Each price is brought to the latest month of the UK House Price Index
+-- (FR-12.6, manage_sold_prices.py hpi): times the index of the sale's
+-- local authority (area_code, Alembic 051) and type that month, over the
+-- index of the month it sold in, or of the latest month before it; the
+-- area's index of all properties where its type has none. A sale after
+-- the latest month, or in an area without an index, keeps its price
+-- (hpi_change 0, or NULL without an index). price_per_m2 is today's.
 CREATE FUNCTION sold_comps(
     p_listing_id text,
     p_radius_km  double precision DEFAULT NULL,  -- NULL: 1 km, widened when too few
@@ -145,7 +153,9 @@ CREATE FUNCTION sold_comps(
     address        text,
     postcode       text,
     property_type  text,
-    price          integer,
+    price          integer,     -- as sold
+    price_today    integer,     -- brought to the latest month of the House Price Index
+    hpi_change     numeric,     -- % from the month it sold to the latest; NULL: no index for its area
     sold_on        date,
     new_build      boolean,
     m2             numeric,     -- the certificate's total floor area
@@ -171,7 +181,8 @@ WITH me AS (
 ), widest AS (
     SELECT max(km) AS km, max(tol) AS tol FROM steps
 ), near AS (
-    SELECT sp.*, me.m2 AS my_m2,
+    SELECT sp.*, me.m2 AS my_m2, idx.then_hpi, idx.now_hpi,
+           sp.price * coalesce(idx.now_hpi / idx.then_hpi, 1) AS today,
            6371 * 2 * asin(sqrt(
                power(sin(radians(sp.latitude - me.latitude) / 2), 2)
                + cos(radians(me.latitude)) * cos(radians(sp.latitude))
@@ -179,6 +190,18 @@ WITH me AS (
     FROM sold_prices sp
     CROSS JOIN me
     CROSS JOIN widest w
+    LEFT JOIN LATERAL (         -- the index of its type, else of all properties
+        SELECT (SELECT h.hpi FROM house_price_index h
+                WHERE h.area_code = sp.area_code AND h.property_type = k.t AND h.month <= sp.sold_on
+                ORDER BY h.month DESC LIMIT 1) AS then_hpi,
+               (SELECT h.hpi FROM house_price_index h
+                WHERE h.area_code = sp.area_code AND h.property_type = k.t
+                ORDER BY h.month DESC LIMIT 1) AS now_hpi
+        FROM (VALUES (sp.property_type::text, 1), ('A', 2)) k (t, o)
+        WHERE EXISTS (SELECT 1 FROM house_price_index h WHERE h.area_code = sp.area_code AND h.property_type = k.t)
+        ORDER BY k.o
+        LIMIT 1
+    ) idx ON true
     WHERE sp.property_type = me.kind
       AND sp.category = 'A'
       AND sp.sold_on >= current_date - make_interval(months => p_months)
@@ -203,10 +226,12 @@ SELECT n.transaction_id,
        n.postcode,
        n.property_type::text,
        n.price,
+       round(n.today)::integer,
+       round(100 * (n.now_hpi / n.then_hpi - 1), 1),
        n.sold_on,
        n.new_build,
        round(n.floor_m2, 1),
-       round(n.price / n.floor_m2),
+       round(n.today / n.floor_m2),
        round(n.km::numeric, 2),
        c.km,
        c.tol

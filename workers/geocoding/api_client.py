@@ -3,13 +3,21 @@ API client for postcodes.io reverse geocoding
 Encapsulates all HTTP interactions with the API
 """
 import logging
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import aiohttp
 from .models import GeocodingResult
 
 
 logger = logging.getLogger(__name__)
+
+
+class PostcodePlace(NamedTuple):
+    """Where a postcode is (FR-12.3) and the local authority it lies in,
+    by its ONS code (codes.admin_district, FR-12.6)."""
+    latitude: float
+    longitude: float
+    area_code: Optional[str] = None
 
 
 class PostcodesIOClient:
@@ -212,18 +220,19 @@ class PostcodesIOClient:
 
     BULK_LIMIT = 100   # postcodes a bulk lookup takes
 
-    async def lookup_postcodes(self, postcodes: list[str]) -> dict[str, Optional[tuple[float, float]]]:
+    async def lookup_postcodes(self, postcodes: list[str]) -> dict[str, Optional[PostcodePlace]]:
         """
-        The coordinates of postcodes (FR-12.3), by postcodes.io's bulk
-        lookup, BULK_LIMIT to a request: {postcode: (latitude, longitude)},
-        None for a postcode it does not know (terminated or mistyped).
-        A request that fails raises: the caller stops and tries later.
+        The coordinates and local authority of postcodes (FR-12.3,
+        FR-12.6), by postcodes.io's bulk lookup, BULK_LIMIT to a request:
+        {postcode: PostcodePlace}, None for a postcode it does not know
+        (terminated or mistyped). A request that fails raises: the caller
+        stops and tries later.
         """
         if not self._session:
             raise RuntimeError(
                 "Session not initialized. Use 'async with' or pass session to constructor."
             )
-        found: dict[str, Optional[tuple[float, float]]] = {}
+        found: dict[str, Optional[PostcodePlace]] = {}
         for start in range(0, len(postcodes), self.BULK_LIMIT):
             batch = postcodes[start:start + self.BULK_LIMIT]
             async with self._session.post(f"{self.BASE_URL}/postcodes", json={"postcodes": batch}) as response:
@@ -231,8 +240,10 @@ class PostcodesIOClient:
                 payload = await response.json()
             for item in payload.get("result") or []:
                 result = item.get("result")
-                found[item["query"]] = ((result["latitude"], result["longitude"])
-                                        if result and result.get("latitude") is not None else None)
+                found[item["query"]] = (
+                    PostcodePlace(result["latitude"], result["longitude"],
+                                  (result.get("codes") or {}).get("admin_district"))
+                    if result and result.get("latitude") is not None else None)
         return found
 
     async def lookup_retired_postcode(self, postcode: str) -> Optional[tuple[float, float]]:
