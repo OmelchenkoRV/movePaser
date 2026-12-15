@@ -5,7 +5,7 @@ info:
 
 http:
   method: GET
-  url: "{{baseUrl}}/viewings"
+  url: "{{baseUrl}}/viewings?listing_id={{listingId}}"
   params:
     - name: listing_id
       value: "{{listingId}}"
@@ -19,5 +19,4 @@ settings:
   maxRedirects: 5
   forwardAuthorizationHeader: true
 
-docs: |-
-  The viewings of the house of `listing_id`, newest first, each with its number of photos.
+docs: The viewings of the house of `listing_id`, newest first, each with its number of photos.

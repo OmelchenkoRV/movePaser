@@ -5,7 +5,7 @@ info:
 
 http:
   method: GET
-  url: "{{baseUrl}}/findings"
+  url: "{{baseUrl}}/findings?listing_id={{listingId}}"
   params:
     - name: listing_id
       value: "{{listingId}}"
