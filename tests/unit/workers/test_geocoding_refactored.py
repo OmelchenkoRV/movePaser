@@ -364,7 +364,8 @@ class TestPostcodesIOClient:
             response = MagicMock()
             response.raise_for_status = MagicMock()
             response.json = AsyncMock(return_value={"status": 200, "result": [
-                {"query": p, "result": None if p.endswith("ZZ") else {"latitude": 51.4, "longitude": -1.0}}
+                {"query": p, "result": None if p.endswith("ZZ") else {"latitude": 51.4, "longitude": -1.0,
+                                                                      "codes": {"admin_district": "E06000038"}}}
                 for p in json["postcodes"]]})
             response.__aenter__ = AsyncMock(return_value=response)
             response.__aexit__ = AsyncMock(return_value=False)
@@ -377,7 +378,8 @@ class TestPostcodesIOClient:
 
         assert [len(batch) for _, batch in sent] == [100, 51]
         assert sent[0][0] == "https://api.postcodes.io/postcodes"
-        assert found["RG30 000"] == (51.4, -1.0) and found["RG30 9ZZ"] is None and len(found) == 151
+        assert found["RG30 000"] == (51.4, -1.0, "E06000038") and found["RG30 9ZZ"] is None and len(found) == 151
+        assert found["RG30 000"].area_code == "E06000038"
 
 
     @pytest.mark.asyncio

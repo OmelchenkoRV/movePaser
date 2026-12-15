@@ -11,15 +11,20 @@ the postcode districts the house search covers, in sold_prices.
   coordinates, and one whose address changes loses its certificate's
   floor area, to be found again.
 - without_coordinates and set_coordinates: the postcodes whose sales have
-  no coordinates yet, and their coordinates once looked up (FR-12.3),
-  marked postcode_retired when only Royal Mail's retired postcodes knew
-  them (Alembic 049).
+  no coordinates or local authority yet, and both once looked up (FR-12.3,
+  FR-12.6, Alembic 051), marked postcode_retired when only Royal Mail's
+  retired postcodes knew them (Alembic 049); areas_by_sector gives a sale
+  whose postcode gave no local authority the one most of its postcode
+  sector's sales lie in.
+- area_codes, store_index and index_summary: the local authorities of the
+  sales, and the UK House Price Index for them (house_price_index).
 """
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import asyncpg
 
+from utils.hpi import Point
 from utils.price_paid import Sale, district
 
 # The columns a row of the file sets; the rest are found later.
@@ -35,6 +40,7 @@ _UPSERT_SQL = f"""
         latitude  = CASE WHEN s.postcode = EXCLUDED.postcode THEN s.latitude END,
         longitude = CASE WHEN s.postcode = EXCLUDED.postcode THEN s.longitude END,
         postcode_retired = s.postcode_retired AND s.postcode = EXCLUDED.postcode,
+        area_code = CASE WHEN s.postcode = EXCLUDED.postcode THEN s.area_code END,
         floor_m2 = CASE WHEN (s.postcode, s.paon, s.saon) IS NOT DISTINCT FROM
                              (EXCLUDED.postcode, EXCLUDED.paon, EXCLUDED.saon) THEN s.floor_m2 END,
         epc_lodged_on = CASE WHEN (s.postcode, s.paon, s.saon) IS NOT DISTINCT FROM
@@ -98,31 +104,90 @@ class SoldPriceRepository:
         return applied
 
     async def without_coordinates(self, limit: Optional[int] = None) -> List[str]:
-        """The postcodes of sales that have no coordinates yet."""
+        """The postcodes of sales that have no coordinates or no local
+        authority yet."""
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT DISTINCT postcode FROM sold_prices WHERE latitude IS NULL ORDER BY postcode LIMIT $1", limit)
+                """SELECT DISTINCT postcode FROM sold_prices WHERE latitude IS NULL OR area_code IS NULL
+                   ORDER BY postcode LIMIT $1""", limit)
         return [r["postcode"] for r in rows]
 
-    async def set_coordinates(self, found: Dict[str, Tuple[float, float]], retired: bool = False) -> int:
-        """Give the sales of each postcode its coordinates, marked as a
+    async def set_coordinates(self, found: Dict[str, Sequence], retired: bool = False) -> int:
+        """Give the sales of each postcode its coordinates and local
+        authority, found as (latitude, longitude[, area_code]), marked as a
         retired postcode's when they are (Alembic 049). Returns the sales
         that took them."""
         if not found:
             return 0
         postcodes = list(found)
+        areas = [found[p][2] if len(found[p]) > 2 else None for p in postcodes]
         async with self.pool.acquire() as conn:
             result = await conn.execute(
-                """UPDATE sold_prices s SET latitude = f.lat, longitude = f.lon, postcode_retired = $4
-                   FROM unnest($1::text[], $2::float8[], $3::float8[]) AS f(postcode, lat, lon)
-                   WHERE s.postcode = f.postcode AND s.latitude IS NULL""",
-                postcodes, [found[p][0] for p in postcodes], [found[p][1] for p in postcodes], retired)
+                """UPDATE sold_prices s SET latitude = f.lat, longitude = f.lon, postcode_retired = $4,
+                                            area_code = coalesce(f.area, s.area_code)
+                   FROM unnest($1::text[], $2::float8[], $3::float8[], $5::text[]) AS f(postcode, lat, lon, area)
+                   WHERE s.postcode = f.postcode
+                     AND (s.latitude IS NULL OR (s.area_code IS NULL AND f.area IS NOT NULL))""",
+                postcodes, [found[p][0] for p in postcodes], [found[p][1] for p in postcodes], retired, areas)
         return int(result.split()[-1])
+
+    async def areas_by_sector(self) -> int:
+        """Give the located sales without a local authority, a retired
+        postcode's, the one most sales of their postcode sector (RG2 1 of
+        RG2 1AT) lie in. Returns the sales given one."""
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                """WITH counted AS (
+                       SELECT substring(postcode FROM '^[^ ]+ [0-9]') AS sector, area_code, count(*) AS n
+                       FROM sold_prices WHERE area_code IS NOT NULL GROUP BY 1, 2
+                   ), most AS (
+                       SELECT DISTINCT ON (sector) sector, area_code FROM counted ORDER BY sector, n DESC, area_code
+                   )
+                   UPDATE sold_prices s SET area_code = most.area_code
+                   FROM most
+                   WHERE s.area_code IS NULL AND s.latitude IS NOT NULL
+                     AND substring(s.postcode FROM '^[^ ]+ [0-9]') = most.sector""")
+        return int(result.split()[-1])
+
+    async def area_codes(self) -> Set[str]:
+        """The local authorities the sales lie in."""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT DISTINCT area_code FROM sold_prices WHERE area_code IS NOT NULL")
+        return {r["area_code"] for r in rows}
+
+    async def store_index(self, points: Iterable[Point]) -> int:
+        """Store the House Price Index's figures, a revised one replacing
+        the one stored. Returns the figures stored."""
+        points = list(points)
+        if not points:
+            return 0
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO house_price_index (area_code, month, property_type, hpi)
+                   SELECT * FROM unnest($1::text[], $2::date[], $3::text[], $4::numeric[])
+                   ON CONFLICT (area_code, month, property_type) DO UPDATE SET hpi = EXCLUDED.hpi""",
+                [p.area_code for p in points], [p.month for p in points], [p.property_type for p in points],
+                [p.hpi for p in points])
+        return len(points)
+
+    async def index_summary(self) -> Dict:
+        """The index stored: the areas, the first and the latest month, and
+        the sales whose area has none."""
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT count(DISTINCT area_code) AS areas, min(month) AS first, max(month) AS last
+                   FROM house_price_index""")
+            unindexed = await conn.fetchval(
+                """SELECT count(*) FROM sold_prices s
+                   WHERE s.area_code IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM house_price_index h WHERE h.area_code = s.area_code)""")
+        return {**dict(row), "unindexed": unindexed}
 
     async def summary(self) -> List[Dict]:
         """Sales by postcode district: how many, of category A, the first and
         last date, how many have coordinates, how many of those are a
-        retired postcode's, and how many have a floor area."""
+        retired postcode's, how many have a local authority and how many a
+        floor area."""
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
                 """SELECT split_part(postcode, ' ', 1) AS district, count(*) AS sales,
@@ -130,6 +195,7 @@ class SoldPriceRepository:
                           min(sold_on) AS first, max(sold_on) AS last,
                           count(latitude) AS located,
                           count(*) FILTER (WHERE postcode_retired) AS retired,
+                          count(area_code) AS with_area,
                           count(floor_m2) AS sized
                    FROM sold_prices GROUP BY 1 ORDER BY 1""")
         return [dict(r) for r in rows]

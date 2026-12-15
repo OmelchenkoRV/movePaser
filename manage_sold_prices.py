@@ -1,12 +1,14 @@
 """
-Sold prices CLI (FR-12.1, FR-12.3): HM Land Registry's Price Paid Data for
-the postcode districts the house search covers, in sold_prices.
+Sold prices CLI (FR-12): HM Land Registry's Price Paid Data for the
+postcode districts the house search covers, in sold_prices, and the UK
+House Price Index that brings their prices to today.
 
 Usage:
     python manage_sold_prices.py load [YEAR ...] [--district RG30 ...] [--file FILE]
     python manage_sold_prices.py update [--district RG30 ...] [--file FILE]
     python manage_sold_prices.py coordinates
     python manage_sold_prices.py areas [--district RG30 ...] [--limit N] [--since YYYY-MM-DD] [--file FILE ...]
+    python manage_sold_prices.py hpi [--month YYYY-MM] [--file FILE]
     python manage_sold_prices.py summary
 
 load         the yearly files, 2022 to this year unless years are named,
@@ -16,9 +18,11 @@ load         the yearly files, 2022 to this year unless years are named,
              nothing. A file is about 100 to 200 MB, read as it downloads.
 update       the current month's file: the sales lodged in the month, and
              changes to and deletions of earlier ones. Run it monthly.
-coordinates  give the sales without coordinates those of their postcode
-             (postcodes.io), or a retired postcode's last ones, marking
-             the sale postcode_retired; load and update end with it.
+coordinates  give the sales without coordinates or a local authority those
+             of their postcode (postcodes.io), or a retired postcode's
+             last coordinates, marking the sale postcode_retired, and the
+             local authority most of its postcode sector lies in; load
+             and update end with it.
 areas        give the sales that value a house (category A sales of a
              detached, semi-detached or terraced house in the last 24
              months, or since --since) the total floor area of their
@@ -29,6 +33,11 @@ areas        give the sales that value a house (category A sales of a
              certificate read in full for its floor area. --file reads a
              bulk download (a zip or CSV of a local authority's domestic
              certificates) instead. Stopped, it goes on where it stopped.
+hpi          the UK House Price Index for the sales' local authorities,
+             from the latest monthly full file (about 35 MB, read as it
+             downloads), or --month's, or --file: by month and property
+             type, from 2020 (FR-12.6). A revised figure replaces the one
+             stored. Run it monthly, after the file comes out mid-month.
 summary      the sales stored, by postcode district.
 
 --file reads a file downloaded already instead, such as one put in
@@ -41,6 +50,7 @@ Contains HM Land Registry data (c) Crown copyright and database right
 """
 import argparse
 import asyncio
+import csv
 import os
 import sys
 from datetime import date
@@ -53,6 +63,7 @@ from db.repositories.epc import EpcRepository, NotNow
 from db.repositories.sold_prices import Applied, SoldPriceRepository
 from manage_watchlist import UsageError
 from utils.epc import certificates_from_file
+from utils.hpi import IndexReader, full_file_url, months_to_try
 from utils.price_paid import ATTRIBUTION, FIRST_YEAR, MONTHLY_URL, Reading, district, download_lines, kept, yearly_url
 
 BATCH = 5000            # sales stored in one transaction
@@ -168,10 +179,12 @@ async def coordinates(repo: SoldPriceRepository) -> int:
         return 1
     located = {p: c for p, c in found.items() if c}
     placed = await repo.set_coordinates(located) + await repo.set_coordinates(retired, retired=True)
+    by_sector = await repo.areas_by_sector()
     unknown = sorted(set(missing) - set(retired))
     print(f"Coordinates: {len(located):,} of {len(postcodes):,} postcodes found"
           + (f", {len(retired):,} more as retired postcodes" if retired else "")
           + f", {placed:,} sales placed"
+          + (f", {by_sector:,} given their postcode sector's local authority" if by_sector else "")
           + (f"; not known: {', '.join(unknown[:10])}{' ...' if len(unknown) > 10 else ''}" if unknown else ""))
     return 0
 
@@ -282,16 +295,72 @@ def _months_ago(months: int) -> date:
     return date(year, month + 1, min(today.day, 28))
 
 
+async def _index_from_url(url: str, reader: IndexReader) -> list:
+    points = []
+    async for line in download_lines(url):
+        for row in csv.reader([line]):
+            points.extend(reader.points(row))
+    return points
+
+
+async def hpi(repo: SoldPriceRepository, file: Optional[str] = None, month: Optional[date] = None) -> int:
+    """Load the UK House Price Index for the sales' local authorities
+    (FR-12.6): the latest full file, a month's, or a file read already."""
+    areas = await repo.area_codes()
+    if not areas:
+        raise UsageError("No sale has a local authority yet: run coordinates first")
+    if file:
+        reader = IndexReader(areas)
+        try:
+            with open(file, newline="", encoding="utf-8-sig") as f:
+                points = [p for row in csv.reader(f) for p in reader.points(row)]
+        except (OSError, ValueError) as e:
+            raise UsageError(f"{file}: not read: {e}")
+        name = os.path.basename(file)
+    else:
+        import httpx
+        months = [month] if month else months_to_try(date.today())
+        for tried in months:
+            url, reader = full_file_url(tried), IndexReader(areas)
+            try:
+                points = await _index_from_url(url, reader)
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code in (403, 404) and not month:
+                    continue                    # not out yet: the month before
+                raise UsageError(f"{url}: {e.response.status_code}")
+            except ValueError as e:
+                raise UsageError(f"{url}: {e}")
+            name = url.rsplit("/", 1)[-1]
+            break
+        else:
+            raise UsageError("No House Price Index file found for "
+                             + ", ".join(f"{m:%Y-%m}" for m in months))
+    stored = await repo.store_index(points)
+    found = {p.area_code for p in points}
+    print(f"{name}: {reader.rows:,} rows read, {stored:,} figures kept for {len(found)} of {len(areas)} "
+          f"local authorities")
+    stats = await repo.index_summary()
+    if stats["areas"]:
+        print(f"House Price Index: {stats['areas']} local authorities, {stats['first']:%b %Y} to "
+              f"{stats['last']:%b %Y}")
+    missing = sorted(areas - found)
+    if missing:
+        print(f"  No index for {', '.join(missing)}: "
+              f"{stats['unindexed']:,} sales there keep the price they sold for")
+    print(ATTRIBUTION)
+    return 0
+
+
 async def summary(repo: SoldPriceRepository) -> int:
     rows = await repo.summary()
     if not rows:
         print("No sales stored: run load")
         return 0
     print(f"{'District':<9} {'Sales':>7} {'Cat. A':>7} {'From':<10} {'To':<10} {'Located':>7} {'Retired':>7} "
-          f"{'Sized':>7}")
+          f"{'Area':>7} {'Sized':>7}")
     for r in rows:
         print(f"{r['district']:<9} {r['sales']:>7,} {r['category_a']:>7,} {r['first']:%Y-%m-%d} "
-              f"{r['last']:%Y-%m-%d} {r['located']:>7,} {r['retired']:>7,} {r['sized']:>7,}")
+              f"{r['last']:%Y-%m-%d} {r['located']:>7,} {r['retired']:>7,} {r['with_area']:>7,} {r['sized']:>7,}")
     print(ATTRIBUTION)
     return 0
 
@@ -313,6 +382,10 @@ def build_parser() -> argparse.ArgumentParser:
     ar.add_argument("--file", action="append", help="a bulk download of certificates (zip or CSV); repeat")
     ar.add_argument("--since", type=date.fromisoformat, metavar="YYYY-MM-DD",
                     help=f"sales from this date; {VALUE_MONTHS} months back by default")
+    hp = sub.add_parser("hpi", help="load the UK House Price Index for the sales' local authorities")
+    hp.add_argument("--month", type=lambda v: date.fromisoformat(f"{v}-01"), metavar="YYYY-MM",
+                    help="this month's full file; the latest by default")
+    hp.add_argument("--file", help="a full file downloaded already, read instead")
     sub.add_parser("summary", help="the sales stored, by postcode district")
     return parser
 
@@ -329,6 +402,8 @@ async def run(args) -> int:
             return await coordinates(repo)
         if args.command == "areas":
             return await areas(repo, EpcRepository(pool), args.district, args.limit, args.file, args.since)
+        if args.command == "hpi":
+            return await hpi(repo, args.file, args.month)
         return await summary(repo)
     finally:
         await pool.close()
