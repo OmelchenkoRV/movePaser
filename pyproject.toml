@@ -57,4 +57,15 @@ select = [
 # template as Python source and crashes with INTERNALERROR
 # (SyntaxError on the CSS, e.g. "max-width: 800px"). Excluding the
 # templates keeps the report to real Python modules.
-omit = ["*/templates/*"]
+#
+# Not measured either: the CI database bootstrap (db/init_test_db.py),
+# and the logging and MinIO set-up, which only read the environment.
+omit = [
+    "*/templates/*",
+    "db/init_test_db.py",
+    "utils/logging_config.py",
+    "workers/minio_config.py",
+]
+# Paths relative to the checkout, so CI combines the unit and integration
+# jobs' data (.coverage.unit, .coverage.integration) into one figure.
+relative_files = true

@@ -1,7 +1,10 @@
 # Saved Rightmove listing pages
 
 Raw listing pages used by `tests/unit/workers/test_freshness_audit_fixtures.py`
-to test the freshness audit's page reader (FR-2.17, AC-35). They were downloaded
+to test the freshness audit's page reader (FR-2.17, AC-35), and in a real
+browser by `tests/integration/test_*_extractor*_fixtures.py` to test the
+scraper's extractors: every field of each page, in
+`test_detail_extractors_fixtures.py`. They were downloaded
 on 17 Nov 2026 with a browser User-Agent, the same way `check_property()` fetches
 a page, and are stored gzipped and otherwise unmodified.
 

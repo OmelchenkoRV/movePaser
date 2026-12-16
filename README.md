@@ -5,7 +5,7 @@
 ![python](https://img.shields.io/badge/python-3.12-blue)
 ![postgres](https://img.shields.io/badge/postgres-15-336791)
 ![playwright](https://img.shields.io/badge/playwright-chromium-2eaa4a)
-![tests](https://img.shields.io/badge/tests-1993%20unit%20%2B%20369%20integration-success)
+![tests](https://img.shields.io/badge/tests-1993%20unit%20%2B%20412%20integration-success)
 ![ci](https://img.shields.io/badge/ci-github%20actions-2088ff)
 
 The system scrapes configurable Rightmove search URLs, normalises property data into a hierarchical geographic schema, only writes a snapshot when something actually changed, geocodes addresses to enrich partial postcodes, emails interested users when a property they're watching changes, and values a house from what similar houses near it sold for (HM Land Registry sales, EPC floor areas, the UK House Price Index). It runs unattended via a built-in PostgreSQL cron-style scheduler, ships to an IONOS VPS over GitHub Actions, and survives Playwright/browser crashes mid-batch.
@@ -18,7 +18,7 @@ The system scrapes configurable Rightmove search URLs, normalises property data 
 - **Two-phase hash-based scraping** — Phase 1 discovers URLs and hashes each search-result card; Phase 2 only fetches detail pages whose card hash changed. Cuts detail-page traffic by ~10× and keeps the scraper polite.
 - **Immutable snapshot history** — the `listing_snapshots` table is append-only. A new row is written only when meaningful fields differ from the latest snapshot, giving a full audit trail of price drops, status changes, and re-listings.
 - **Hierarchical places, recursive-CTE friendly** — county → town → locality → postcode in one self-referential table, backfilled from coordinates via Postcodes.io. Geographic queries are clean.
-- **1,993 unit and 369 integration tests, PR-gated CI, self-gated deploy** — GitHub Actions runs lint (ruff) + unit + integration on every PR; the production deploy workflow has its own unit-test gate before SSH-deploying via Docker Compose. E2E runs nightly on schedule, not on every PR, to keep Actions minutes under control on the free plan.
+- **1,993 unit and 412 integration tests, PR-gated CI, self-gated deploy** — GitHub Actions runs lint (ruff) + unit + integration on every PR; the production deploy workflow has its own unit-test gate before SSH-deploying via Docker Compose. E2E runs nightly on schedule, not on every PR, to keep Actions minutes under control on the free plan.
 - **Per-property watchdog with restart** — every detail-page scrape is wrapped in an `asyncio.wait_for(..., 120s)`. On timeout, the property is marked failed, the Playwright browser is restarted (the tab is poisoned), and the loop continues with the next property — silent Playwright hangs can't take the whole batch down.
 - **Nightly database housekeeping** — a `cleanup` task type runs at 03:00 against a retention policy in code (`workers/task_handlers.py::RETENTION`). Walks `task_queue`, `listing_scrapes`, `processed_events`, `user_notifications`, `email_batches` and `push_log` (90 days); each step runs in its own transaction so one failure doesn't roll back the rest.
 - **Daily freshness audit** — a lightweight HTTP-only `freshness_audit` task runs at 08:00, walks the 1,500 oldest `completed` properties (skipping already off-the-market ones), which covers all of them every day, parses Rightmove's SSR `__PAGE_MODEL`, and re-queues for Phase 2 anything showing a removal banner or price/status drift vs the latest snapshot. Closes the gap where Phase 1's card-hash check stops seeing a property once it leaves the searchable pages — without this, removed and sold-STC properties stayed frozen at their last-known-good snapshot forever.
@@ -287,7 +287,8 @@ Consolidated in `alembic/versions/012_consolidated_baseline.py` — one idempote
 ## Quality & CI/CD
 
 - **1,993 unit tests** in `tests/unit/`, pytest + pytest-asyncio, deterministic mocks.
-- **369 integration tests** spin up Postgres in-job and exercise the real DB layer, the SQL valuation functions included.
+- **412 integration tests** spin up Postgres in-job and exercise the real DB layer, the SQL valuation functions included.
+- **Coverage**: both suites together cover 93% of `scraper`, `workers`, `db`, `utils` and `api` (the packages `pytest.ini` measures; the CI database bootstrap and the logging and MinIO set-up are left out). Neither alone shows it, since the unit tests mock the database and the integration tests leave most parsing to the unit tests, so CI's `Coverage` job combines the two jobs' data and puts one table in the run summary. The scraper's extractors are tested in a real browser against saved Rightmove pages (`tests/fixtures/rightmove/`, `CHROMIUM_EXECUTABLE` for a browser other than Playwright's), and geocoding against a stand-in for postcodes.io served on localhost.
 - **E2E** runs Playwright against a sandbox URL — nightly, not per-PR.
 - **CI** (`.github/workflows/ci.yml`): every PR runs `Linting` (ruff), `Unit Tests`, `Integration Tests`. The lint config in `pyproject.toml` enforces critical pyflakes/syntax rules plus `T20` (no stray `print()`) — files still being migrated from `print()` to `logger` are grandfathered via `per-file-ignores`, which doubles as the migration backlog. Concurrency cancels superseded runs; `paths-ignore` skips docs/markdown changes.
 - **Deploy** (`.github/workflows/deploy-production.yml`): triggers on `push: main`, runs its **own** unit-test job as a gate, then SSHes to the IONOS VPS, backs up the database (`backup_database.sh`: a compressed `pg_dump` in `backups/`, the newest 10 kept; a failed backup stops the deploy), transfers the tree with rsync, runs Alembic migrations inside a container, rebuilds images, rolls the stack, and after a successful deploy prunes Docker's build cache to the most recently used 10 GB (each build leaves about 1 GB of layers; a failed prune never fails the deploy). Decoupled from CI — no fragile `workflow_run` chain. MinIO's API and console are published on loopback only, so the bucket, which allows downloads without a login, is never on a public address; the console is reached through an SSH tunnel (`ssh -L 9001:127.0.0.1:9001 root@<vps>`).
@@ -309,7 +310,7 @@ Tests:
 ```bash
 pip install -r requirements-test.txt
 pytest tests/unit/ -q                       # 1,993 unit tests, ~20s
-pytest tests/integration/ -q                # 369 integration tests; requires Postgres
+pytest tests/integration/ -q                # 412 integration tests; requires Postgres
 ```
 
 Common operational commands:

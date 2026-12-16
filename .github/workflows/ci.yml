@@ -67,20 +67,22 @@ jobs:
           pip install -r requirements-test.txt
 
       - name: Run unit tests
+        # The packages measured (scraper, workers, db, utils, api) are in
+        # pytest.ini; the coverage job combines this run's data with the
+        # integration run's.
+        env:
+          COVERAGE_FILE: .coverage.unit
         run: |
           echo "## Unit Tests"
-          pytest tests/unit/ -m unit -v \
-            --cov=scraper --cov=workers \
-            --cov-report=term-missing \
-            --cov-report=xml \
-            --tb=short
+          pytest tests/unit/ -m unit -v --tb=short
 
-      - name: Upload coverage
-        uses: codecov/codecov-action@v5
+      - name: Keep the coverage data
+        uses: actions/upload-artifact@v4
         with:
-          file: ./coverage.xml
-          flags: unit
-        continue-on-error: true
+          name: coverage-unit
+          path: .coverage.unit
+          include-hidden-files: true
+          retention-days: 7
 
 
   integration:
@@ -149,9 +151,60 @@ jobs:
           playwright install-deps chromium
 
       - name: Run integration tests
+        env:
+          COVERAGE_FILE: .coverage.integration
         run: |
           echo "## Integration Tests"
           pytest tests/integration/ -m integration -v --tb=short
+
+      - name: Keep the coverage data
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-integration
+          path: .coverage.integration
+          include-hidden-files: true
+          retention-days: 7
+
+
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    needs: [unit, integration]
+    # Each suite alone understates it: the unit tests mock the database,
+    # the integration tests leave the scraper's parsing to the unit tests.
+    # One figure counts a line covered by either.
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12.x'
+
+      - name: Install coverage
+        run: pip install "coverage[toml]>=7.4"
+
+      - name: Fetch both runs' data
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-*
+          merge-multiple: true
+
+      - name: Combine and report
+        run: |
+          coverage combine .coverage.unit .coverage.integration
+          coverage report --skip-empty
+          echo "## Coverage: unit and integration tests together" >> $GITHUB_STEP_SUMMARY
+          coverage report --skip-empty --format=markdown >> $GITHUB_STEP_SUMMARY
+          coverage xml
+
+      - name: Upload coverage
+        uses: codecov/codecov-action@v5
+        with:
+          file: ./coverage.xml
+          flags: combined
+        continue-on-error: true
 
 
   e2e:
@@ -227,7 +280,7 @@ jobs:
     name: Test Summary
     runs-on: ubuntu-22.04
     if: always()
-    needs: [lint, unit, integration, e2e]
+    needs: [lint, unit, integration, coverage, e2e]
 
     steps:
       - name: Summary
@@ -238,4 +291,5 @@ jobs:
           echo "- Lint: ${{ needs.lint.result }}" >> $GITHUB_STEP_SUMMARY
           echo "- Unit: ${{ needs.unit.result }}" >> $GITHUB_STEP_SUMMARY
           echo "- Integration: ${{ needs.integration.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Coverage (both suites): ${{ needs.coverage.result }}" >> $GITHUB_STEP_SUMMARY
           echo "- E2E (optional): ${{ needs.e2e.result }}" >> $GITHUB_STEP_SUMMARY
