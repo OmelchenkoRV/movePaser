@@ -12,6 +12,7 @@ Usage:
     python manage_sold_prices.py show LISTING_ID [--radius KM] [--tolerance 0.25] [--type D|S|T|F]
     python manage_sold_prices.py type LISTING_ID D|S|T|F|O|none
     python manage_sold_prices.py type --file FILE
+    python manage_sold_prices.py backtest [--area-factor 0.95] [--worst 10]
     python manage_sold_prices.py summary
 
 load         the yearly files, 2022 to this year unless years are named,
@@ -55,6 +56,18 @@ type         set the Land Registry type of a listing's house by hand, for
              a comma and the type, a letter or words ("T (End of
              Terrace)", "Link Detached"); a type that is none of these
              ("removed by agent", "Bungalow", "Park Home") is other.
+backtest     how far the valuation is from what houses really sold for
+             (Alembic 054): each house whose listing went sale agreed is
+             linked to its own Land Registry sale (same street and type,
+             near its pin, completed 2 weeks to 9 months later at 85% to
+             105% of its asking price, the only sale that fits), valued as
+             at the day its sale was agreed from earlier sales only, and
+             stored beside its price. Prints the median error, the bias,
+             the share within 10% and 20%, the asking prices' own error,
+             and the sold houses' certificate area over the floorplan
+             area valued; --area-factor values with the area converted
+             (a variant of its own), --worst lists the furthest out. Load
+             db/estimate_price.sql first.
 summary      the sales stored, by postcode district.
 
 The weekly scheduled task sold_prices_update (workers/sold_prices_update.py)
@@ -81,6 +94,7 @@ from typing import AsyncIterator, Dict, Iterable, List, Optional, Sequence, Tupl
 import asyncpg
 
 from db.config import DB_CONFIG
+from db.repositories.backtest import BacktestRepository
 from db.repositories.epc import EpcRepository, NotNow
 from db.repositories.sold_prices import Applied, SoldPriceRepository
 from manage_watchlist import UsageError
@@ -218,6 +232,7 @@ def epc_client():
 
 
 PROGRESS = 250          # postcodes or certificates between progress lines
+BACKTEST_PROGRESS = 50  # houses valued between progress lines
 GIVE_UP = 20            # requests failing in a row before stopping
 VALUE_MONTHS = 24       # FR-12.4: the sales that value a house
 
@@ -515,6 +530,52 @@ async def house_type(repo: SoldPriceRepository, listing_id: Optional[str], kind:
     return 0
 
 
+def _pct(value) -> str:
+    return "-" if value is None else f"{100 * float(value):+.1f}%"
+
+
+async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional[int] = None) -> int:
+    """Value each sold house as at the day its sale was agreed and compare
+    the estimate with the price it sold for."""
+    repo = BacktestRepository(db)
+    variant = "current" if area_factor == 1 else f"area {area_factor:g}"
+    try:
+        pairs = await repo.pairs()
+    except asyncpg.UndefinedFunctionError:
+        raise UsageError("The valuation functions are not loaded: "
+                         "sudo -u postgres psql -d \"$DB\" -f db/estimate_price.sql")
+    if limit:
+        pairs = pairs[:limit]
+    rows = []
+    for n, pair in enumerate(pairs, start=1):
+        value = await repo.value(pair["listing_id"], pair["agreed_on"], area_factor)
+        rows.append({**pair, **(value or {})})
+        if n % BACKTEST_PROGRESS == 0:
+            print(f"  {n:,} of {len(pairs):,} valued")
+    await repo.store(variant, area_factor, rows)
+    r = await repo.report(variant)
+    print(f"Backtest {variant}: {r['houses']:,} houses linked to their own sale, {r['valued']:,} valued from "
+          f"sold prices (the rest from asking prices or not at all, not counted)")
+    if r["valued"]:
+        print(f"  Estimate against the price it sold for: median error {100 * r['error']:.1f}%, "
+              f"bias {_pct(r['bias'])}, {100 * r['within_10']:.0f}% within 10%, "
+              f"{100 * r['within_20']:.0f}% within 20%")
+        print(f"  Asking price against the price it sold for: median error {100 * r['asking_error']:.1f}%, "
+              f"bias {_pct(r['asking_bias'])}")
+    if r["area_pairs"]:
+        print(f"  Certificate area over floorplan area: median {r['area_ratio']:.3f} of {r['area_pairs']:,} houses"
+              + (f"; try --area-factor {r['area_ratio']:.2f}" if variant == "current" else ""))
+    furthest = await repo.worst(variant, worst) if worst else []
+    if furthest:
+        print("  Furthest out:")
+        for w in furthest:
+            print(f"    {w['listing_id']}: estimate {_pounds(w['estimate'])}, sold {_pounds(w['sold_price'])} "
+                  f"({w['error_pct']:+}%) on {w['sold_on']:%Y-%m-%d}, asking {_pounds(w['asking_price'])}, "
+                  f"{w['area_m2']} m² valued, EPC {w['epc_m2'] or '-'} m²; {w['display_address'] or ''}")
+    print(ATTRIBUTION)
+    return 0
+
+
 async def summary(repo: SoldPriceRepository) -> int:
     rows = await repo.summary()
     if not rows:
@@ -560,6 +621,11 @@ def build_parser() -> argparse.ArgumentParser:
     ty.add_argument("listing_id", nargs="?")
     ty.add_argument("kind", nargs="?", metavar="D|S|T|F|O|none")
     ty.add_argument("--file", help="lines of a listing ID or URL, a comma and the type")
+    bt = sub.add_parser("backtest", help="the valuation's error against what houses really sold for")
+    bt.add_argument("--area-factor", type=float, default=1.0, metavar="0.95",
+                    help="value with the house's area × this, as a certificate measures it")
+    bt.add_argument("--worst", type=int, default=5, help="list this many furthest out (default 5)")
+    bt.add_argument("--limit", type=int, help="value only the first N houses")
     sub.add_parser("summary", help="the sales stored, by postcode district")
     return parser
 
@@ -580,6 +646,8 @@ async def run(args) -> int:
             return await hpi(repo, args.file, args.month)
         if args.command == "show":
             return await show(pool, args.listing_id, args.radius, args.tolerance, args.type)
+        if args.command == "backtest":
+            return await backtest(pool, args.area_factor, args.worst, args.limit)
         if args.command == "type":
             if not args.file and not args.listing_id:
                 raise UsageError("Name a listing and its type, or --file")

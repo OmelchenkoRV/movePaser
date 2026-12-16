@@ -11,6 +11,7 @@ from decimal import Decimal
 import pytest
 
 import manage_sold_prices as cli
+from db.repositories.backtest import BacktestRepository
 from db.repositories.sold_prices import SoldPriceRepository
 from tests.integration.test_estimate_price import KM, _plans, _street, fn  # noqa: F401  (fn is a fixture)
 from tests.integration.test_matching import IDS, _scraped, pool  # noqa: F401  (pool is a fixture)
@@ -304,3 +305,59 @@ async def test_a_type_set_on_the_house_by_hand_comes_before_the_listing_s(pool, 
     await cli.show(fn, me)
     assert f"{me}: marked other, so not valued from house sales; valued from 0 asking prices" \
         in capsys.readouterr().out
+
+
+async def _agreed(conn, listing_id, days_ago, price):
+    """A snapshot of the listing showing sale agreed, days ago, at its asking price."""
+    status = await conn.fetchval("SELECT id FROM statuses WHERE name = 'SOLD STC'") or await conn.fetchval(
+        "INSERT INTO statuses (name) VALUES ('SOLD STC') RETURNING id")
+    await conn.execute(
+        """INSERT INTO listing_snapshots (listing_id, status_id, price, latitude, longitude, created_at)
+           VALUES ($1, $2, $3, $4, $5, now() - make_interval(days => $6))""",
+        listing_id, status, price, LAT, LON, days_ago)
+
+
+async def test_a_value_as_at_a_past_day_counts_only_the_sales_before_it(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)                  # its four semis sold three months ago
+    found = await fn.fetchrow("SELECT basis, sold_comps FROM estimate_price($1, p_as_of => current_date - 60)", me)
+    assert tuple(found) == ("sold", 4)
+    found = await fn.fetchrow("SELECT basis, sold_comps FROM estimate_price($1, p_as_of => current_date - 120)", me)
+    assert tuple(found) == ("asking", 0)
+
+
+async def test_an_area_factor_values_the_house_in_the_certificates_measure(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)                  # 92.9 m² by its plan
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1, p_area_factor => 0.9)", me)
+    comps = await fn.fetch("SELECT * FROM sold_comps($1, p_area_factor => 0.9)", me)
+    assert float(found["area_m2"]) == 83.6 and found["sold_comps"] == 3          # 98 m² is no longer within 15%
+    assert [float(c["m2"]) for c in comps] == [90.0, 92.0, 95.0]
+    assert float(found["estimate"]) == round(float(_weighted(comps, "0.5")) * 92.903 * 0.9, -3)
+
+
+async def test_the_backtest_values_a_sold_house_as_at_its_sale_agreed(pool, fn, capsys):  # noqa: F811
+    me = await _semi(pool, fn)                  # on Itest Circuit Road; four semis on Itest Road sold 3 months ago
+    await _agreed(fn, me, 60, 420000)
+    await _sale(fn, 410000, 88, street="ITEST CIRCUIT RD", paon="12", km=0.1, months=1)   # its own sale
+    await _sale(fn, 300000, 88, street="ITEST CIRCUIT ROAD", paon="14", km=0.1, months=1)  # too far below asking
+    await _sale(fn, 415000, 88, street="OTHER ROAD", paon="16", km=0.1, months=1)          # another street
+    await _sale(fn, 412000, 88, kind="T", street="ITEST CIRCUIT ROAD", paon="18", km=0.1, months=1)   # a terrace
+
+    repo = BacktestRepository(fn)
+    pairs = await repo.pairs()
+    mine = [p for p in pairs if p["listing_id"] == me]
+    assert [(p["asking"], p["sold_price"], float(p["epc_m2"])) for p in mine] == [(420000, 410000, 88.0)]
+
+    assert await cli.backtest(fn, worst=1) == 0
+    out = capsys.readouterr().out
+    assert "houses linked to their own sale" in out and "Certificate area over floorplan area" in out
+    stored = await fn.fetchrow("SELECT * FROM valuation_backtest WHERE variant = 'current' AND listing_id = $1", me)
+    as_of = await fn.fetchrow("SELECT * FROM estimate_price($1, p_as_of => $2)", me, stored["agreed_on"])
+    assert (stored["basis"], stored["sold_comps"], stored["estimate"]) == ("sold", 4, as_of["estimate"])
+    assert float(stored["epc_m2"]) == 88.0 and stored["sold_price"] == 410000
+
+    # A variant is stored apart, and a second sale that fits leaves the house out: only certain pairs count.
+    await cli.backtest(fn, area_factor=0.95, worst=0)
+    assert "Backtest area 0.95:" in capsys.readouterr().out
+    assert await fn.fetchval("SELECT count(DISTINCT variant) FROM valuation_backtest WHERE listing_id = $1", me) == 2
+    await _sale(fn, 405000, 90, street="ITEST CIRCUIT ROAD", paon="20", km=0.1, months=1)
+    assert me not in {p["listing_id"] for p in await repo.pairs()}
