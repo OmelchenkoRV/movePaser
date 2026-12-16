@@ -12,8 +12,8 @@ Usage:
     python manage_sold_prices.py show LISTING_ID [--radius KM] [--tolerance 0.25] [--type D|S|T|F]
     python manage_sold_prices.py type LISTING_ID D|S|T|F|O|none
     python manage_sold_prices.py type --file FILE
-    python manage_sold_prices.py backtest [--area-factor 0.95] [--own-epc] [--no-typical-area] [--area-cap 1.2]
-                                          [--worst 10]
+    python manage_sold_prices.py backtest [--area-factor 0.95] [--own-epc] [--no-typical-area]
+                                          [--area-cap 1.3 | --no-area-cap] [--trend] [--worst 10]
     python manage_sold_prices.py summary
 
 load         the yearly files, 2022 to this year unless years are named,
@@ -71,12 +71,16 @@ backtest     how far the valuation is from what houses really sold for
              area is worth: live, a listing names no house to find its
              certificate by), --no-typical-area leaving a house with no
              area unvalued, as before the usual area of houses like it
-             near it valued it, --area-cap 1.2 valuing a listed area over
-             1.2 times the usual one at the cap, each a variant of its own,
-             reported by where its areas came from, against the model as
-             it is on the houses both valued, and for listed areas over
-             1.2 times the usual one (Alembic 055); --worst lists the
-             furthest out. Load db/estimate_price.sql first.
+             near it valued it, --no-area-cap valuing a listed area over
+             1.2 times the usual one as listed (--area-cap another
+             multiple), --trend carrying the House Price Index on to the
+             day at its last 6 months' pace, each a variant of its own,
+             reported by where its areas came from, by the quarter the
+             sales were agreed, against the model as it is on the houses
+             both valued, and for listed areas over 1.2 times the usual
+             one (Alembic 055); --worst lists the furthest out. The index
+             is read as published on the day valued. Load
+             db/estimate_price.sql first.
 summary      the sales stored, by postcode district.
 
 The weekly scheduled task sold_prices_update (workers/sold_prices_update.py)
@@ -103,7 +107,7 @@ from typing import AsyncIterator, Dict, Iterable, List, Optional, Sequence, Tupl
 import asyncpg
 
 from db.config import DB_CONFIG
-from db.repositories.backtest import LARGE, BacktestRepository
+from db.repositories.backtest import AREA_CAP, LARGE, BacktestRepository
 from db.repositories.epc import EpcRepository, NotNow
 from db.repositories.sold_prices import Applied, SoldPriceRepository
 from manage_watchlist import UsageError
@@ -552,18 +556,21 @@ def _pct(value) -> str:
     return "-" if value is None else f"{100 * float(value):+.1f}%"
 
 
-def _variant(area_factor: float, own_epc: bool, typical_area: bool, area_cap: Optional[float]) -> str:
+def _variant(area_factor: float, own_epc: bool, typical_area: bool, area_cap: Optional[float],
+             trend: bool = False) -> str:
+    cap = [] if area_cap == AREA_CAP else ["no cap"] if not area_cap else [f"cap {area_cap:g}"]
     parts = ([f"area {area_factor:g}"] if area_factor != 1 else []) + (["own epc"] if own_epc else []) \
-        + ([] if typical_area else ["no typical area"]) + ([f"cap {area_cap:g}"] if area_cap else [])
+        + ([] if typical_area else ["no typical area"]) + cap + (["trend"] if trend else [])
     return ", ".join(parts) or "current"
 
 
 async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional[int] = None,
-                   own_epc: bool = False, typical_area: bool = True, area_cap: Optional[float] = None) -> int:
+                   own_epc: bool = False, typical_area: bool = True, area_cap: Optional[float] = AREA_CAP,
+                   trend: bool = False) -> int:
     """Value each sold house as at the day its sale was agreed and compare
     the estimate with the price it sold for."""
     repo = BacktestRepository(db)
-    variant = _variant(area_factor, own_epc, typical_area, area_cap)
+    variant = _variant(area_factor, own_epc, typical_area, area_cap, trend)
     try:
         pairs = await repo.pairs()
     except asyncpg.UndefinedFunctionError:
@@ -574,7 +581,7 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
     rows = []
     for n, pair in enumerate(pairs, start=1):
         value = await repo.value(pair["listing_id"], pair["agreed_on"], area_factor,
-                                 pair["epc_m2"] if own_epc else None, typical_area, area_cap)
+                                 pair["epc_m2"] if own_epc else None, typical_area, area_cap, trend)
         rows.append({**pair, **(value or {})})
         if n % BACKTEST_PROGRESS == 0:
             print(f"  {n:,} of {len(pairs):,} valued")
@@ -596,6 +603,11 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
         print("  By where the area came from: " + ", ".join(
             f"{a['area_from']} {a['houses']:,} (error {100 * a['error']:.1f}%, bias {_pct(a['bias'])})"
             for a in by_area))
+    quarters = await repo.by_quarter(variant)
+    if len(quarters) > 1:
+        print("  By the quarter its sale was agreed: " + ", ".join(
+            f"{q['quarter']} {q['houses']:,} (error {100 * q['error']:.1f}%, bias {_pct(q['bias'])})"
+            for q in quarters))
     both = await repo.compare(variant) if variant != "current" else None
     if both:
         print(f"  On the {both['houses']:,} houses the model as it is valued too: median error "
@@ -668,8 +680,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="value at the house's own certificate's area (what a true area is worth)")
     bt.add_argument("--no-typical-area", dest="typical_area", action="store_false",
                     help="leave a house with no area unvalued, not valued at the usual one for houses like it")
-    bt.add_argument("--area-cap", type=float, metavar="1.2",
-                    help="value a listed area over this × the usual one for houses like it at the cap")
+    bt.add_argument("--area-cap", type=float, default=AREA_CAP, metavar="1.3",
+                    help=f"value a listed area over this × the usual one for houses like it at the cap "
+                         f"(default {AREA_CAP:g})")
+    bt.add_argument("--no-area-cap", dest="area_cap", action="store_const", const=None,
+                    help="value a listed area far above the usual one as listed")
+    bt.add_argument("--trend", action="store_true",
+                    help="carry the House Price Index on to the day valued at its last 6 months' pace")
     bt.add_argument("--worst", type=int, default=5, help="list this many furthest out (default 5)")
     bt.add_argument("--limit", type=int, help="value only the first N houses")
     sub.add_parser("summary", help="the sales stored, by postcode district")
@@ -694,7 +711,7 @@ async def run(args) -> int:
             return await show(pool, args.listing_id, args.radius, args.tolerance, args.type)
         if args.command == "backtest":
             return await backtest(pool, args.area_factor, args.worst, args.limit, args.own_epc, args.typical_area,
-                                  args.area_cap)
+                                  args.area_cap, args.trend)
         if args.command == "type":
             if not args.file and not args.listing_id:
                 raise UsageError("Name a listing and its type, or --file")
