@@ -41,14 +41,26 @@
 -- as a floorplan's area is not an EPC's (0.95: the EPC's is 5% smaller);
 -- an estimate from asking prices compares plans with plans, and is not
 -- converted.
+--
+-- p_area_m2 values the house at an area given in the certificates'
+-- measure instead of its own (its own EPC's, say; area_from given), as is.
+-- p_typical_area values a house whose listings give no area at the usual
+-- area of houses like it for sale near it (typical_area; area_from
+-- typical), its range from that area's quartiles, and returns the usual
+-- area (typical_m2) of any house, to show an area far from it.
 
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer);
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean);
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text);
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric);
+DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
+                                       numeric, boolean);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
                                    numeric);
+DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
+                                   numeric, numeric);
+DROP FUNCTION IF EXISTS typical_area(text, boolean, text, integer);
 DROP FUNCTION IF EXISTS land_registry_type(text);
 DROP FUNCTION IF EXISTS street_key(text);
 DROP FUNCTION IF EXISTS listing_sale_type(text, text);
@@ -225,6 +237,72 @@ FROM (SELECT coalesce(regexp_split_to_array(nullif(trim(regexp_replace(
 $$;
 
 
+-- The usual area of a house like the listing's: the median of the areas
+-- the plans (or, without plans, the agents) give the other houses for sale
+-- near it with as many bedrooms and of its Land Registry type
+-- (listing_sale_type; theirs by land_registry_type), each house once by
+-- its latest listing, within 1 km, else 2 km, else 3 km, wherever at
+-- least p_min are found; m2_low and m2_high their quartiles. No row for a
+-- house of no type or no bedrooms, or with fewer than p_min like it.
+-- estimate_price values a house whose listings give no area at it
+-- (p_typical_area), and shows how far a listed area is from it.
+CREATE FUNCTION typical_area(
+    p_listing_id text,
+    p_living     boolean DEFAULT true,   -- living areas (true) or total areas (false)
+    p_type       text    DEFAULT NULL,   -- D, S, T or F; NULL: listing_sale_type
+    p_min        integer DEFAULT 5
+) RETURNS TABLE (
+    m2        numeric,
+    m2_low    numeric,
+    m2_high   numeric,
+    listings  integer,
+    radius_km double precision
+) LANGUAGE sql STABLE AS $$
+WITH me AS (
+    SELECT s.latitude, s.longitude, s.dwelling_id, s.offer_type,
+           NULLIF(regexp_replace(s.bedrooms::text, '[^0-9]', '', 'g'), '')::int AS beds,
+           (SELECT t.kind FROM listing_sale_type(p_listing_id, p_type) t) AS kind
+    FROM properties_summary s
+    WHERE s.listing_id = p_listing_id
+), near AS (
+    SELECT DISTINCT ON (coalesce(p.dwelling_id::text, p.listing_id))
+           coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END,
+                    NULLIF(p.size, 0))::numeric / 10.764 AS m2,
+           6371 * 2 * asin(sqrt(
+               power(sin(radians(p.latitude - me.latitude) / 2), 2)
+               + cos(radians(me.latitude)) * cos(radians(p.latitude))
+               * power(sin(radians(p.longitude - me.longitude) / 2), 2))) AS km
+    FROM properties_summary p
+    CROSS JOIN me
+    LEFT JOIN v_plan_sizes ps ON ps.listing_id = p.listing_id
+    WHERE me.kind IN ('D', 'S', 'T', 'F')
+      AND p.listing_id <> p_listing_id
+      AND (me.dwelling_id IS NULL OR p.dwelling_id IS DISTINCT FROM me.dwelling_id)   -- not the same house
+      AND p.offer_type IS NOT DISTINCT FROM me.offer_type
+      AND NULLIF(regexp_replace(p.bedrooms::text, '[^0-9]', '', 'g'), '')::int = me.beds
+      AND land_registry_type(p.property_type::text) = me.kind
+      AND coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END, NULLIF(p.size, 0)) > 0
+      -- cheap box first, exact distance below
+      AND abs(p.latitude  - me.latitude)  < 3.0 / 111.0
+      AND abs(p.longitude - me.longitude) < 3.0 / (111.0 * cos(radians(me.latitude)))
+    ORDER BY coalesce(p.dwelling_id::text, p.listing_id), p.created_at DESC
+), tried AS (
+    SELECT st.km, count(n.m2)::int AS n,
+           percentile_cont(0.25) WITHIN GROUP (ORDER BY n.m2) AS q1,
+           percentile_cont(0.50) WITHIN GROUP (ORDER BY n.m2) AS q2,
+           percentile_cont(0.75) WITHIN GROUP (ORDER BY n.m2) AS q3
+    FROM (VALUES (1.0::float8), (2.0), (3.0)) st (km)
+    LEFT JOIN near n ON n.km <= st.km
+    GROUP BY st.km
+)
+SELECT round(q2::numeric, 1), round(q1::numeric, 1), round(q3::numeric, 1), n, km
+FROM tried
+WHERE n >= p_min
+ORDER BY km
+LIMIT 1;
+$$;
+
+
 -- The sales near a house (FR-12.4): category A, of its property type, from
 -- the last p_months, with a certificate's floor area within the tolerance
 -- of the house's area, nearest first. With no radius or tolerance passed it
@@ -245,6 +323,9 @@ $$;
 -- sale counts for in estimate_price: 1 / (1 + km), doubled on the
 -- house's own street or postcode, so a sale next door counts 1 or 2 and
 -- one 2 km off 0.33.
+--
+-- p_area_m2 searches by an area given in the certificates' measure
+-- instead of the house's (estimate_price passes the one it values).
 CREATE FUNCTION sold_comps(
     p_listing_id text,
     p_radius_km  double precision DEFAULT NULL,  -- NULL: 1 km, widened when too few
@@ -254,7 +335,8 @@ CREATE FUNCTION sold_comps(
     p_type       text             DEFAULT NULL,  -- D, S, T, F or O (other: none); NULL: listing_sale_type
     p_months     integer          DEFAULT 24,
     p_as_of      date             DEFAULT NULL,  -- value as at this day; NULL: today
-    p_area_factor numeric         DEFAULT 1      -- the house's area in the certificates' measure: area × this
+    p_area_factor numeric         DEFAULT 1,     -- the house's area in the certificates' measure: area × this
+    p_area_m2    numeric          DEFAULT NULL   -- an area to search by instead, in the certificates' measure
 ) RETURNS TABLE (
     transaction_id uuid,
     address        text,
@@ -275,8 +357,9 @@ CREATE FUNCTION sold_comps(
 ) LANGUAGE sql STABLE AS $$
 WITH me AS (
     SELECT s.latitude, s.longitude,
-           coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END,
-                    NULLIF(s.size, 0))::numeric / 10.764 * coalesce(p_area_factor, 1) AS m2,
+           coalesce(p_area_m2,
+                    coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END,
+                             NULLIF(s.size, 0))::numeric / 10.764 * coalesce(p_area_factor, 1)) AS m2,
            (SELECT t.kind FROM listing_sale_type(p_listing_id, p_type) t) AS kind,
            street_key(d.street) AS street,
            CASE WHEN upper(trim(d.postcode)) ~ '^[A-Z]{1,2}[0-9][A-Z0-9]? [0-9][A-Z]{2}$'
@@ -370,7 +453,9 @@ CREATE FUNCTION estimate_price(
     p_living     boolean          DEFAULT true,
     p_type       text             DEFAULT NULL,  -- D, S, T or F for the sales; NULL: the listing's
     p_as_of      date             DEFAULT NULL,  -- value as at this day, from sales before it; NULL: today
-    p_area_factor numeric         DEFAULT 1      -- the house's area in the certificates' measure (sold basis)
+    p_area_factor numeric         DEFAULT 1,     -- the house's area in the certificates' measure (sold basis)
+    p_area_m2    numeric          DEFAULT NULL,  -- value at this area instead, in the certificates' measure
+    p_typical_area boolean        DEFAULT false  -- no area listed: value at typical_area's
 ) RETURNS TABLE (
     listing_id          text,
     asking_price        bigint,
@@ -383,16 +468,17 @@ CREATE FUNCTION estimate_price(
     sold_comps          integer,   -- the sales found, at the search that found them
     asking_comps        integer,   -- the listings for sale found, likewise
     median_price_per_m2 numeric,   -- weighted by sold_comps' weight on basis sold
-    area_m2             numeric,   -- the area valued (× p_area_factor on basis sold)
-    area_from           text,      -- plan, or agent: the agent's size, the plans settling none
+    area_m2             numeric,   -- the area valued (× p_area_factor on basis sold, but a given one)
+    area_from           text,      -- plan; agent: the agent's size, the plans settling none; given; typical
     total_m2            numeric,   -- the size its plans give it, or NULL
     living_m2           numeric,   -- the living area its plans give it, or NULL
     sale_type           text,      -- the Land Registry type of the sales searched; NULL: none searched
     sale_type_from      text,      -- given, house (set by hand), listing, another listing or description
     radius_km           double precision,  -- the search that gave the basis's comparables
-    size_tol            double precision
+    size_tol            double precision,
+    typical_m2          numeric    -- typical_area's, with p_typical_area; NULL: not asked or none found
 ) LANGUAGE sql STABLE AS $$
-WITH me AS (
+WITH listed AS (
     SELECT s.price,
            ps.size_sqft / 10.764   AS total_m2,
            ps.living_sqft / 10.764 AS living_m2,
@@ -405,12 +491,26 @@ WITH me AS (
     LEFT JOIN LATERAL listing_sale_type(p_listing_id, p_type) t ON true
     LEFT JOIN v_plan_sizes ps ON ps.listing_id = s.listing_id
     WHERE s.listing_id = p_listing_id
+), typical AS (
+    SELECT ta.* FROM typical_area(p_listing_id, p_living, p_type) ta WHERE p_typical_area
+), me AS (                      -- the area valued: in plans' measure, and as the sales are searched
+    SELECT l.price, l.total_m2, l.living_m2, l.kind, l.kind_from, ty.m2 AS typical_m2,
+           CASE WHEN p_area_m2 IS NOT NULL THEN 'given'
+                WHEN l.m2 IS NOT NULL THEN l.area_from
+                WHEN ty.m2 IS NOT NULL THEN 'typical' END AS area_from,
+           coalesce(p_area_m2, l.m2, ty.m2) AS m2,
+           coalesce(p_area_m2, l.m2, ty.m2_low) AS m2_low,
+           coalesce(p_area_m2, l.m2, ty.m2_high) AS m2_high,
+           CASE WHEN p_area_m2 IS NOT NULL THEN 1 ELSE coalesce(p_area_factor, 1) END AS factor
+    FROM listed l
+    LEFT JOIN typical ty ON true
 ), sold_rows AS (               -- each sale's share of the weight, cheapest per m² first
     SELECT sc.*,
            sum(sc.weight) OVER (ORDER BY sc.price_per_m2, sc.transaction_id) AS cum,
            sum(sc.weight) OVER () AS total
-    FROM sold_comps(p_listing_id, p_radius_km, p_size_tol, p_min_comps, p_living, p_type, 24, p_as_of,
-                    p_area_factor) sc
+    FROM me
+    CROSS JOIN LATERAL sold_comps(p_listing_id, p_radius_km, p_size_tol, p_min_comps, p_living, p_type, 24, p_as_of,
+                                  1, me.m2 * me.factor) sc
 ), sold AS (                    -- weighted quartiles (FR-12.7)
     SELECT count(*)::int AS n,
            min(r.price_per_m2) FILTER (WHERE r.cum >= 0.25 * r.total) AS q1,
@@ -440,8 +540,10 @@ WITH me AS (
              CASE WHEN tried.n >= p_min_comps THEN tried.step ELSE -tried.step END
     LIMIT 1
 ), ok AS (
-    SELECT me.price, me.total_m2, me.living_m2, me.area_from, me.kind, me.kind_from,
-           me.m2 * CASE WHEN b.basis = 'sold' THEN coalesce(p_area_factor, 1) ELSE 1 END AS m2,
+    SELECT me.price, me.total_m2, me.living_m2, me.area_from, me.kind, me.kind_from, me.typical_m2,
+           me.m2 * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2,
+           me.m2_low * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2_low,
+           me.m2_high * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2_high,
            sold.n AS sold_n, asking.n AS asking_n,
            b.*
     FROM me CROSS JOIN sold CROSS JOIN asking
@@ -460,8 +562,8 @@ SELECT p_listing_id,
        ok.price,
        ok.basis,
        round((ok.q2 * ok.m2)::numeric, -3),
-       round((ok.q1 * ok.m2)::numeric, -3),
-       round((ok.q3 * ok.m2)::numeric, -3),
+       round((ok.q1 * ok.m2_low)::numeric, -3),
+       round((ok.q3 * ok.m2_high)::numeric, -3),
        round((100 * (ok.price / (ok.q2 * ok.m2) - 1))::numeric, 1),
        ok.n,
        ok.sold_n,
@@ -474,7 +576,8 @@ SELECT p_listing_id,
        ok.kind,
        ok.kind_from,
        ok.km,
-       ok.tol
+       ok.tol,
+       ok.typical_m2
 FROM ok;
 $$;
 

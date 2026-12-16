@@ -12,7 +12,7 @@ Usage:
     python manage_sold_prices.py show LISTING_ID [--radius KM] [--tolerance 0.25] [--type D|S|T|F]
     python manage_sold_prices.py type LISTING_ID D|S|T|F|O|none
     python manage_sold_prices.py type --file FILE
-    python manage_sold_prices.py backtest [--area-factor 0.95] [--worst 10]
+    python manage_sold_prices.py backtest [--area-factor 0.95] [--own-epc] [--typical-area] [--worst 10]
     python manage_sold_prices.py summary
 
 load         the yearly files, 2022 to this year unless years are named,
@@ -65,9 +65,14 @@ backtest     how far the valuation is from what houses really sold for
              stored beside its price. Prints the median error, the bias,
              the share within 10% and 20%, the asking prices' own error,
              and the sold houses' certificate area over the floorplan
-             area valued; --area-factor values with the area converted
-             (a variant of its own), --worst lists the furthest out. Load
-             db/estimate_price.sql first.
+             area valued; --area-factor values with the area converted,
+             --own-epc at the house's own certificate's area (what a true
+             area is worth: live, a listing names no house to find its
+             certificate by), --typical-area a house with no area at the
+             usual one for houses like it near it (Alembic 055), each a
+             variant of its own, reported by where its areas came from and
+             against the model as it is on the houses both valued; --worst
+             lists the furthest out. Load db/estimate_price.sql first.
 summary      the sales stored, by postcode district.
 
 The weekly scheduled task sold_prices_update (workers/sold_prices_update.py)
@@ -94,7 +99,7 @@ from typing import AsyncIterator, Dict, Iterable, List, Optional, Sequence, Tupl
 import asyncpg
 
 from db.config import DB_CONFIG
-from db.repositories.backtest import BacktestRepository
+from db.repositories.backtest import LARGE, BacktestRepository
 from db.repositories.epc import EpcRepository, NotNow
 from db.repositories.sold_prices import Applied, SoldPriceRepository
 from manage_watchlist import UsageError
@@ -534,11 +539,18 @@ def _pct(value) -> str:
     return "-" if value is None else f"{100 * float(value):+.1f}%"
 
 
-async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional[int] = None) -> int:
+def _variant(area_factor: float, own_epc: bool, typical_area: bool) -> str:
+    parts = ([f"area {area_factor:g}"] if area_factor != 1 else []) + (["own epc"] if own_epc else []) \
+        + (["typical area"] if typical_area else [])
+    return ", ".join(parts) or "current"
+
+
+async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional[int] = None,
+                   own_epc: bool = False, typical_area: bool = False) -> int:
     """Value each sold house as at the day its sale was agreed and compare
     the estimate with the price it sold for."""
     repo = BacktestRepository(db)
-    variant = "current" if area_factor == 1 else f"area {area_factor:g}"
+    variant = _variant(area_factor, own_epc, typical_area)
     try:
         pairs = await repo.pairs()
     except asyncpg.UndefinedFunctionError:
@@ -548,7 +560,8 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
         pairs = pairs[:limit]
     rows = []
     for n, pair in enumerate(pairs, start=1):
-        value = await repo.value(pair["listing_id"], pair["agreed_on"], area_factor)
+        value = await repo.value(pair["listing_id"], pair["agreed_on"], area_factor,
+                                 pair["epc_m2"] if own_epc else None, typical_area)
         rows.append({**pair, **(value or {})})
         if n % BACKTEST_PROGRESS == 0:
             print(f"  {n:,} of {len(pairs):,} valued")
@@ -565,13 +578,27 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
     if r["area_pairs"]:
         print(f"  Certificate area over floorplan area: median {r['area_ratio']:.3f} of {r['area_pairs']:,} houses"
               + (f"; try --area-factor {r['area_ratio']:.2f}" if variant == "current" else ""))
+    by_area = await repo.by_area(variant)
+    if by_area:
+        print("  By where the area came from: " + ", ".join(
+            f"{a['area_from']} {a['houses']:,} (error {100 * a['error']:.1f}%, bias {_pct(a['bias'])})"
+            for a in by_area))
+    both = await repo.compare(variant) if variant != "current" else None
+    if both:
+        print(f"  On the {both['houses']:,} houses the model as it is valued too: median error "
+              f"{100 * both['error']:.1f}% (as it is {100 * both['base_error']:.1f}%), bias {_pct(both['bias'])} "
+              f"(as it is {_pct(both['base_bias'])})")
+    for g in await repo.large(variant):
+        print(f"  Listed area {'over' if g['large'] else 'up to'} {LARGE:g}× the usual for houses like it: "
+              f"{g['houses']:,} houses, error {100 * g['error']:.1f}%, bias {_pct(g['bias'])}")
     furthest = await repo.worst(variant, worst) if worst else []
     if furthest:
         print("  Furthest out:")
         for w in furthest:
             print(f"    {w['listing_id']}: estimate {_pounds(w['estimate'])}, sold {_pounds(w['sold_price'])} "
                   f"({w['error_pct']:+}%) on {w['sold_on']:%Y-%m-%d}, asking {_pounds(w['asking_price'])}, "
-                  f"{w['area_m2']} m² valued, EPC {w['epc_m2'] or '-'} m²; {w['display_address'] or ''}")
+                  f"{w['area_m2']} m² valued ({w['area_from']}), EPC {w['epc_m2'] or '-'} m²"
+                  + (f", usual {w['typical_m2']} m²" if w["typical_m2"] else "") + f"; {w['display_address'] or ''}")
     print(ATTRIBUTION)
     return 0
 
@@ -624,6 +651,10 @@ def build_parser() -> argparse.ArgumentParser:
     bt = sub.add_parser("backtest", help="the valuation's error against what houses really sold for")
     bt.add_argument("--area-factor", type=float, default=1.0, metavar="0.95",
                     help="value with the house's area × this, as a certificate measures it")
+    bt.add_argument("--own-epc", action="store_true",
+                    help="value at the house's own certificate's area (what a true area is worth)")
+    bt.add_argument("--typical-area", action="store_true",
+                    help="value a house with no area at the usual one for houses like it near it")
     bt.add_argument("--worst", type=int, default=5, help="list this many furthest out (default 5)")
     bt.add_argument("--limit", type=int, help="value only the first N houses")
     sub.add_parser("summary", help="the sales stored, by postcode district")
@@ -647,7 +678,7 @@ async def run(args) -> int:
         if args.command == "show":
             return await show(pool, args.listing_id, args.radius, args.tolerance, args.type)
         if args.command == "backtest":
-            return await backtest(pool, args.area_factor, args.worst, args.limit)
+            return await backtest(pool, args.area_factor, args.worst, args.limit, args.own_epc, args.typical_area)
         if args.command == "type":
             if not args.file and not args.listing_id:
                 raise UsageError("Name a listing and its type, or --file")

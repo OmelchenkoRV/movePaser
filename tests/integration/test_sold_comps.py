@@ -355,9 +355,101 @@ async def test_the_backtest_values_a_sold_house_as_at_its_sale_agreed(pool, fn, 
     assert (stored["basis"], stored["sold_comps"], stored["estimate"]) == ("sold", 4, as_of["estimate"])
     assert float(stored["epc_m2"]) == 88.0 and stored["sold_price"] == 410000
 
-    # A variant is stored apart, and a second sale that fits leaves the house out: only certain pairs count.
+    # A variant is stored apart, and compared with the model as it is on the houses both valued.
     await cli.backtest(fn, area_factor=0.95, worst=0)
-    assert "Backtest area 0.95:" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Backtest area 0.95:" in out and "On the 1 houses the model as it is valued too" in out
     assert await fn.fetchval("SELECT count(DISTINCT variant) FROM valuation_backtest WHERE listing_id = $1", me) == 2
+
+    # Valued at its own certificate's area, as given: no factor converts it.
+    await cli.backtest(fn, area_factor=0.95, own_epc=True, worst=1)
+    out = capsys.readouterr().out
+    assert "Backtest area 0.95, own epc:" in out and "88.0 m² valued (given)" in out and "given 1 (error" in out
+    stored = await fn.fetchrow("SELECT * FROM valuation_backtest WHERE variant = 'area 0.95, own epc'")
+    assert (float(stored["area_m2"]), stored["area_from"], stored["area_factor"]) == (88.0, "given", 1)
+
+    # A second sale that fits leaves the house out: only certain pairs count.
     await _sale(fn, 405000, 90, street="ITEST CIRCUIT ROAD", paon="20", km=0.1, months=1)
     assert me not in {p["listing_id"] for p in await repo.pairs()}
+
+
+async def _like(pool, n, beds, sqft, km):  # noqa: F811
+    """Another house for sale km north of the house, of this many bedrooms
+    and area by its plan: terraced, as _scraped types it."""
+    await _scraped(pool, IDS[n], "ITEST-M-DAVIS", building=f"Itest Like Road {n}", bedrooms=beds,
+                   lat=LAT + km * KM, price=400000)
+    await _plans(pool, IDS[n], sqft)
+
+
+async def _unmeasured(pool, fn):  # noqa: F811
+    """A three bedroom semi-detached house whose listing gives no area, five
+    like it for sale within 2 km (900 to 1,300 sq ft by their plans: the
+    fifth 1.5 km off), three not like it (four bedrooms, terraced, 4 km
+    off), and four semi-detached sales of 98 to 108 m² near it."""
+    me = IDS[0]
+    await _scraped(pool, me, "ITEST-M-ROMANS", building="Itest Circuit Road", price=420000)
+    for n, (sqft, km) in enumerate([(900, 0.2), (1000, 0.4), (1100, 0.6), (1200, 0.8), (1300, 1.5)], start=1):
+        await _like(pool, n, "3", sqft, km)
+    await _like(pool, 6, "4", 2000, 0.3)
+    await _like(pool, 7, "3", 500, 0.3)        # terraced
+    await _like(pool, 8, "3", 3000, 4.0)
+    for listing in [me, *IDS[1:7], IDS[8]]:    # typed once every listing is in, as _type locks the type
+        await _type(fn, listing, "Semi-detached house")
+    for n, (price, m2) in enumerate([(392000, 98), (400000, 100), (416000, 104), (432000, 108)], start=1):
+        await _sale(fn, price, m2, paon=str(n), km=0.2 * n)
+    return me
+
+
+async def test_the_usual_area_of_a_house_like_it(pool, fn):  # noqa: F811
+    me = await _unmeasured(pool, fn)
+    found = await fn.fetchrow("SELECT * FROM typical_area($1)", me)
+    assert (float(found["m2"]), float(found["m2_low"]), float(found["m2_high"])) == (102.2, 92.9, 111.5)
+    assert (found["listings"], found["radius_km"]) == (5, 2.0)            # four within 1 km are too few
+    assert await fn.fetchval("SELECT count(*) FROM typical_area($1, p_min => 6)", me) == 0
+    assert await fn.fetchval("SELECT count(*) FROM typical_area($1, p_type => 'D')", me) == 0
+
+
+async def test_a_house_without_an_area_is_valued_at_the_usual_one_when_asked(pool, fn):  # noqa: F811
+    me = await _unmeasured(pool, fn)
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (found["estimate"], found["area_from"], found["typical_m2"]) == (None, None, None)
+
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1, p_typical_area => true)", me)
+    comps = await fn.fetch("SELECT * FROM sold_comps($1, p_area_m2 => 102.19)", me)
+    assert (found["basis"], found["sold_comps"], found["area_from"], float(found["area_m2"])) == \
+        ("sold", 4, "typical", 102.2)
+    assert float(found["typical_m2"]) == 102.2
+    assert float(found["estimate"]) == round(float(_weighted(comps, "0.5")) * 1100 / 10.764, -3)
+    assert float(found["estimate_low"]) == round(float(_weighted(comps, "0.25")) * 1000 / 10.764, -3)  # its quartiles
+    assert float(found["estimate_high"]) == round(float(_weighted(comps, "0.75")) * 1200 / 10.764, -3)
+
+
+async def test_an_area_given_is_valued_as_it_is(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)                  # 92.9 m² by its plan; sales of 90 to 98 m²
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1, p_area_factor => 0.5, p_area_m2 => 80)", me)
+    assert (found["area_from"], float(found["area_m2"]), found["sold_comps"]) == ("given", 80.0, 4)  # widened
+    assert float(found["living_m2"]) == 92.9
+    assert [float(c["m2"]) for c in await fn.fetch("SELECT * FROM sold_comps($1, 1.0, 0.15, p_area_m2 => 80)", me)] \
+        == [90.0, 92.0]
+
+
+async def test_the_backtest_values_houses_without_an_area_at_the_usual_one(pool, fn, capsys):  # noqa: F811
+    me = await _unmeasured(pool, fn)
+    await _agreed(fn, me, 60, 420000)
+    await _sale(fn, 410000, 100, street="ITEST CIRCUIT ROAD", paon="12", km=0.1, months=1)   # its own sale
+
+    assert await cli.backtest(fn, worst=0) == 0
+    assert "0 valued from sold prices" in capsys.readouterr().out
+    assert await cli.backtest(fn, typical_area=True, worst=1) == 0
+    out = capsys.readouterr().out
+    assert "Backtest typical area: 1 houses linked to their own sale, 1 valued" in out
+    assert "typical 1 (error" in out and "valued (typical), EPC 100 m², usual 102.2 m²" in out
+    stored = await fn.fetchrow("SELECT * FROM valuation_backtest WHERE variant = 'typical area'")
+    assert (stored["area_from"], float(stored["typical_m2"])) == ("typical", 102.2)
+
+    # A listed area well above the usual one is reported apart.
+    await _plans(pool, me, 1400)                # 130.1 m²: over 1.2 × 102.2
+    for n, m2 in enumerate([125, 130, 135], start=5):
+        await _sale(fn, 520000, m2, paon=str(n), km=0.1 * n)
+    await cli.backtest(fn, typical_area=True, worst=0)
+    assert "Listed area over 1.2× the usual for houses like it: 1 houses" in capsys.readouterr().out

@@ -10,11 +10,17 @@ far estimate_price's values are from what houses really sold for.
   A house with two such sales, or a sale two houses could be, is left out:
   only certain pairs count.
 - value: the house's estimate as at the day its sale was agreed, from
-  sales before that day only (estimate_price's p_as_of).
+  sales before that day only (estimate_price's p_as_of); a variant may
+  convert its area (p_area_factor), value it at its own certificate's
+  (p_area_m2: how much a house's true area is worth, as a listing names
+  no house to find its certificate by), or value a house without an area
+  at the usual one for houses like it (p_typical_area).
 - store and report: a variant's rows, replacing its last run's, and their
   error against the prices the houses sold for, beside the asking prices'
-  own error, and the sold houses' certificate area over the floorplan area
-  the model used.
+  own error, the sold houses' certificate area over the floorplan area
+  the model used, the error by where the area came from, against the
+  model as it is on the houses both valued, and for listed areas well
+  above the usual one.
 
 Needs db/estimate_price.sql's functions. db is a pool or a connection.
 """
@@ -25,6 +31,7 @@ PAIR_KM = 0.6
 COMPLETES_AFTER = 14        # days: a sale completes weeks after it is agreed
 COMPLETES_WITHIN = 270      # days
 PRICE_FROM, PRICE_TO = 0.85, 1.05
+LARGE = 1.2                 # a listed area this far above the usual one is reported apart
 
 PAIRS_SQL = f"""
 WITH agreed AS (            -- each house's first sale agreed, by any of its listings
@@ -76,8 +83,9 @@ ORDER BY agreed_on, dwelling_id
 """
 
 VALUE_SQL = """
-SELECT basis, estimate, estimate_low, estimate_high, sold_comps, area_m2, area_from
-FROM estimate_price($1, p_as_of => $2::date, p_area_factor => $3::numeric)
+SELECT basis, estimate, estimate_low, estimate_high, sold_comps, area_m2, area_from, typical_m2
+FROM estimate_price($1, p_as_of => $2::date, p_area_factor => $3::numeric, p_area_m2 => $4::numeric,
+                    p_typical_area => $5::boolean)
 """
 
 REPORT_SQL = """
@@ -100,9 +108,41 @@ SELECT count(*) AS houses,
 FROM r
 """
 
+ERR = "estimate / sold_price - 1"
+SOLD = "basis = 'sold' AND estimate IS NOT NULL"
+
+BY_AREA_SQL = f"""
+SELECT area_from, count(*) AS houses,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY abs({ERR})) AS error,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY {ERR}) AS bias
+FROM valuation_backtest WHERE variant = $1 AND {SOLD}
+GROUP BY area_from ORDER BY count(*) DESC
+"""
+
+COMPARE_SQL = f"""
+WITH a AS (SELECT dwelling_id, {ERR} AS err FROM valuation_backtest WHERE variant = $1 AND {SOLD}),
+     b AS (SELECT dwelling_id, {ERR} AS err FROM valuation_backtest WHERE variant = $2 AND {SOLD})
+SELECT count(*) AS houses,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY abs(a.err)) AS error,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY a.err) AS bias,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY abs(b.err)) AS base_error,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY b.err) AS base_bias
+FROM a JOIN b USING (dwelling_id)
+"""
+
+LARGE_SQL = f"""
+SELECT area_m2 / area_factor > {LARGE} * typical_m2 AS large, count(*) AS houses,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY abs({ERR})) AS error,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY {ERR}) AS bias
+FROM valuation_backtest
+WHERE variant = $1 AND {SOLD} AND area_from IN ('plan', 'agent') AND typical_m2 IS NOT NULL
+GROUP BY 1 ORDER BY 1 DESC
+"""
+
 WORST_SQL = """
 SELECT b.listing_id, s.display_address, b.asking_price, b.sold_price, b.sold_on, b.estimate,
-       round(100 * (b.estimate / b.sold_price - 1), 1) AS error_pct, b.area_m2, b.epc_m2
+       round(100 * (b.estimate / b.sold_price - 1), 1) AS error_pct, b.area_m2, b.area_from, b.epc_m2,
+       b.typical_m2
 FROM valuation_backtest b
 LEFT JOIN properties_summary s ON s.listing_id = b.listing_id
 WHERE b.variant = $1 AND b.basis = 'sold' AND b.estimate IS NOT NULL
@@ -118,8 +158,9 @@ class BacktestRepository:
     async def pairs(self) -> List[Dict]:
         return [dict(r) for r in await self.db.fetch(PAIRS_SQL)]
 
-    async def value(self, listing_id: str, as_of: date, area_factor: float = 1.0) -> Optional[Dict]:
-        row = await self.db.fetchrow(VALUE_SQL, listing_id, as_of, area_factor)
+    async def value(self, listing_id: str, as_of: date, area_factor: float = 1.0, area_m2: Optional[float] = None,
+                    typical_area: bool = False) -> Optional[Dict]:
+        row = await self.db.fetchrow(VALUE_SQL, listing_id, as_of, area_factor, area_m2, typical_area)
         return dict(row) if row else None
 
     async def store(self, variant: str, area_factor: float, rows: Sequence[Dict]) -> int:
@@ -129,16 +170,29 @@ class BacktestRepository:
                 """INSERT INTO valuation_backtest
                        (variant, dwelling_id, listing_id, transaction_id, agreed_on, asking_price, sold_price,
                         sold_on, basis, estimate, estimate_low, estimate_high, sold_comps, area_m2, area_from,
-                        area_factor, epc_m2)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)""",
+                        area_factor, epc_m2, typical_m2)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)""",
                 [(variant, r["dwelling_id"], r["listing_id"], r["transaction_id"], r["agreed_on"], r["asking"],
                   r["sold_price"], r["sold_on"], r.get("basis"), r.get("estimate"), r.get("estimate_low"),
-                  r.get("estimate_high"), r.get("sold_comps"), r.get("area_m2"), r.get("area_from"), area_factor,
-                  r["epc_m2"]) for r in rows])
+                  r.get("estimate_high"), r.get("sold_comps"), r.get("area_m2"), r.get("area_from"),
+                  1 if r.get("area_from") == "given" else area_factor, r["epc_m2"], r.get("typical_m2"))
+                 for r in rows])
         return len(rows)
 
     async def report(self, variant: str) -> Dict:
         return dict(await self.db.fetchrow(REPORT_SQL, variant))
+
+    async def by_area(self, variant: str) -> List[Dict]:
+        return [dict(r) for r in await self.db.fetch(BY_AREA_SQL, variant)]
+
+    async def compare(self, variant: str, base: str = "current") -> Optional[Dict]:
+        """The variant's error and the base's on the houses both valued
+        from sold prices; None when they share none."""
+        row = dict(await self.db.fetchrow(COMPARE_SQL, variant, base))
+        return row if row["houses"] else None
+
+    async def large(self, variant: str) -> List[Dict]:
+        return [dict(r) for r in await self.db.fetch(LARGE_SQL, variant)]
 
     async def worst(self, variant: str, limit: int) -> List[Dict]:
         return [dict(r) for r in await self.db.fetch(WORST_SQL, variant, limit)]
