@@ -78,6 +78,20 @@ DROP FUNCTION IF EXISTS type_from_description(text);
 DROP FUNCTION IF EXISTS neighbour_comps(text, double precision, double precision);
 DROP FUNCTION IF EXISTS neighbour_comps(text, double precision, double precision, boolean);
 
+-- apply_place_transition (db/migrate_place_transitions.sql) returns at
+-- most one row, but a PL/pgSQL function is estimated at 1,000: the two in
+-- properties_summary made the planner expect a million rows a house, so
+-- every valuation cost millions and was compiled by JIT, about 3.7 s a
+-- query. Loaded as postgres, this sets its estimate to the one row.
+DO $$
+DECLARE f regprocedure;
+BEGIN
+    FOR f IN SELECT oid::regprocedure FROM pg_proc WHERE proname = 'apply_place_transition' AND prorows > 1 LOOP
+        EXECUTE format('ALTER FUNCTION %s ROWS 1', f);
+    END LOOP;
+END $$;
+
+
 CREATE FUNCTION neighbour_comps(
     p_listing_id text,
     p_radius_km  double precision DEFAULT 1.0,   -- search radius
@@ -251,7 +265,10 @@ $$;
 -- the plans (or, without plans, the agents) give the other houses for sale
 -- near it with as many bedrooms and of its Land Registry type
 -- (listing_sale_type; theirs by land_registry_type), each house once by
--- its latest listing, within 1 km, else 2 km, else 3 km, wherever at
+-- the listing properties_summary shows for it (v_dwelling_latest, read
+-- directly: through properties_summary's place lookups and ordering the
+-- planner scanned every snapshot against every house, about 2 s a call),
+-- within 1 km, else 2 km, else 3 km, wherever at
 -- least p_min are found; m2_low and m2_high their quartiles. No row for a
 -- house of no type or no bedrooms, or with fewer than p_min like it.
 -- estimate_price values a house whose listings give no area at it, and
@@ -274,28 +291,29 @@ WITH me AS (
            (SELECT t.kind FROM listing_sale_type(p_listing_id, p_type) t) AS kind
     FROM properties_summary s
     WHERE s.listing_id = p_listing_id
-), near AS (
-    SELECT DISTINCT ON (coalesce(p.dwelling_id::text, p.listing_id))
-           coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END,
+), near AS (                     -- one row a house: v_dwelling_latest's listing
+    SELECT coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END,
                     NULLIF(p.size, 0))::numeric / 10.764 AS m2,
            6371 * 2 * asin(sqrt(
                power(sin(radians(p.latitude - me.latitude) / 2), 2)
                + cos(radians(me.latitude)) * cos(radians(p.latitude))
                * power(sin(radians(p.longitude - me.longitude) / 2), 2))) AS km
-    FROM properties_summary p
+    FROM v_dwelling_latest dl
+    JOIN listing_snapshots p ON p.id = dl.listing_snapshot_id
     CROSS JOIN me
+    LEFT JOIN property_types pt ON pt.id = p.property_type_id
+    LEFT JOIN offer_types ot ON ot.id = p.offer_type_id
     LEFT JOIN v_plan_sizes ps ON ps.listing_id = p.listing_id
     WHERE me.kind IN ('D', 'S', 'T', 'F')
       AND p.listing_id <> p_listing_id
-      AND (me.dwelling_id IS NULL OR p.dwelling_id IS DISTINCT FROM me.dwelling_id)   -- not the same house
-      AND p.offer_type IS NOT DISTINCT FROM me.offer_type
+      AND (me.dwelling_id IS NULL OR dl.dwelling_id IS DISTINCT FROM me.dwelling_id)   -- not the same house
+      AND ot.name::text IS NOT DISTINCT FROM me.offer_type::text
       AND NULLIF(regexp_replace(p.bedrooms::text, '[^0-9]', '', 'g'), '')::int = me.beds
-      AND land_registry_type(p.property_type::text) = me.kind
+      AND land_registry_type(pt.name::text) = me.kind
       AND coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END, NULLIF(p.size, 0)) > 0
       -- cheap box first, exact distance below
       AND abs(p.latitude  - me.latitude)  < 3.0 / 111.0
       AND abs(p.longitude - me.longitude) < 3.0 / (111.0 * cos(radians(me.latitude)))
-    ORDER BY coalesce(p.dwelling_id::text, p.listing_id), p.created_at DESC
 ), tried AS (
     SELECT st.km, count(n.m2)::int AS n,
            percentile_cont(0.25) WITHIN GROUP (ORDER BY n.m2) AS q1,

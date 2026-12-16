@@ -106,7 +106,7 @@ BEGIN
     FROM resolved r
     JOIN places p ON p.id = r.place_id;
 END;
-$$ LANGUAGE plpgsql STABLE;
+$$ LANGUAGE plpgsql STABLE ROWS 1;    -- one row: the planner's default of 1,000 a call misled every plan of properties_summary
 
 -- Step 5: Create audit view
 CREATE OR REPLACE VIEW place_transitions_audit AS
