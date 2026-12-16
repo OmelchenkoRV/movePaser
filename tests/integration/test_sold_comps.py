@@ -253,7 +253,7 @@ async def test_an_estimate_from_sales_is_calibrated_by_the_stored_factor(pool, f
     assert (asking["basis"], float(asking["calibration"])) == ("asking", 1)
 
 
-async def test_the_backtest_measures_and_stores_the_calibration(pool, fn, capsys):  # noqa: F811
+async def test_the_backtest_measures_and_stores_the_calibration(pool, fn, capsys, monkeypatch):  # noqa: F811
     me = await _semi(pool, fn)                  # on Itest Circuit Road; four semis on Itest Road sold 3 months ago
     await _agreed(fn, me, 60, 420000)
     await _sale(fn, 410000, 88, street="ITEST CIRCUIT RD", paon="12", km=0.1, months=1)
@@ -265,10 +265,37 @@ async def test_the_backtest_measures_and_stores_the_calibration(pool, fn, capsys
     factor = round(410000 / float(stored["estimate"]), 3)
     assert f"Calibration: × {factor:.3f}, the median of what they sold for over their estimates" in out
     assert "median error 0.0%" in out                       # one house: calibrated to its price
-    assert f"Stored valuation.calibration = {factor}" in out
+    assert "Not stored: 1 houses valued from sales, under 30; the stored calibration stays" in out
+    assert await fn.fetchval("SELECT count(*) FROM app_settings WHERE key = 'valuation.calibration'") == 0
+
+    monkeypatch.setattr(cli, "CALIBRATION_MIN_HOUSES", 1)
+    await cli.backtest(fn, worst=0, calibrate=True)
+    assert f"Stored valuation.calibration = {factor}" in capsys.readouterr().out
     assert await fn.fetchval("SELECT value::text FROM app_settings WHERE key = 'valuation.calibration'") == str(factor)
     assert float(stored["estimate"]) == float((await fn.fetchrow(  # stored uncalibrated
         "SELECT estimate FROM estimate_price($1, p_as_of => $2, p_calibration => 1)", me, stored["agreed_on"]))[0])
+
+
+async def test_an_estimate_moves_toward_the_sales_next_to_the_house_when_asked(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)                  # sales 0.2 to 0.8 km off on Itest Road
+    await _sale(fn, 330000, 94, street="ITEST CIRCUIT ROAD", paon="30", km=0.9)   # on its own street, cheaper
+    comps = await fn.fetch("SELECT * FROM sold_comps($1)", me)
+    plain = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (plain["local_comps"], float(plain["estate_factor"])) == (None, 1)
+
+    near = [c for c in comps if c["same_as"] or float(c["distance_km"]) <= 0.3]
+    assert sorted(c["address"] for c in near) == ["1 ITEST ROAD", "30 ITEST CIRCUIT ROAD"]
+    factor = (float(_weighted(near, "0.5")) / float(_weighted(comps, "0.5"))) ** (2 / 5)   # two: 2 / (2 + 3)
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1, p_estate => true)", me)
+    assert (found["local_comps"], float(found["estate_factor"])) == (2, round(factor, 3))
+    assert float(found["estimate"]) == round(float(_weighted(comps, "0.5")) * float(found["area_m2"]) * factor, -3)
+    assert factor < 1 and found["estimate"] < plain["estimate"]
+
+    # Only the sales on its street within 0.1 km; and more of them would move it further.
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1, p_estate => true, p_estate_km => 0.1)", me)
+    assert found["local_comps"] == 1
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1, p_estate => true, p_estate_k => 1)", me)
+    assert float(found["estate_factor"]) == round(factor ** (5 / 2 * 2 / 3), 3)
 
 
 @pytest.mark.parametrize("street, key", [
@@ -421,11 +448,14 @@ async def test_the_backtest_values_a_sold_house_as_at_its_sale_agreed(pool, fn, 
     assert (stored["basis"], stored["sold_comps"], stored["estimate"]) == ("sold", 4, as_of["estimate"])
     assert float(stored["epc_m2"]) == 88.0 and stored["sold_price"] == 410000
 
+    await cli.backtest(fn, estate=True, estate_km=0.5, worst=0)
+    assert "Backtest estate 0.5 km:" in capsys.readouterr().out
+
     # A variant is stored apart, and compared with the model as it is on the houses both valued.
     await cli.backtest(fn, area_factor=0.95, worst=0)
     out = capsys.readouterr().out
     assert "Backtest area 0.95:" in out and "On the 1 houses the model as it is valued too" in out
-    assert await fn.fetchval("SELECT count(DISTINCT variant) FROM valuation_backtest WHERE listing_id = $1", me) == 2
+    assert await fn.fetchval("SELECT count(DISTINCT variant) FROM valuation_backtest WHERE listing_id = $1", me) == 3
 
     # Valued at its own certificate's area, as given: no factor converts it.
     await cli.backtest(fn, area_factor=0.95, own_epc=True, worst=1)

@@ -17,7 +17,8 @@ far estimate_price's values are from what houses really sold for.
   unvalued rather than value it at the usual one for houses like it
   (p_typical_area false), value a listed area far above the usual one as
   listed or capped elsewhere (p_area_cap), or carry the House Price Index
-  on to the day at its recent pace (p_trend). The index is read as
+  on to the day at its recent pace (p_trend), or move it toward the level
+  of the sales next to the house (p_estate). The index is read as
   published by that day: its months to 2 months before. Estimates are
   stored uncalibrated (p_calibration 1).
 - calibration (FR-12.12): the median of what the houses sold for over
@@ -45,6 +46,8 @@ PRICE_FROM, PRICE_TO = 0.85, 1.05
 LARGE = 1.2                 # a listed area this far above the usual one is reported apart
 AREA_CAP = 1.2              # estimate_price's p_area_cap default
 CALIBRATION = 1.0           # valuation.calibration with none stored: none
+CALIBRATION_MIN_HOUSES = 30  # fewer valued from sales: the calibration is not stored
+ESTATE_KM, ESTATE_K = 0.3, 3  # estimate_price's p_estate_km and p_estate_k defaults
 
 PAIRS_SQL = f"""
 WITH agreed AS (            -- each house's first sale agreed, by any of its listings
@@ -99,7 +102,8 @@ VALUE_SQL = """
 SELECT basis, estimate, estimate_low, estimate_high, sold_comps, area_m2, area_from, typical_m2
 FROM estimate_price($1, p_as_of => $2::date, p_area_factor => $3::numeric, p_area_m2 => $4::numeric,
                     p_typical_area => $5::boolean, p_area_cap => $6::numeric, p_trend => $7::boolean,
-                    p_calibration => 1)
+                    p_calibration => 1, p_estate => $8::boolean, p_estate_km => $9::float8,
+                    p_estate_k => $10::numeric)
 """
 
 REPORT_SQL = """
@@ -210,8 +214,10 @@ class BacktestRepository:
 
     async def value(self, listing_id: str, as_of: date, area_factor: float = 1.0, area_m2: Optional[float] = None,
                     typical_area: bool = True, area_cap: Optional[float] = AREA_CAP,
-                    trend: bool = False) -> Optional[Dict]:
-        row = await self.db.fetchrow(VALUE_SQL, listing_id, as_of, area_factor, area_m2, typical_area, area_cap, trend)
+                    trend: bool = False, estate: bool = False, estate_km: float = ESTATE_KM,
+                    estate_k: float = ESTATE_K) -> Optional[Dict]:
+        row = await self.db.fetchrow(VALUE_SQL, listing_id, as_of, area_factor, area_m2, typical_area, area_cap, trend,
+                                     estate, estate_km, estate_k)
         return dict(row) if row else None
 
     async def store(self, variant: str, area_factor: float, rows: Sequence[Dict]) -> int:

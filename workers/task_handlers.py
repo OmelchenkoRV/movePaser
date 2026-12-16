@@ -877,13 +877,14 @@ async def sold_prices_update_handler(
     """
     Run the weekly sold-prices update (workers/sold_prices_update.py,
     FR-12.8): the month's Price Paid file, the new sales' coordinates and
-    floor areas, and the latest House Price Index.
+    floor areas, the latest House Price Index, and the valuation's
+    calibration from the backtest (FR-12.12).
 
     The schedule row 'sold_prices_update_weekly' (Alembic 052) enqueues it.
 
     Args:
-        payload: Optional 'steps', a list of update, areas and hpi; all
-                 three by default.
+        payload: Optional 'steps', a list of update, areas, hpi and
+                 calibrate; all four by default.
         task_id: Optional task ID (used for task chains)
 
     Returns:

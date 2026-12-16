@@ -1,7 +1,7 @@
 """
 The weekly sold-prices update (FR-12.8): the scheduled task
-sold_prices_update runs manage_sold_prices.py's update, areas and hpi in
-turn, and logs what each printed.
+sold_prices_update runs manage_sold_prices.py's update, areas, hpi and
+calibrate in turn, and logs what each printed.
 
 - update: the Land Registry's current monthly file, applied by
   transaction ID for the listings' postcode districts, then the new
@@ -10,6 +10,11 @@ turn, and logs what each printed.
   searched, or searched before a sale was loaded, are searched (again),
   and the sales matched. Skipped, with a warning, without EPC_API_TOKEN.
 - hpi: the latest House Price Index file for the sales' areas.
+- calibrate: the backtest of the model as it is, with the new sales,
+  storing its calibration as valuation.calibration when it holds
+  (backtest --calibrate, FR-12.12): a factor that drifts with the market
+  follows it. It needs db/estimate_price.sql loaded, and takes a minute
+  or two.
 
 The files come out monthly and a week is the schedule's interval, so a
 month's files are applied within a week of coming out; applying a file
@@ -27,7 +32,7 @@ from db.config import DB_CONFIG
 logger = logging.getLogger(__name__)
 
 TASK_TYPE = "sold_prices_update"
-STEPS = ("update", "areas", "hpi")
+STEPS = ("update", "areas", "hpi", "calibrate")
 
 
 async def _step(name: str, pool: asyncpg.Pool) -> int:
@@ -41,6 +46,8 @@ async def _step(name: str, pool: asyncpg.Pool) -> int:
         return await cli.areas(repo, EpcRepository(pool), None, None, None)
     if name == "hpi":
         return await cli.hpi(repo)
+    if name == "calibrate":
+        return await cli.backtest(pool, worst=0, calibrate=True)
     raise ValueError(f"Unknown sold_prices_update step: {name}")
 
 
