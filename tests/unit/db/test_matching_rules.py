@@ -4,7 +4,10 @@ FR-4.6, FR-8.5): pure functions, no database.
 """
 import pytest
 
-from db.matching import address_match, blocked, house_number, judge, location_match
+from db.matching import (
+    BEDROOMS_DIFFER, address_match, bedroom_count, bedrooms_near, blocked, held_for_review, house_number, judge,
+    location_match,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -77,6 +80,25 @@ class TestLocation:
     def test_ac46_an_implausible_size_is_not_compared(self, size_b):
         # 81 is square metres typed as square feet; 9280 a digit too many.
         assert location_match(listing(size=872), listing(**{**B, "size": size_b}))
+
+
+class TestBedroomsApart:
+    """Photo and floorplan matching compare bedroom counts one apart, as
+    agents disagree about a box room, and hold such a pair for review."""
+
+    @pytest.mark.parametrize("value, count", [("3", 3), (3, 3), (" 4 ", 4), ("", None), (None, None)])
+    def test_a_count(self, value, count):
+        assert bedroom_count(value) == count
+
+    @pytest.mark.parametrize("beds, near", [("3", True), ("4", True), ("2", True), ("5", False), (None, False)])
+    def test_one_apart_at_most(self, beds, near):
+        assert bedrooms_near(A, listing(**{**B, "bedrooms": beds})) is near
+
+    def test_counts_that_differ_are_held_for_review(self):
+        assert held_for_review(A, B) is None
+        assert held_for_review(A, listing(**{**B, "bedrooms": "4"})) == BEDROOMS_DIFFER
+        assert held_for_review(A, listing(**{**B, "bedrooms": "4", "agent_id": 1})) == "same_agent"    # its own first
+        assert blocked(A, listing(**{**B, "bedrooms": "4"})) is None     # the address rule may still match them
 
 
 class TestNeverMatched:

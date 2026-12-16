@@ -232,6 +232,27 @@ async def test_ac19_different_house_numbers_are_kept_for_review(pool):
     assert await _dwelling(pool, a) != await _dwelling(pool, b)
 
 
+async def test_a_bedroom_count_one_apart_is_compared_and_kept_for_review(pool, capsys):
+    """Agents disagree about a box room: the same photos under a count one
+    apart are stored for review, and never merged; two apart are not
+    compared."""
+    a, b, c = IDS[0], IDS[1], IDS[2]
+    await _scraped(pool, a, "ITEST-P-ROMANS", bedrooms="4")
+    await _scraped(pool, b, "ITEST-P-DAVIS", metres_north=8)
+    await _scraped(pool, c, "ITEST-P-DAVIS", metres_north=16, bedrooms="5")
+    for listing_id in (a, b, c):
+        await _photos(pool, listing_id, [jpeg(photo(s)) for s in (1, 2, 3)])
+
+    found = await match_photos(pool, b)
+
+    assert [(m.other_listing_id, m.confidence, m.reason, m.dwelling_id) for m in found] == \
+        [(a, "POSSIBLE", "bedrooms_differ", None)]
+    assert await MatchRepository(pool).get(b, c) is None
+    assert await _dwelling(pool, a) != await _dwelling(pool, b)
+    assert (await compare_listings(pool, a, b)).would_store == "POSSIBLE"
+    assert not (await compare_listings(pool, b, c)).candidate
+
+
 async def test_ac29_floorplans_are_not_compared_but_a_bright_room_is(pool):
     a, b = IDS[0], IDS[1]
     await _scraped(pool, a, "ITEST-P-ROMANS")

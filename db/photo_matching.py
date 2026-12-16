@@ -8,10 +8,13 @@ match_photos() runs after the image task has stored a listing's photos
 (FR-7.5). It compares them with the photos of the listing's candidates
 only, never with every listing:
 
-- candidates (FR-7.7): the same bedrooms and property type, and the same
-  address, or the same street with pins up to 200 m apart. This widens
-  the location rule of FR-4.3, and a wider candidate without a photo
-  match stores nothing;
+- candidates (FR-7.7): bedrooms at most one apart, the same property
+  type, and the same address, or the same street with pins up to 200 m
+  apart. This widens the location rule of FR-4.3, and a wider candidate
+  without a photo match stores nothing. Agents disagree about a box room,
+  one calling it a fourth bedroom and the next an office, so a relisted
+  house can change its count; a pair whose counts differ never merges on
+  photos and is stored as POSSIBLE for review (bedrooms_differ);
 - left out (FR-7.13, FR-7.3): white-canvas images (floorplans, sketches,
   EPC charts, brochure pages), whose hashes resemble one another, and any
   hash that appears in more than 5 dwellings (logos, placeholders);
@@ -49,7 +52,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import asyncpg
 
-from db.matching import address_match, blocked, location_match
+from db.matching import address_match, bedrooms_near, blocked, held_for_review, location_match
 from db.merge_check import LOW_SHARE, MIRRORED_PLANS, ROOMS_DIFFER, decide, rooms_between  # noqa: F401 (re-exported)
 from db.repositories.app_settings import load_app_settings
 from db.repositories.dwellings import DwellingRepository, MergeRefused
@@ -229,8 +232,9 @@ def metres_apart(a: Dict, b: Dict) -> Optional[float]:
 
 
 def wide_candidate(a: Dict, b: Dict, metres: float) -> bool:
-    """FR-7.7: the same bedrooms and type (the query checks those), and the
-    same address, or the same street with pins at most `metres` apart."""
+    """FR-7.7: bedrooms at most one apart and the same type (the query
+    checks those), and the same address, or the same street with pins at
+    most `metres` apart."""
     if a.get("address_id") is not None and a["address_id"] == b.get("address_id"):
         return True
     street = normalise_street(a.get("building"))
@@ -298,7 +302,7 @@ async def match_photos(
     dwellings = DwellingRepository(pool)
     for candidate in sorted(candidates, key=lambda c: c["listing_id"]):
         other_id = candidate["listing_id"]
-        reason = blocked(target, candidate)
+        reason = held_for_review(target, candidate)
         theirs = usable_photos(hashes.get(other_id, []), frequent, settings)
         if mine.photos and theirs.photos:
             with_photos[tuple(sorted((listing_id, other_id)))] = distance_band(target, candidate, settings)
@@ -421,9 +425,9 @@ async def compare_listings(pool: asyncpg.Pool, listing_id: str, other_id: str,
     mine = usable_photos(hashes.get(listing_id, []), frequent, settings)
     theirs = usable_photos(hashes.get(other_id, []), frequent, settings)
     pairs = photo_pairs(mine.photos, theirs.photos, settings.max_distance)
-    same_kind = a["bedrooms"] == b["bedrooms"] and a["property_type_id"] == b["property_type_id"]
+    same_kind = bedrooms_near(a, b) and a["property_type_id"] == b["property_type_id"]
     candidate = same_kind and wide_candidate(a, b, settings.wide_metres)
-    block = blocked(a, b)
+    block = held_for_review(a, b)
     would = reason = room_photos = None
     by_rooms = rooms_between(rooms, listing_id, other_id)
     if candidate and len(pairs) >= settings.min_pairs:
