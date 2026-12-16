@@ -33,11 +33,22 @@
 -- with fewer than p_min_comps it widens to 2 km and 25%, then 3 km and
 -- 25%, and says which it used (radius_km, size_tol). A radius or a
 -- tolerance passed searches that once.
+--
+-- For the backtest (manage_sold_prices.py backtest) both value a house as
+-- at a past date, p_as_of: only sales before it, brought to its month of
+-- the index. p_area_factor converts the house's area to the certificates'
+-- measure before the sales are searched and the estimate made from them,
+-- as a floorplan's area is not an EPC's (0.95: the EPC's is 5% smaller);
+-- an estimate from asking prices compares plans with plans, and is not
+-- converted.
 
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer);
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean);
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text);
+DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer);
+DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
+                                   numeric);
 DROP FUNCTION IF EXISTS land_registry_type(text);
 DROP FUNCTION IF EXISTS street_key(text);
 DROP FUNCTION IF EXISTS listing_sale_type(text, text);
@@ -241,7 +252,9 @@ CREATE FUNCTION sold_comps(
     p_min_comps  integer          DEFAULT 3,
     p_living     boolean          DEFAULT true,  -- the house's living area (true) or total area (false)
     p_type       text             DEFAULT NULL,  -- D, S, T, F or O (other: none); NULL: listing_sale_type
-    p_months     integer          DEFAULT 24
+    p_months     integer          DEFAULT 24,
+    p_as_of      date             DEFAULT NULL,  -- value as at this day; NULL: today
+    p_area_factor numeric         DEFAULT 1      -- the house's area in the certificates' measure: area × this
 ) RETURNS TABLE (
     transaction_id uuid,
     address        text,
@@ -263,7 +276,7 @@ CREATE FUNCTION sold_comps(
 WITH me AS (
     SELECT s.latitude, s.longitude,
            coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END,
-                    NULLIF(s.size, 0))::numeric / 10.764 AS m2,
+                    NULLIF(s.size, 0))::numeric / 10.764 * coalesce(p_area_factor, 1) AS m2,
            (SELECT t.kind FROM listing_sale_type(p_listing_id, p_type) t) AS kind,
            street_key(d.street) AS street,
            CASE WHEN upper(trim(d.postcode)) ~ '^[A-Z]{1,2}[0-9][A-Z0-9]? [0-9][A-Z]{2}$'
@@ -298,6 +311,7 @@ WITH me AS (
                 ORDER BY h.month DESC LIMIT 1) AS then_hpi,
                (SELECT h.hpi FROM house_price_index h
                 WHERE h.area_code = sp.area_code AND h.property_type = k.t
+                  AND (p_as_of IS NULL OR h.month <= p_as_of)
                 ORDER BY h.month DESC LIMIT 1) AS now_hpi
         FROM (VALUES (sp.property_type::text, 1), ('A', 2)) k (t, o)
         WHERE EXISTS (SELECT 1 FROM house_price_index h WHERE h.area_code = sp.area_code AND h.property_type = k.t)
@@ -307,7 +321,8 @@ WITH me AS (
     WHERE sp.property_type = me.kind
       AND me.kind <> 'O'               -- other: not valued from house sales
       AND sp.category = 'A'
-      AND sp.sold_on >= current_date - make_interval(months => p_months)
+      AND sp.sold_on >= coalesce(p_as_of, current_date) - make_interval(months => p_months)
+      AND (p_as_of IS NULL OR sp.sold_on < p_as_of)
       AND sp.floor_m2 BETWEEN me.m2 * (1 - w.tol) AND me.m2 * (1 + w.tol)
       -- cheap box first, exact distance below
       AND abs(sp.latitude  - me.latitude)  < w.km / 111.0
@@ -353,7 +368,9 @@ CREATE FUNCTION estimate_price(
     p_size_tol   double precision DEFAULT NULL,  -- NULL: 0.15, widened when too few
     p_min_comps  integer          DEFAULT 3,     -- fewer comparables: no estimate
     p_living     boolean          DEFAULT true,
-    p_type       text             DEFAULT NULL   -- D, S, T or F for the sales; NULL: the listing's
+    p_type       text             DEFAULT NULL,  -- D, S, T or F for the sales; NULL: the listing's
+    p_as_of      date             DEFAULT NULL,  -- value as at this day, from sales before it; NULL: today
+    p_area_factor numeric         DEFAULT 1      -- the house's area in the certificates' measure (sold basis)
 ) RETURNS TABLE (
     listing_id          text,
     asking_price        bigint,
@@ -366,7 +383,7 @@ CREATE FUNCTION estimate_price(
     sold_comps          integer,   -- the sales found, at the search that found them
     asking_comps        integer,   -- the listings for sale found, likewise
     median_price_per_m2 numeric,   -- weighted by sold_comps' weight on basis sold
-    area_m2             numeric,   -- the area valued
+    area_m2             numeric,   -- the area valued (× p_area_factor on basis sold)
     area_from           text,      -- plan, or agent: the agent's size, the plans settling none
     total_m2            numeric,   -- the size its plans give it, or NULL
     living_m2           numeric,   -- the living area its plans give it, or NULL
@@ -392,7 +409,8 @@ WITH me AS (
     SELECT sc.*,
            sum(sc.weight) OVER (ORDER BY sc.price_per_m2, sc.transaction_id) AS cum,
            sum(sc.weight) OVER () AS total
-    FROM sold_comps(p_listing_id, p_radius_km, p_size_tol, p_min_comps, p_living, p_type) sc
+    FROM sold_comps(p_listing_id, p_radius_km, p_size_tol, p_min_comps, p_living, p_type, 24, p_as_of,
+                    p_area_factor) sc
 ), sold AS (                    -- weighted quartiles (FR-12.7)
     SELECT count(*)::int AS n,
            min(r.price_per_m2) FILTER (WHERE r.cum >= 0.25 * r.total) AS q1,
@@ -422,7 +440,8 @@ WITH me AS (
              CASE WHEN tried.n >= p_min_comps THEN tried.step ELSE -tried.step END
     LIMIT 1
 ), ok AS (
-    SELECT me.price, me.total_m2, me.living_m2, me.m2, me.area_from, me.kind, me.kind_from,
+    SELECT me.price, me.total_m2, me.living_m2, me.area_from, me.kind, me.kind_from,
+           me.m2 * CASE WHEN b.basis = 'sold' THEN coalesce(p_area_factor, 1) ELSE 1 END AS m2,
            sold.n AS sold_n, asking.n AS asking_n,
            b.*
     FROM me CROSS JOIN sold CROSS JOIN asking
