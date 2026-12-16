@@ -289,7 +289,8 @@ async def compare(pool, listing_a: str, listing_b: str) -> int:
     distance = f"{c.distance_metres:.0f} m apart" if c.distance_metres is not None else "no pins"
     print(f"\n{listing_a} and {listing_b}: {distance}; "
           f"{'a photo candidate' if c.candidate else 'not a photo candidate (street, bedrooms, type or distance)'}"
-          + (f"; blocked: {c.blocked}" if c.blocked else ""))
+          + (f"; blocked: {c.blocked}" if c.blocked else "")
+          + ("; already one house, so matching compares them no more" if c.same_house else ""))
     for side, listing_id in enumerate((listing_a, listing_b)):
         print(f"  {listing_id}: {c.photos[side]} hashed, {c.white_canvas[side]} white canvas, "
               f"{c.frequent[side]} frequent (left out)")
@@ -302,7 +303,9 @@ async def compare(pool, listing_a: str, listing_b: str) -> int:
         if misses:
             print(f"  Closest photo of the other listing, for the other photos of {listing_id}:")
             print("    " + ", ".join(f"{Path(key).name} {bits}" for key, _, bits in misses) + " bits")
-    if c.would_store == "MATCH":
+    if c.same_house:
+        print("  Photo matching would store nothing: they are already one house.")
+    elif c.would_store == "MATCH":
         print("  Photo matching would store a MATCH by PHOTO_HASH and merge the houses.")
     elif c.would_store == "POSSIBLE":
         print(f"  Photo matching would store a POSSIBLE by PHOTO_HASH for review: {held_back_text(c)}.")
@@ -353,6 +356,8 @@ async def _compare_embeddings(pool, listing_a: str, listing_b: str, c) -> None:
 def tier2_text(c, fresh: Optional[float]) -> str:
     """What tier 2 would store for a compared pair (FR-7.11)."""
     threshold = f"embedding.min_similarity ({c.settings.min_similarity:.2f})"
+    if c.same_house:
+        return "Already one house, so tier 2 stores nothing."
     if not c.candidate:
         return "Not a photo candidate, so tier 2 stores nothing."
     if len(c.pairs) >= c.settings.min_pairs:
@@ -432,6 +437,8 @@ async def _floorplan_verdict(pool, listing_a: str, listing_b: str, score: float,
     settings = await load_app_settings(pool)
     matches = MatchRepository(pool)
     a, b = await matches.features(listing_a), await matches.features(listing_b)
+    if a["dwelling_id"] == b["dwelling_id"]:
+        return "Floorplan matching would not compare them: they are already one house."
     if not is_candidate(a, b, settings):
         return "Floorplan matching would not compare them: not a candidate (street, bedrooms, type or distance)."
     m = {f.other_listing_id: f for f in await match_floorplans(pool, listing_a, settings, apply=False)}.get(listing_b)
