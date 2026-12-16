@@ -50,9 +50,17 @@
 -- from the prices houses sold for than listed areas (manage_sold_prices.py
 -- backtest, December 2026). p_typical_area => false leaves such a house
 -- unvalued, as before. The usual area (typical_m2) is returned for any
--- house, to show a listed area far from it. p_area_cap values a listed
--- area above that many times the usual one at the cap (area_from capped):
--- the backtest found listed areas over 1.2 times the usual 20% too high.
+-- house, to show a listed area far from it. A listed area above
+-- p_area_cap (1.2) times the usual one is valued at the cap (area_from
+-- capped): the backtest found such areas 20% too high, and 13% capped,
+-- with no other house changed; p_area_cap => NULL values them as listed.
+--
+-- p_trend carries the House Price Index on past its latest month to the
+-- day valued, at the pace the area's index moved over its last 6 months
+-- (at most 6 months on): the index lags the market by its publication
+-- and by completions, so in a falling market sales brought only to its
+-- latest month stay too high. Valued as at a past day (p_as_of), the
+-- index is read as published by then: its months up to 2 months before.
 --
 -- The asking prices near a house (neighbour_comps) are searched only when
 -- too few sales are found; asking_comps is NULL when they were not.
@@ -65,11 +73,15 @@ DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision,
                                        numeric, boolean);
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
                                        numeric, boolean, numeric);
+DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
+                                       numeric, boolean, numeric, boolean);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
                                    numeric);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
                                    numeric, numeric);
+DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
+                                   numeric, numeric, boolean);
 DROP FUNCTION IF EXISTS typical_area(text, boolean, text, integer);
 DROP FUNCTION IF EXISTS land_registry_type(text);
 DROP FUNCTION IF EXISTS street_key(text);
@@ -364,14 +376,15 @@ CREATE FUNCTION sold_comps(
     p_months     integer          DEFAULT 24,
     p_as_of      date             DEFAULT NULL,  -- value as at this day; NULL: today
     p_area_factor numeric         DEFAULT 1,     -- the house's area in the certificates' measure: area × this
-    p_area_m2    numeric          DEFAULT NULL   -- an area to search by instead, in the certificates' measure
+    p_area_m2    numeric          DEFAULT NULL,  -- an area to search by instead, in the certificates' measure
+    p_trend      boolean          DEFAULT false  -- carry the index on to the day valued at its recent pace
 ) RETURNS TABLE (
     transaction_id uuid,
     address        text,
     postcode       text,
     property_type  text,
     price          integer,     -- as sold
-    price_today    integer,     -- brought to the latest month of the House Price Index
+    price_today    integer,     -- brought to the latest month of the House Price Index (and on, p_trend)
     hpi_change     numeric,     -- % from the month it sold to the latest; NULL: no index for its area
     sold_on        date,
     new_build      boolean,
@@ -381,7 +394,8 @@ CREATE FUNCTION sold_comps(
     same_as        text,        -- street or postcode: on the house's own street, or in its postcode
     weight         numeric,     -- what it counts for in estimate_price's figures
     radius_km      double precision,
-    size_tol       double precision
+    size_tol       double precision,
+    trend_change   numeric      -- % p_trend adds past the index's latest month; NULL: not asked or no index
 ) LANGUAGE sql STABLE AS $$
 WITH me AS (
     SELECT s.latitude, s.longitude,
@@ -405,10 +419,10 @@ WITH me AS (
 ), widest AS (
     SELECT max(km) AS km, max(tol) AS tol FROM steps
 ), near AS (
-    SELECT sp.*, me.m2 AS my_m2, idx.then_hpi, idx.now_hpi,
+    SELECT sp.*, me.m2 AS my_m2, idx.then_hpi, idx.now_hpi, idx.trend,
            CASE WHEN sp.postcode = me.postcode THEN 'postcode'
                 WHEN street_key(sp.street) = me.street THEN 'street' END AS same_as,
-           sp.price * coalesce(idx.now_hpi / idx.then_hpi, 1) AS today,
+           sp.price * coalesce(idx.now_hpi / idx.then_hpi, 1) * coalesce(idx.trend, 1) AS today,
            6371 * 2 * asin(sqrt(
                power(sin(radians(sp.latitude - me.latitude) / 2), 2)
                + cos(radians(me.latitude)) * cos(radians(sp.latitude))
@@ -416,16 +430,26 @@ WITH me AS (
     FROM sold_prices sp
     CROSS JOIN me
     CROSS JOIN widest w
-    LEFT JOIN LATERAL (         -- the index of its type, else of all properties
+    LEFT JOIN LATERAL (         -- the index of its type, else of all properties, as published by then
         SELECT (SELECT h.hpi FROM house_price_index h
                 WHERE h.area_code = sp.area_code AND h.property_type = k.t AND h.month <= sp.sold_on
                 ORDER BY h.month DESC LIMIT 1) AS then_hpi,
-               (SELECT h.hpi FROM house_price_index h
-                WHERE h.area_code = sp.area_code AND h.property_type = k.t
-                  AND (p_as_of IS NULL OR h.month <= p_as_of)
-                ORDER BY h.month DESC LIMIT 1) AS now_hpi
+               latest.hpi AS now_hpi,
+               CASE WHEN p_trend THEN      -- the last 6 months' pace, from the later of its latest month and the sale
+                   power(latest.hpi / (SELECT h.hpi FROM house_price_index h
+                                       WHERE h.area_code = sp.area_code AND h.property_type = k.t
+                                         AND h.month <= latest.month - interval '6 months'
+                                       ORDER BY h.month DESC LIMIT 1),
+                         greatest(least((coalesce(p_as_of, current_date)
+                                         - greatest(latest.month, sp.sold_on)) / 30.44, 6), 0) / 6.0)
+               END AS trend
         FROM (VALUES (sp.property_type::text, 1), ('A', 2)) k (t, o)
-        WHERE EXISTS (SELECT 1 FROM house_price_index h WHERE h.area_code = sp.area_code AND h.property_type = k.t)
+        CROSS JOIN LATERAL (
+            SELECT h.hpi, h.month FROM house_price_index h
+            WHERE h.area_code = sp.area_code AND h.property_type = k.t
+              AND (p_as_of IS NULL OR h.month <= p_as_of - interval '2 months')
+            ORDER BY h.month DESC LIMIT 1
+        ) latest
         ORDER BY k.o
         LIMIT 1
     ) idx ON true
@@ -465,7 +489,8 @@ SELECT n.transaction_id,
        n.same_as,
        round((CASE WHEN n.same_as IS NOT NULL THEN 2 ELSE 1 END / (1 + n.km))::numeric, 3),
        c.km,
-       c.tol
+       c.tol,
+       round(100 * (n.trend - 1), 1)
 FROM near n
 CROSS JOIN chosen c
 WHERE n.km <= c.km AND n.floor_m2 BETWEEN n.my_m2 * (1 - c.tol) AND n.my_m2 * (1 + c.tol)
@@ -484,7 +509,8 @@ CREATE FUNCTION estimate_price(
     p_area_factor numeric         DEFAULT 1,     -- the house's area in the certificates' measure (sold basis)
     p_area_m2    numeric          DEFAULT NULL,  -- value at this area instead, in the certificates' measure
     p_typical_area boolean        DEFAULT true,  -- no area listed: value at typical_area's
-    p_area_cap   numeric          DEFAULT NULL   -- a listed area over this × typical_area's: valued at the cap
+    p_area_cap   numeric          DEFAULT 1.2,   -- a listed area over this × typical_area's: valued at the cap
+    p_trend      boolean          DEFAULT false  -- sold_comps' p_trend
 ) RETURNS TABLE (
     listing_id          text,
     asking_price        bigint,
@@ -544,7 +570,7 @@ WITH listed AS (
            sum(sc.weight) OVER () AS total
     FROM me
     CROSS JOIN LATERAL sold_comps(p_listing_id, p_radius_km, p_size_tol, p_min_comps, p_living, p_type, 24, p_as_of,
-                                  1, me.m2 * me.factor) sc
+                                  1, me.m2 * me.factor, p_trend) sc
 ), sold AS (                    -- weighted quartiles (FR-12.7)
     SELECT count(*)::int AS n,
            min(r.price_per_m2) FILTER (WHERE r.cum >= 0.25 * r.total) AS q1,

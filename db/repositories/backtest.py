@@ -15,8 +15,10 @@ far estimate_price's values are from what houses really sold for.
   (p_area_m2: how much a house's true area is worth, as a listing names
   no house to find its certificate by), leave a house without an area
   unvalued rather than value it at the usual one for houses like it
-  (p_typical_area false), or cap a listed area far above the usual one
-  (p_area_cap).
+  (p_typical_area false), value a listed area far above the usual one as
+  listed or capped elsewhere (p_area_cap), or carry the House Price Index
+  on to the day at its recent pace (p_trend). The index is read as
+  published by that day: its months to 2 months before.
 - store and report: a variant's rows, replacing its last run's, and their
   error against the prices the houses sold for, beside the asking prices'
   own error, the sold houses' certificate area over the floorplan area
@@ -34,6 +36,7 @@ COMPLETES_AFTER = 14        # days: a sale completes weeks after it is agreed
 COMPLETES_WITHIN = 270      # days
 PRICE_FROM, PRICE_TO = 0.85, 1.05
 LARGE = 1.2                 # a listed area this far above the usual one is reported apart
+AREA_CAP = 1.2              # estimate_price's p_area_cap default
 
 PAIRS_SQL = f"""
 WITH agreed AS (            -- each house's first sale agreed, by any of its listings
@@ -87,7 +90,7 @@ ORDER BY agreed_on, dwelling_id
 VALUE_SQL = """
 SELECT basis, estimate, estimate_low, estimate_high, sold_comps, area_m2, area_from, typical_m2
 FROM estimate_price($1, p_as_of => $2::date, p_area_factor => $3::numeric, p_area_m2 => $4::numeric,
-                    p_typical_area => $5::boolean, p_area_cap => $6::numeric)
+                    p_typical_area => $5::boolean, p_area_cap => $6::numeric, p_trend => $7::boolean)
 """
 
 REPORT_SQL = """
@@ -133,12 +136,20 @@ FROM a JOIN b USING (dwelling_id)
 """
 
 LARGE_SQL = f"""
-SELECT area_m2 / area_factor > {LARGE} * typical_m2 AS large, count(*) AS houses,
+SELECT area_from = 'capped' OR area_m2 / area_factor > {LARGE} * typical_m2 AS large, count(*) AS houses,
        percentile_cont(0.5) WITHIN GROUP (ORDER BY abs({ERR})) AS error,
        percentile_cont(0.5) WITHIN GROUP (ORDER BY {ERR}) AS bias
 FROM valuation_backtest
-WHERE variant = $1 AND {SOLD} AND area_from IN ('plan', 'agent') AND typical_m2 IS NOT NULL
+WHERE variant = $1 AND {SOLD} AND area_from IN ('plan', 'agent', 'capped') AND typical_m2 IS NOT NULL
 GROUP BY 1 ORDER BY 1 DESC
+"""
+
+BY_QUARTER_SQL = f"""
+SELECT to_char(agreed_on, 'YYYY "Q"Q') AS quarter, count(*) AS houses,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY abs({ERR})) AS error,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY {ERR}) AS bias
+FROM valuation_backtest WHERE variant = $1 AND {SOLD}
+GROUP BY 1 ORDER BY 1
 """
 
 WORST_SQL = """
@@ -161,8 +172,9 @@ class BacktestRepository:
         return [dict(r) for r in await self.db.fetch(PAIRS_SQL)]
 
     async def value(self, listing_id: str, as_of: date, area_factor: float = 1.0, area_m2: Optional[float] = None,
-                    typical_area: bool = True, area_cap: Optional[float] = None) -> Optional[Dict]:
-        row = await self.db.fetchrow(VALUE_SQL, listing_id, as_of, area_factor, area_m2, typical_area, area_cap)
+                    typical_area: bool = True, area_cap: Optional[float] = AREA_CAP,
+                    trend: bool = False) -> Optional[Dict]:
+        row = await self.db.fetchrow(VALUE_SQL, listing_id, as_of, area_factor, area_m2, typical_area, area_cap, trend)
         return dict(row) if row else None
 
     async def store(self, variant: str, area_factor: float, rows: Sequence[Dict]) -> int:
@@ -186,6 +198,11 @@ class BacktestRepository:
 
     async def by_area(self, variant: str) -> List[Dict]:
         return [dict(r) for r in await self.db.fetch(BY_AREA_SQL, variant)]
+
+    async def by_quarter(self, variant: str) -> List[Dict]:
+        """The error by the quarter the sales were agreed in: a bias growing
+        with time is a market moving faster than the index shows."""
+        return [dict(r) for r in await self.db.fetch(BY_QUARTER_SQL, variant)]
 
     async def compare(self, variant: str, base: str = "current") -> Optional[Dict]:
         """The variant's error and the base's on the houses both valued

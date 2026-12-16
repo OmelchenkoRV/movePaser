@@ -205,6 +205,28 @@ async def test_fr126_sale_prices_are_brought_to_the_latest_month_of_the_index(po
     assert (latest["price_today"], float(latest["hpi_change"])) == (395000, 0.0)
 
 
+async def test_the_index_is_carried_on_at_its_recent_pace_when_asked(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)                  # its four semis sold 3 months ago
+    await fn.execute("UPDATE sold_prices SET area_code = 'E99999997' WHERE postcode = 'ZZ9 9AA'")
+    await _index(fn, 7, S=100)
+    await _index(fn, 1, S=95)                   # 5% down in the 6 months to the latest month published
+    comps = await fn.fetch("SELECT * FROM sold_comps($1)", me)
+    assert {(float(c["hpi_change"]), c["trend_change"]) for c in comps} == {(-5.0, None)}
+
+    # Carried on from the latest month to today at the same pace.
+    days = await fn.fetchval("SELECT current_date - date_trunc('month', current_date - interval '1 month')::date")
+    trend = 0.95 ** (min(days / 30.44, 6) / 6)
+    comps = await fn.fetch("SELECT * FROM sold_comps($1, p_trend => true)", me)
+    assert {float(c["trend_change"]) for c in comps} == {round(100 * (trend - 1), 1)}
+    assert all(abs(c["price_today"] - c["price"] * 0.95 * trend) <= 0.5 for c in comps)
+    found = await fn.fetchrow("SELECT estimate, area_m2 FROM estimate_price($1, p_trend => true)", me)
+    assert float(found["estimate"]) == round(float(_weighted(comps, "0.5")) * float(found["area_m2"]), -3)
+
+    # Valued as at a past day, the index is read as published then: not the month just gone.
+    lagged = await fn.fetch("SELECT hpi_change FROM sold_comps($1, p_as_of => current_date - 20)", me)
+    assert {float(c["hpi_change"]) for c in lagged} == {0.0}
+
+
 @pytest.mark.parametrize("street, key", [
     ("Tyle Rd", "TYLE ROAD"), ("Chitty's Walk", "CHITTYS WALK"), ("St Peters Road", "ST PETERS ROAD"),
     ("  hatford   road ", "HATFORD ROAD"), ("", None), (None, None),
@@ -430,14 +452,14 @@ async def test_a_house_without_an_area_is_valued_at_the_usual_one(pool, fn, caps
     assert "of 102.2 m² (the usual area of houses like it, none listed)" in out and "4 ITEST ROAD" in out
 
 
-async def test_a_listed_area_far_above_the_usual_one_is_capped_when_asked(pool, fn):  # noqa: F811
+async def test_a_listed_area_far_above_the_usual_one_is_capped(pool, fn):  # noqa: F811
     me = await _unmeasured(pool, fn)
     await _plans(pool, me, 1400)                # 130.1 m²: over 1.2 × 102.2
     for n, m2 in enumerate([118, 122, 126, 130], start=5):
         await _sale(fn, 480000, m2, paon=str(n), km=0.1 * n)
-    found = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1, p_area_cap => NULL)", me)
     assert (found["area_from"], float(found["area_m2"]), float(found["typical_m2"])) == ("plan", 130.1, 102.2)
-    found = await fn.fetchrow("SELECT * FROM estimate_price($1, p_area_cap => 1.2)", me)
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
     assert (found["area_from"], float(found["area_m2"])) == ("capped", 122.6)
     comps = await fn.fetch("SELECT * FROM sold_comps($1, p_area_m2 => 122.6)", me)
     assert found["sold_comps"] == len(comps) and float(found["estimate"]) == \
@@ -469,12 +491,14 @@ async def test_the_backtest_values_houses_without_an_area_at_the_usual_one(pool,
     stored = await fn.fetchrow("SELECT * FROM valuation_backtest WHERE variant = 'current'")
     assert (stored["area_from"], float(stored["typical_m2"])) == ("typical", 102.2)
 
-    # A listed area well above the usual one is reported apart, and capped in a variant of its own.
+    # A listed area well above the usual one is capped, reported apart, and valued as listed in a variant.
     await _plans(pool, me, 1400)                # 130.1 m²: over 1.2 × 102.2
     for n, m2 in enumerate([118, 122, 126, 130], start=5):
         await _sale(fn, 520000, m2, paon=str(n), km=0.1 * n)
-    await cli.backtest(fn, worst=0)
-    assert "Listed area over 1.2× the usual for houses like it: 1 houses" in capsys.readouterr().out
-    await cli.backtest(fn, area_cap=1.2, worst=1)
+    await cli.backtest(fn, worst=1)
     out = capsys.readouterr().out
-    assert "Backtest cap 1.2:" in out and "capped 1 (error" in out and "122.6 m² valued (capped)" in out
+    assert "capped 1 (error" in out and "122.6 m² valued (capped)" in out
+    assert "Listed area over 1.2× the usual for houses like it: 1 houses" in out
+    await cli.backtest(fn, area_cap=None, worst=1)
+    out = capsys.readouterr().out
+    assert "Backtest no cap:" in out and "130.1 m² valued (plan)" in out
