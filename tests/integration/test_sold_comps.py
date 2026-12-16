@@ -376,6 +376,44 @@ async def test_the_backtest_stores_the_sale_fit_when_it_holds(pool, fn, capsys, 
     assert "Sale fit not stored: fitted on the houses agreed first" in capsys.readouterr().out
 
 
+async def test_the_condition_and_layout_a_house_s_descriptions_name(pool, fn, capsys):  # noqa: F811
+    me = await _semi(pool, fn)                  # 92.9 m² by its plan
+    await fn.execute("UPDATE listing_snapshots SET description = $2 WHERE listing_id = $1", me,
+                     "A 2 + 1 bedroom semi in need of   Modernisation: it requires refurbishment, with a box room.")
+    found = {r["aspect"]: dict(r) for r in await fn.fetch("SELECT * FROM house_condition($1)", me)}
+    assert (found["condition"]["level"], found["condition"]["phrase"], float(found["condition"]["cost_per_m2"])) \
+        == ("refurbish", "requires refurbishment", 400)          # the highest rank of the three found
+    assert (found["layout"]["level"], found["layout"]["phrase"], float(found["layout"]["amount"])) \
+        == ("two_plus_one", "box room", 25000)                     # the longer of "2+1" and "box room"
+
+    # As at a past day, the description then.
+    await fn.execute("""INSERT INTO listing_snapshots (listing_id, description, created_at)
+                        VALUES ($1, 'Ready for a lick of paint.', now() - interval '30 days')""", me)
+    then = await fn.fetch("SELECT aspect, level FROM house_condition($1, current_date - 10)", me)
+    assert [tuple(r) for r in then] == [("condition", "touch_up")]
+
+    value = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (value["condition"], float(value["works"]), value["layout"], float(value["layout_discount"])) == \
+        ("refurbish", 37000.0, "two_plus_one", 25000.0)          # £400 × 92.9 m²
+    assert value["value_as_is"] == value["estimate"] - 37000 - 25000
+    offer = await fn.fetchrow("SELECT * FROM offer_price($1)", me)
+    assert (offer["refurb_from"], float(offer["refurb_cost"]), float(offer["layout_discount"])) == \
+        ("description", 37000.0, 25000.0)
+    assert offer["value"] == value["estimate"] - 25000
+    passed = await fn.fetchrow("SELECT * FROM offer_price($1, p_value => 400000)", me)
+    assert (passed["value"], passed["layout_discount"]) == (400000, None)        # your own value: as it is
+
+    assert await cli.show(fn, me) == 0
+    out = capsys.readouterr().out
+    assert 'Its descriptions say refurbish ("requires refurbishment"): works about £37,000; ' \
+           'two_plus_one ("box room"): £25,000 off; as it is' in out
+
+    # The dictionary is a table: a phrase added is found.
+    await fn.execute("INSERT INTO house_condition_phrases VALUES ('semi in need', 'touch_up')")
+    await fn.execute("UPDATE house_condition_levels SET rank = 9 WHERE level = 'touch_up'")
+    assert (await fn.fetchrow("SELECT * FROM house_condition($1)", me))["phrase"] == "semi in need"
+
+
 @pytest.mark.parametrize("street, key", [
     ("Tyle Rd", "TYLE ROAD"), ("Chitty's Walk", "CHITTYS WALK"), ("St Peters Road", "ST PETERS ROAD"),
     ("  hatford   road ", "HATFORD ROAD"), ("", None), (None, None),
@@ -528,6 +566,14 @@ async def test_the_backtest_values_a_sold_house_as_at_its_sale_agreed(pool, fn, 
 
     await cli.backtest(fn, estate=True, estate_km=0.5, worst=0)
     assert "Backtest estate 0.5 km:" in capsys.readouterr().out
+
+    # A condition its description named as the sale was agreed is reported against the rest.
+    await fn.execute("UPDATE listing_snapshots SET description = 'Requires refurbishment.' WHERE listing_id = $1", me)
+    await cli.backtest(fn, worst=0)
+    out = capsys.readouterr().out
+    assert "Condition refurbish: 1 houses sold -/m² under the rest (the dictionary's £400/m²)" in out
+    stored = await fn.fetchrow("SELECT condition, works FROM valuation_backtest WHERE variant = 'current'")
+    assert (stored["condition"], float(stored["works"])) == ("refurbish", 37000)
 
     # A variant is stored apart, and compared with the model as it is on the houses both valued.
     await cli.backtest(fn, area_factor=0.95, worst=0)

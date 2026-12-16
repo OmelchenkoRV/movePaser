@@ -100,7 +100,12 @@ backtest     how far the valuation is from what houses really sold for
              on the earlier half applied to the later half; --calibrate
              stores it as valuation.sale_weight and valuation.sale_shift
              when that beat the asking price alone, and estimate_price
-             gives expected_price from it. The weekly
+             gives expected_price from it. And it gives the houses by the
+             condition and layout their descriptions named (FR-12.15, the
+             dictionary in house_condition_levels and _phrases): how much
+             below the estimate they sold against the rest, per m² for a
+             condition and in pounds for a layout, beside the dictionary's
+             figures, and the bias with those taken off. The weekly
              sold_prices_update runs it after loading the new sales. Load
              db/estimate_price.sql first.
 summary      the sales stored, by postcode district.
@@ -510,6 +515,12 @@ def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence
                 f"{_pounds(estimate['estimate'])}"
                 + (f" ({_pounds(estimate['estimate_low'])} to {_pounds(estimate['estimate_high'])})"
                    if estimate["estimate"] is not None else ""))
+    if estimate.get("condition") or estimate.get("layout"):
+        named = [f"{estimate['condition']} (\"{estimate['condition_phrase']}\"): works about "
+                 f"{_pounds(estimate['works'])}"] if estimate.get("condition") else []
+        named += [f"{estimate['layout']} (\"{estimate['layout_phrase']}\"): "
+                  f"{_pounds(estimate['layout_discount'])} off"] if estimate.get("layout") else []
+        head += f"\n  Its descriptions say {'; '.join(named)}; as it is {_pounds(estimate['value_as_is'])}"
     lines = [head]
     if comps:
         lines.append(f"{'Sold':<10} {'Price':>9} {'Today':>9} {'Index':>6} {'m²':>6} {'£/m²':>6} {'km':>5} "
@@ -703,6 +714,15 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
         print(f"  By how far the estimate (× {cal['factor']:.3f}) was above the asking price: " + ", ".join(
             f"{b['label']} {b['houses']:,} (sold {_pct(b['sold_vs_asking'])} on asking, model {_pct(b['bias'])})"
             for b in bands))
+    if cal:
+        for c in await repo.conditions(variant, float(cal["factor"])):
+            if c["aspect"] == "condition":
+                measured = (f"{_pounds(c['cost_per_m2'])}/m² under the rest (the dictionary's "
+                            f"{_pounds(c['dictionary_per_m2'])}/m²)")
+            else:
+                measured = f"{_pounds(c['cost'])} under the rest (the dictionary's {_pounds(c['dictionary_amount'])})"
+            print(f"  {c['aspect'].capitalize()} {c['level']}: {c['houses']:,} houses sold {measured}; "
+                  f"bias {_pct(c['bias'])}, with the dictionary's off {_pct(c['bias_after'])}")
     fit = await repo.sale_fit(variant) if r["valued"] else None
     if fit:
         print(f"  Expected sale price, asking × {fit['shift']:.3f} × (estimate / asking)^{fit['weight']:.3f}: "

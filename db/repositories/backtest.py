@@ -35,6 +35,10 @@ far estimate_price's values are from what houses really sold for.
   estimate, sold ≈ asking × shift × (estimate / asking)^weight, fitted by
   least squares on the logs; its error beside the asking price's alone,
   and fitted on the earlier half, applied to the later half.
+- condition (FR-12.15): the houses by the condition and layout their
+  descriptions named as at the day their sales were agreed, how far below
+  the calibrated estimate they sold against the rest, and their bias with
+  the dictionary's works and discounts taken off.
 - store and report: a variant's rows, replacing its last run's, and their
   error against the prices the houses sold for, beside the asking prices'
   own error, the sold houses' certificate area over the floorplan area
@@ -107,7 +111,8 @@ ORDER BY agreed_on, dwelling_id
 """
 
 VALUE_SQL = """
-SELECT basis, estimate, estimate_low, estimate_high, sold_comps, area_m2, area_from, typical_m2
+SELECT basis, estimate, estimate_low, estimate_high, sold_comps, area_m2, area_from, typical_m2,
+       condition, works, layout, layout_discount
 FROM estimate_price($1, p_as_of => $2::date, p_area_factor => $3::numeric, p_area_m2 => $4::numeric,
                     p_typical_area => $5::boolean, p_area_cap => $6::numeric, p_trend => $7::boolean,
                     p_calibration => 1, p_estate => $8::boolean, p_estate_km => $9::float8,
@@ -234,6 +239,37 @@ WHERE fit.w IS NOT NULL
 GROUP BY fit.w, fit.c, fit.w_early, fit.c_early
 """
 
+# Each condition and layout against the houses that named neither: how
+# far over their prices the calibrated estimate ($2) was per m² (a
+# condition) or in pounds (a layout), less the same for the rest, is what
+# the level cost them; and the bias with the dictionary's figures off.
+CONDITION_SQL = f"""
+WITH b AS (
+    SELECT condition, layout, estimate * $2 AS est, sold_price, area_m2,
+           coalesce(works, 0) AS works, coalesce(layout_discount, 0) AS discount
+    FROM valuation_backtest WHERE variant = $1 AND {SOLD} AND area_m2 > 0
+), rest AS (
+    SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY (est - sold_price) / area_m2) AS over_m2,
+           percentile_cont(0.5) WITHIN GROUP (ORDER BY est - sold_price) AS over
+    FROM b WHERE condition IS NULL AND layout IS NULL
+), named AS (
+    SELECT 'condition' AS aspect, condition AS level, b.* FROM b WHERE condition IS NOT NULL
+    UNION ALL
+    SELECT 'layout', layout, b.* FROM b WHERE layout IS NOT NULL
+)
+SELECT n.aspect, n.level, count(*) AS houses,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY n.est / n.sold_price - 1) AS bias,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY (n.est - n.works - n.discount) / n.sold_price - 1) AS bias_after,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY (n.est - n.sold_price) / n.area_m2) - min(rest.over_m2)
+           AS cost_per_m2,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY n.est - n.sold_price) - min(rest.over) AS cost,
+       (SELECT lv.cost_per_m2 FROM house_condition_levels lv WHERE lv.level = n.level) AS dictionary_per_m2,
+       (SELECT lv.amount FROM house_condition_levels lv WHERE lv.level = n.level) AS dictionary_amount
+FROM named n CROSS JOIN rest
+GROUP BY n.aspect, n.level
+ORDER BY n.aspect, n.level
+"""
+
 BY_QUARTER_SQL = f"""
 SELECT to_char(agreed_on, 'YYYY "Q"Q') AS quarter, count(*) AS houses,
        percentile_cont(0.5) WITHIN GROUP (ORDER BY abs({ERR})) AS error,
@@ -276,12 +312,14 @@ class BacktestRepository:
                 """INSERT INTO valuation_backtest
                        (variant, dwelling_id, listing_id, transaction_id, agreed_on, asking_price, sold_price,
                         sold_on, basis, estimate, estimate_low, estimate_high, sold_comps, area_m2, area_from,
-                        area_factor, epc_m2, typical_m2)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)""",
+                        area_factor, epc_m2, typical_m2, condition, works, layout, layout_discount)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
+                           $19, $20, $21, $22)""",
                 [(variant, r["dwelling_id"], r["listing_id"], r["transaction_id"], r["agreed_on"], r["asking"],
                   r["sold_price"], r["sold_on"], r.get("basis"), r.get("estimate"), r.get("estimate_low"),
                   r.get("estimate_high"), r.get("sold_comps"), r.get("area_m2"), r.get("area_from"),
-                  1 if r.get("area_from") == "given" else area_factor, r["epc_m2"], r.get("typical_m2"))
+                  1 if r.get("area_from") == "given" else area_factor, r["epc_m2"], r.get("typical_m2"),
+                  r.get("condition"), r.get("works"), r.get("layout"), r.get("layout_discount"))
                  for r in rows])
         return len(rows)
 
@@ -308,6 +346,11 @@ class BacktestRepository:
         (SALE_FIT_SQL); None with fewer than two houses to fit."""
         row = await self.db.fetchrow(SALE_FIT_SQL, variant)
         return dict(row) if row else None
+
+    async def conditions(self, variant: str, factor: float) -> List[Dict]:
+        """Each condition and layout the descriptions named, against the
+        houses that named neither (CONDITION_SQL)."""
+        return [dict(r) for r in await self.db.fetch(CONDITION_SQL, variant, factor)]
 
     async def by_quarter(self, variant: str) -> List[Dict]:
         """The error by the quarter the sales were agreed in: a bias growing
