@@ -72,6 +72,15 @@
 -- another (1: none); calibration says the factor applied. The range is
 -- calibrated with it; median_price_per_m2 stays the sales' own.
 --
+-- p_estate (FR-12.13) moves an estimate from sales toward the level of the
+-- sales right next to the house: those on its street or in its postcode,
+-- or within p_estate_km, among the comparables. Their weighted median
+-- £/m² over all the comparables', raised to n / (n + p_estate_k) for n of
+-- them, multiplies the estimate and its range (estate_factor): one sale
+-- next door moves it a quarter of the way, three half. A house on an
+-- estate that sells below the streets around it is valued nearer its
+-- neighbours' prices than the 1 km median.
+--
 -- The asking prices near a house (neighbour_comps) are searched only when
 -- too few sales are found; asking_comps is NULL when they were not.
 
@@ -87,6 +96,9 @@ DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision,
                                        numeric, boolean, numeric, boolean);
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
                                        numeric, boolean, numeric, boolean, numeric);
+DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
+                                       numeric, boolean, numeric, boolean, numeric, boolean, double precision,
+                                       numeric);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
                                    numeric);
@@ -523,7 +535,10 @@ CREATE FUNCTION estimate_price(
     p_typical_area boolean        DEFAULT true,  -- no area listed: value at typical_area's
     p_area_cap   numeric          DEFAULT 1.2,   -- a listed area over this × typical_area's: valued at the cap
     p_trend      boolean          DEFAULT false, -- sold_comps' p_trend
-    p_calibration numeric         DEFAULT NULL   -- × an estimate from sales; NULL: valuation.calibration, else 1
+    p_calibration numeric         DEFAULT NULL,  -- × an estimate from sales; NULL: valuation.calibration, else 1
+    p_estate     boolean          DEFAULT false, -- toward the level of the sales next to the house
+    p_estate_km  double precision DEFAULT 0.3,   -- next to it: within this, or on its street or in its postcode
+    p_estate_k   numeric          DEFAULT 3      -- that many sales next to it move the estimate half way
 ) RETURNS TABLE (
     listing_id          text,
     asking_price        bigint,
@@ -545,7 +560,9 @@ CREATE FUNCTION estimate_price(
     radius_km           double precision,  -- the search that gave the basis's comparables
     size_tol            double precision,
     typical_m2          numeric,   -- typical_area's; NULL: p_typical_area false, or too few houses like it
-    calibration         numeric    -- the factor the estimate and its range were multiplied by; 1 on basis asking
+    calibration         numeric,   -- the factor the estimate and its range were multiplied by; 1 on basis asking
+    local_comps         integer,   -- with p_estate: the comparables next to the house
+    estate_factor       numeric    -- with p_estate: what they moved the estimate by; 1 otherwise
 ) LANGUAGE sql STABLE AS $$
 WITH listed AS (
     SELECT s.price,
@@ -592,6 +609,20 @@ WITH listed AS (
            min(r.price_per_m2) FILTER (WHERE r.cum >= 0.75 * r.total) AS q3,
            max(r.radius_km) AS km, max(r.size_tol) AS tol
     FROM sold_rows r
+), local_rows AS (              -- the comparables next to the house (FR-12.13)
+    SELECT r.price_per_m2,
+           sum(r.weight) OVER (ORDER BY r.price_per_m2, r.transaction_id) AS cum,
+           sum(r.weight) OVER () AS total
+    FROM sold_rows r
+    WHERE p_estate AND (r.same_as IS NOT NULL OR r.distance_km <= p_estate_km)
+), estate AS (                  -- their weighted median over all the comparables', shrunk by how many show it
+    SELECT l.n,
+           CASE WHEN l.n > 0 AND s.q2 > 0
+                THEN power(l.q2 / s.q2, l.n::numeric / (l.n + coalesce(p_estate_k, 3))) ELSE 1 END AS f
+    FROM (SELECT count(*)::int AS n,
+                 min(lr.price_per_m2) FILTER (WHERE lr.cum >= 0.5 * lr.total) AS q2
+          FROM local_rows lr) l
+    CROSS JOIN sold s
 ), steps (step, km, tol) AS (
     SELECT * FROM (VALUES (1, 1.0::float8, 0.15::float8), (2, 2.0, 0.25), (3, 3.0, 0.25)) v
     WHERE p_radius_km IS NULL AND p_size_tol IS NULL
@@ -625,10 +656,13 @@ WITH listed AS (
            me.m2 * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2,
            me.m2_low * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2_low,
            me.m2_high * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2_high,
-           CASE WHEN b.basis = 'sold' THEN cal.f ELSE 1 END AS cal,
+           CASE WHEN b.basis = 'sold' THEN cal.f * est.f ELSE 1 END AS cal,
+           CASE WHEN b.basis = 'sold' THEN cal.f ELSE 1 END AS calibrated,
+           CASE WHEN b.basis = 'sold' AND p_estate THEN est.n END AS local_n,
+           CASE WHEN b.basis = 'sold' THEN est.f ELSE 1 END AS estate_f,
            sold.n AS sold_n, asking.n AS asking_n,
            b.*
-    FROM me CROSS JOIN sold LEFT JOIN asking ON true CROSS JOIN calibration cal
+    FROM me CROSS JOIN sold LEFT JOIN asking ON true CROSS JOIN calibration cal CROSS JOIN estate est
     CROSS JOIN LATERAL (
         SELECT 'sold' AS basis, sold.n AS n, sold.km, sold.tol, sold.q1, sold.q2, sold.q3
         WHERE sold.n >= p_min_comps
@@ -660,7 +694,9 @@ SELECT p_listing_id,
        ok.km,
        ok.tol,
        ok.typical_m2,
-       ok.cal
+       ok.calibrated,
+       ok.local_n,
+       round(ok.estate_f, 3)
 FROM ok;
 $$;
 

@@ -13,7 +13,8 @@ Usage:
     python manage_sold_prices.py type LISTING_ID D|S|T|F|O|none
     python manage_sold_prices.py type --file FILE
     python manage_sold_prices.py backtest [--area-factor 0.95] [--own-epc] [--no-typical-area]
-                                          [--area-cap 1.3 | --no-area-cap] [--trend] [--worst 10] [--calibrate]
+                                          [--area-cap 1.3 | --no-area-cap] [--trend]
+                                          [--estate [--estate-km 0.3] [--estate-k 3]] [--worst 10] [--calibrate]
     python manage_sold_prices.py summary
 
 load         the yearly files, 2022 to this year unless years are named,
@@ -74,7 +75,10 @@ backtest     how far the valuation is from what houses really sold for
              near it valued it, --no-area-cap valuing a listed area over
              1.2 times the usual one as listed (--area-cap another
              multiple), --trend carrying the House Price Index on to the
-             day at its last 6 months' pace, each a variant of its own,
+             day at its last 6 months' pace, --estate moving each estimate
+             toward the sales next to the house (on its street or in its
+             postcode, or within --estate-km; --estate-k of them move it
+             half way, FR-12.13), each a variant of its own,
              reported by where its areas came from, by the quarter the
              sales were agreed, against the model as it is on the houses
              both valued, and for listed areas over 1.2 times the usual
@@ -85,7 +89,11 @@ backtest     how far the valuation is from what houses really sold for
              the error with it, and the factor fitted on the earlier half
              of the houses applied to the later half; --calibrate stores
              it as the setting valuation.calibration, which estimate_price
-             multiplies every estimate from sales by from then on. Load
+             multiplies every estimate from sales by from then on, when at
+             least 30 houses were valued from sales and the factor fitted
+             on the earlier half did not make the later half's error
+             worse; else the stored one stays. The weekly
+             sold_prices_update runs it after loading the new sales. Load
              db/estimate_price.sql first.
 summary      the sales stored, by postcode district.
 
@@ -114,7 +122,9 @@ import asyncpg
 
 from db.config import DB_CONFIG
 from db.repositories.app_settings import AppSettingsRepository
-from db.repositories.backtest import AREA_CAP, LARGE, BacktestRepository
+from db.repositories.backtest import (
+    AREA_CAP, CALIBRATION_MIN_HOUSES, ESTATE_K, ESTATE_KM, LARGE, BacktestRepository,
+)
 from db.repositories.epc import EpcRepository, NotNow
 from db.repositories.sold_prices import Applied, SoldPriceRepository
 from manage_watchlist import UsageError
@@ -477,6 +487,8 @@ def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence
                 f"({_AREA_FROM.get(estimate['area_from'], estimate['area_from'])}), "
                 f"at £{estimate['median_price_per_m2']:,.0f}/m²"
                 + (f", × {estimate['calibration']:g} calibrated" if estimate.get("calibration") not in (None, 1) else "")
+                + (f", × {estimate['estate_factor']:g} for the {estimate['local_comps']} sales next to it"
+                   if estimate.get("local_comps") else "")
                 + (f"; {kind} as {source} says" if source else ""))
     else:
         why = ("neither its listings nor its description say whether it is detached, semi-detached or "
@@ -565,20 +577,35 @@ def _pct(value) -> str:
 
 
 def _variant(area_factor: float, own_epc: bool, typical_area: bool, area_cap: Optional[float],
-             trend: bool = False) -> str:
+             trend: bool = False, estate: bool = False, estate_km: float = ESTATE_KM,
+             estate_k: float = ESTATE_K) -> str:
     cap = [] if area_cap == AREA_CAP else ["no cap"] if not area_cap else [f"cap {area_cap:g}"]
+    near = (["estate" + (f" {estate_km:g} km" if estate_km != ESTATE_KM else "")
+             + (f" k {estate_k:g}" if estate_k != ESTATE_K else "")] if estate else [])
     parts = ([f"area {area_factor:g}"] if area_factor != 1 else []) + (["own epc"] if own_epc else []) \
-        + ([] if typical_area else ["no typical area"]) + cap + (["trend"] if trend else [])
+        + ([] if typical_area else ["no typical area"]) + cap + (["trend"] if trend else []) + near
     return ", ".join(parts) or "current"
+
+
+def calibration_holds(cal: Dict) -> Optional[str]:
+    """Why a calibration must not be stored, or None: too few houses, or
+    the factor fitted on the earlier half made the later half's error
+    worse."""
+    if cal["houses"] < CALIBRATION_MIN_HOUSES:
+        return f"{cal['houses']} houses valued from sales, under {CALIBRATION_MIN_HOUSES}"
+    if cal["later_error_calibrated"] is not None and cal["later_error_calibrated"] > cal["later_error"]:
+        return "fitted on the houses agreed first, it made the later ones' error worse"
+    return None
 
 
 async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional[int] = None,
                    own_epc: bool = False, typical_area: bool = True, area_cap: Optional[float] = AREA_CAP,
-                   trend: bool = False, calibrate: bool = False) -> int:
+                   trend: bool = False, calibrate: bool = False, estate: bool = False,
+                   estate_km: float = ESTATE_KM, estate_k: float = ESTATE_K) -> int:
     """Value each sold house as at the day its sale was agreed and compare
     the estimate with the price it sold for."""
     repo = BacktestRepository(db)
-    variant = _variant(area_factor, own_epc, typical_area, area_cap, trend)
+    variant = _variant(area_factor, own_epc, typical_area, area_cap, trend, estate, estate_km, estate_k)
     if calibrate and variant != "current":
         raise UsageError("--calibrate stores the model as it is: run it without the variant's options")
     try:
@@ -591,7 +618,8 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
     rows = []
     for n, pair in enumerate(pairs, start=1):
         value = await repo.value(pair["listing_id"], pair["agreed_on"], area_factor,
-                                 pair["epc_m2"] if own_epc else None, typical_area, area_cap, trend)
+                                 pair["epc_m2"] if own_epc else None, typical_area, area_cap, trend,
+                                 estate, estate_km, estate_k)
         rows.append({**pair, **(value or {})})
         if n % BACKTEST_PROGRESS == 0:
             print(f"  {n:,} of {len(pairs):,} valued")
@@ -634,9 +662,14 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
                   f"{_pct(cal['later_bias_calibrated'])}, median error {100 * cal['later_error']:.1f}% → "
                   f"{100 * cal['later_error_calibrated']:.1f}%")
         if calibrate:
-            stored = await AppSettingsRepository(db).set("valuation.calibration", round(float(cal["factor"]), 3))
-            print(f"  Stored valuation.calibration = {stored['value']}: estimate_price multiplies every estimate "
-                  f"from sales by it from now")
+            refused = calibration_holds(cal)
+            if refused:
+                print(f"  Not stored: {refused}; the stored calibration stays")
+            else:
+                stored = await AppSettingsRepository(db).set("valuation.calibration",
+                                                              round(float(cal["factor"]), 3))
+                print(f"  Stored valuation.calibration = {stored['value']}: estimate_price multiplies every "
+                      f"estimate from sales by it from now")
     elif calibrate:
         raise UsageError("No house was valued from sales: nothing to calibrate")
     for g in await repo.large(variant):
@@ -713,6 +746,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="value a listed area far above the usual one as listed")
     bt.add_argument("--trend", action="store_true",
                     help="carry the House Price Index on to the day valued at its last 6 months' pace")
+    bt.add_argument("--estate", action="store_true",
+                    help="move each estimate toward the sales next to the house")
+    bt.add_argument("--estate-km", type=float, default=ESTATE_KM, metavar="0.3",
+                    help=f"next to it: within this many km, or on its street or in its postcode "
+                         f"(default {ESTATE_KM:g})")
+    bt.add_argument("--estate-k", type=float, default=ESTATE_K, metavar="3",
+                    help=f"this many sales next to it move the estimate half way (default {ESTATE_K:g})")
     bt.add_argument("--calibrate", action="store_true",
                     help="store the calibration as valuation.calibration, for estimate_price to apply")
     bt.add_argument("--worst", type=int, default=5, help="list this many furthest out (default 5)")
@@ -739,7 +779,8 @@ async def run(args) -> int:
             return await show(pool, args.listing_id, args.radius, args.tolerance, args.type)
         if args.command == "backtest":
             return await backtest(pool, args.area_factor, args.worst, args.limit, args.own_epc, args.typical_area,
-                                  args.area_cap, args.trend, args.calibrate)
+                                  args.area_cap, args.trend, args.calibrate, args.estate, args.estate_km,
+                                  args.estate_k)
         if args.command == "type":
             if not args.file and not args.listing_id:
                 raise UsageError("Name a listing and its type, or --file")
