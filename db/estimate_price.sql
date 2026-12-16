@@ -81,6 +81,16 @@
 -- estate that sells below the streets around it is valued nearer its
 -- neighbours' prices than the 1 km median.
 --
+-- expected_price (FR-12.14) is what the house is likely to sell for: its
+-- asking price moved toward the uncalibrated estimate from sales,
+-- asking × shift × (estimate / asking)^weight, the weight and shift fitted
+-- by the backtest on what houses sold for and stored as the settings
+-- valuation.sale_weight and valuation.sale_shift (backtest --calibrate;
+-- none stored: 0 and 1, the asking price itself). The agent's price
+-- carries what the model cannot see (condition, a busy road, the
+-- construction), so it is the better guide to a sale; the estimate stays
+-- the independent check. NULL for an estimate from asking prices.
+--
 -- The asking prices near a house (neighbour_comps) are searched only when
 -- too few sales are found; asking_comps is NULL when they were not.
 
@@ -562,7 +572,8 @@ CREATE FUNCTION estimate_price(
     typical_m2          numeric,   -- typical_area's; NULL: p_typical_area false, or too few houses like it
     calibration         numeric,   -- the factor the estimate and its range were multiplied by; 1 on basis asking
     local_comps         integer,   -- with p_estate: the comparables next to the house
-    estate_factor       numeric    -- with p_estate: what they moved the estimate by; 1 otherwise
+    estate_factor       numeric,   -- with p_estate: what they moved the estimate by; 1 otherwise
+    expected_price      numeric    -- what it is likely to sell for (FR-12.14); NULL on basis asking
 ) LANGUAGE sql STABLE AS $$
 WITH listed AS (
     SELECT s.price,
@@ -651,6 +662,13 @@ WITH listed AS (
                      WHERE s.key = 'valuation.calibration' AND jsonb_typeof(s.value) = 'number'
                        AND (s.value #>> '{}')::numeric > 0.5 AND (s.value #>> '{}')::numeric <= 1.5),
                     1) AS f
+), sale_fit AS (                -- the stored weight and shift, each within its rule (db/app_settings.py)
+    SELECT coalesce((SELECT (s.value #>> '{}')::numeric FROM app_settings s
+                     WHERE s.key = 'valuation.sale_weight' AND jsonb_typeof(s.value) = 'number'
+                       AND (s.value #>> '{}')::numeric BETWEEN 0 AND 1), 0) AS weight,
+           coalesce((SELECT (s.value #>> '{}')::numeric FROM app_settings s
+                     WHERE s.key = 'valuation.sale_shift' AND jsonb_typeof(s.value) = 'number'
+                       AND (s.value #>> '{}')::numeric > 0.8 AND (s.value #>> '{}')::numeric <= 1.2), 1) AS shift
 ), ok AS (
     SELECT me.price, me.total_m2, me.living_m2, me.area_from, me.kind, me.kind_from, me.typical_m2,
            me.m2 * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2,
@@ -696,8 +714,12 @@ SELECT p_listing_id,
        ok.typical_m2,
        ok.calibrated,
        ok.local_n,
-       round(ok.estate_f, 3)
-FROM ok;
+       round(ok.estate_f, 3),
+       CASE WHEN ok.basis = 'sold' AND ok.price > 0 AND ok.q2 > 0
+            THEN round((ok.price * sf.shift * power(ok.q2 * ok.m2 * ok.estate_f / ok.price, sf.weight))::numeric, -3)
+       END
+FROM ok
+CROSS JOIN sale_fit sf;
 $$;
 
 

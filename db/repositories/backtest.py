@@ -27,6 +27,14 @@ far estimate_price's values are from what houses really sold for.
   to show it holds for houses it was not fitted on, the factor fitted on
   the earlier half of the houses by the day their sales were agreed,
   applied to the later half.
+- gap (FR-12.14): the houses by how far the calibrated estimate was above
+  their asking price, with how they sold against it and the model's
+  bias: whether a model far above the asking price found a bargain or
+  missed what the agent priced in.
+- expected sale price (FR-12.14): the asking price moved toward the
+  estimate, sold ≈ asking × shift × (estimate / asking)^weight, fitted by
+  least squares on the logs; its error beside the asking price's alone,
+  and fitted on the earlier half, applied to the later half.
 - store and report: a variant's rows, replacing its last run's, and their
   error against the prices the houses sold for, beside the asking prices'
   own error, the sold houses' certificate area over the floorplan area
@@ -46,7 +54,7 @@ PRICE_FROM, PRICE_TO = 0.85, 1.05
 LARGE = 1.2                 # a listed area this far above the usual one is reported apart
 AREA_CAP = 1.2              # estimate_price's p_area_cap default
 CALIBRATION = 1.0           # valuation.calibration with none stored: none
-CALIBRATION_MIN_HOUSES = 30  # fewer valued from sales: the calibration is not stored
+CALIBRATION_MIN_HOUSES = 30  # fewer valued from sales: the calibration and the sale fit are not stored
 ESTATE_KM, ESTATE_K = 0.3, 3  # estimate_price's p_estate_km and p_estate_k defaults
 
 PAIRS_SQL = f"""
@@ -185,6 +193,47 @@ FROM b CROSS JOIN fit
 GROUP BY fit.factor, fit.early_factor
 """
 
+GAP_SQL = f"""
+WITH b AS (
+    SELECT estimate * $2 / asking_price - 1 AS gap, sold_price::numeric / asking_price - 1 AS sold_vs_asking,
+           estimate * $2 / sold_price - 1 AS err
+    FROM valuation_backtest WHERE variant = $1 AND {SOLD} AND asking_price > 0
+)
+SELECT CASE WHEN gap < 0 THEN 0 WHEN gap < 0.10 THEN 1 WHEN gap < 0.20 THEN 2 ELSE 3 END AS band,
+       count(*) AS houses,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY sold_vs_asking) AS sold_vs_asking,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY err) AS bias
+FROM b GROUP BY 1 ORDER BY 1
+"""
+GAP_BANDS = ("below its asking price", "0-10% above", "10-20% above", "over 20% above")
+
+# ln(sold / asking) = ln(shift) + weight × ln(estimate / asking): the
+# expected price over the sold one is exp(c + w x - y).
+SALE_FIT_SQL = f"""
+WITH b AS (
+    SELECT ln(sold_price::numeric / asking_price)::float8 AS y, ln(estimate / asking_price)::float8 AS x,
+           row_number() OVER (ORDER BY agreed_on, dwelling_id) AS k, count(*) OVER () AS n
+    FROM valuation_backtest WHERE variant = $1 AND {SOLD} AND estimate > 0 AND asking_price > 0
+), fit AS (
+    SELECT regr_slope(y, x) AS w, regr_intercept(y, x) AS c,
+           regr_slope(y, x) FILTER (WHERE k <= n / 2) AS w_early,
+           regr_intercept(y, x) FILTER (WHERE k <= n / 2) AS c_early
+    FROM b
+)
+SELECT fit.w AS weight, exp(fit.c) AS shift, fit.w_early AS early_weight, exp(fit.c_early) AS early_shift,
+       count(*) AS houses,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY abs(exp(fit.c + fit.w * x - y) - 1)) AS error,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY abs(exp(-y) - 1)) AS asking_error,
+       avg((abs(exp(fit.c + fit.w * x - y) - 1) <= 0.05)::int) AS within_5,
+       count(*) FILTER (WHERE k > n / 2) AS later,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY abs(exp(fit.c_early + fit.w_early * x - y) - 1))
+           FILTER (WHERE k > n / 2) AS later_error,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY abs(exp(-y) - 1)) FILTER (WHERE k > n / 2) AS later_asking_error
+FROM b CROSS JOIN fit
+WHERE fit.w IS NOT NULL
+GROUP BY fit.w, fit.c, fit.w_early, fit.c_early
+"""
+
 BY_QUARTER_SQL = f"""
 SELECT to_char(agreed_on, 'YYYY "Q"Q') AS quarter, count(*) AS houses,
        percentile_cont(0.5) WITHIN GROUP (ORDER BY abs({ERR})) AS error,
@@ -246,6 +295,18 @@ class BacktestRepository:
         """The calibration factor and how it does (CALIBRATION_SQL); None
         when no house was valued from sales."""
         row = await self.db.fetchrow(CALIBRATION_SQL, variant)
+        return dict(row) if row else None
+
+    async def gap(self, variant: str, factor: float) -> List[Dict]:
+        """The houses by how far the estimate × factor was above their
+        asking price (GAP_SQL), each band named."""
+        return [{**dict(r), "label": GAP_BANDS[r["band"]]}
+                for r in await self.db.fetch(GAP_SQL, variant, factor)]
+
+    async def sale_fit(self, variant: str) -> Optional[Dict]:
+        """The expected sale price's weight and shift and how they do
+        (SALE_FIT_SQL); None with fewer than two houses to fit."""
+        row = await self.db.fetchrow(SALE_FIT_SQL, variant)
         return dict(row) if row else None
 
     async def by_quarter(self, variant: str) -> List[Dict]:

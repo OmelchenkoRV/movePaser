@@ -15,6 +15,8 @@ owns, stored in app_settings (Alembic 031) when changed.
     flags.phrases                  the flag phrases of a description (FR-3.5)
     push.look_back_days            days a change stays pushable (FR-5.7)
     valuation.calibration          × an estimate from sales, from the backtest (FR-12.12)
+    valuation.sale_weight          the model's weight in the expected sale price, from the backtest (FR-12.14)
+    valuation.sale_shift           × the asking price in the expected sale price, likewise
 
 The defaults stay in the code, next to the code that uses them, and a
 missing row means the default. A value is checked when it is read
@@ -35,6 +37,9 @@ import logging
 import math
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+
+SALE_WEIGHT, SALE_WEIGHT_RANGE = 0.0, (0.0, 1.0)    # none stored: the asking price, unmoved by the model
+SALE_SHIFT, SALE_SHIFT_RANGE = 1.0, (0.8, 1.2)      # more than the first, at most the second
 
 from db.repositories.backtest import CALIBRATION
 from db.repositories.embeddings import MIN_SIMILARITY
@@ -66,6 +71,8 @@ class AppSettings:
     flag_phrases: FlagPhrases = DEFAULT_FLAGS
     push_look_back_days: int = EVENT_WINDOW_DAYS
     valuation_calibration: float = CALIBRATION
+    valuation_sale_weight: float = SALE_WEIGHT
+    valuation_sale_shift: float = SALE_SHIFT
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +105,16 @@ def above(low: float, high: float) -> Callable[[Any], float]:
         number = _number(value)
         if not low < number <= high:
             raise ValueError(f"must be more than {low:g} and at most {high:g}")
+        return float(number)
+    return parse
+
+
+def between(low: float, high: float) -> Callable[[Any], float]:
+    """A number from low to high, both taken."""
+    def parse(value: Any) -> float:
+        number = _number(value)
+        if not low <= number <= high:
+            raise ValueError(f"must be from {low:g} to {high:g}")
         return float(number)
     return parse
 
@@ -176,6 +193,15 @@ SETTINGS: Dict[str, Setting] = {s.key: s for s in (
             "What estimate_price multiplies an estimate from sales by: the median of what houses sold for "
             "over their estimates, which manage_sold_prices.py backtest --calibrate measures and stores "
             "(FR-12.12). 1 is none. db/estimate_price.sql reads it at each valuation.", above(0.5, 1.5)),
+    Setting("valuation.sale_weight", "valuation_sale_weight",
+            "The expected sale price is the asking price × valuation.sale_shift × (estimate / asking "
+            "price)^this: how far the model moves it from the asking price, 0 not at all. "
+            "manage_sold_prices.py backtest --calibrate fits both on what houses sold for and stores them "
+            "(FR-12.14); db/estimate_price.sql reads them at each valuation.", between(*SALE_WEIGHT_RANGE)),
+    Setting("valuation.sale_shift", "valuation_sale_shift",
+            "What the expected sale price multiplies the asking price by besides the model's pull "
+            "(valuation.sale_weight): below 1 where houses sell under their asking prices (FR-12.14).",
+            above(*SALE_SHIFT_RANGE)),
 )}
 
 
