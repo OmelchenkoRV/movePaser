@@ -13,7 +13,7 @@ Usage:
     python manage_sold_prices.py type LISTING_ID D|S|T|F|O|none
     python manage_sold_prices.py type --file FILE
     python manage_sold_prices.py backtest [--area-factor 0.95] [--own-epc] [--no-typical-area]
-                                          [--area-cap 1.3 | --no-area-cap] [--trend] [--worst 10]
+                                          [--area-cap 1.3 | --no-area-cap] [--trend] [--worst 10] [--calibrate]
     python manage_sold_prices.py summary
 
 load         the yearly files, 2022 to this year unless years are named,
@@ -79,7 +79,13 @@ backtest     how far the valuation is from what houses really sold for
              sales were agreed, against the model as it is on the houses
              both valued, and for listed areas over 1.2 times the usual
              one (Alembic 055); --worst lists the furthest out. The index
-             is read as published on the day valued. Load
+             is read as published on the day valued. Estimates are made
+             uncalibrated, and the report gives the calibration (FR-12.12):
+             the median of what the houses sold for over their estimates,
+             the error with it, and the factor fitted on the earlier half
+             of the houses applied to the later half; --calibrate stores
+             it as the setting valuation.calibration, which estimate_price
+             multiplies every estimate from sales by from then on. Load
              db/estimate_price.sql first.
 summary      the sales stored, by postcode district.
 
@@ -107,6 +113,7 @@ from typing import AsyncIterator, Dict, Iterable, List, Optional, Sequence, Tupl
 import asyncpg
 
 from db.config import DB_CONFIG
+from db.repositories.app_settings import AppSettingsRepository
 from db.repositories.backtest import AREA_CAP, LARGE, BacktestRepository
 from db.repositories.epc import EpcRepository, NotNow
 from db.repositories.sold_prices import Applied, SoldPriceRepository
@@ -469,6 +476,7 @@ def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence
                 f"{estimate['radius_km']:g} km and {estimate['size_tol']:.0%} of {estimate['area_m2']} m² "
                 f"({_AREA_FROM.get(estimate['area_from'], estimate['area_from'])}), "
                 f"at £{estimate['median_price_per_m2']:,.0f}/m²"
+                + (f", × {estimate['calibration']:g} calibrated" if estimate.get("calibration") not in (None, 1) else "")
                 + (f"; {kind} as {source} says" if source else ""))
     else:
         why = ("neither its listings nor its description say whether it is detached, semi-detached or "
@@ -566,11 +574,13 @@ def _variant(area_factor: float, own_epc: bool, typical_area: bool, area_cap: Op
 
 async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional[int] = None,
                    own_epc: bool = False, typical_area: bool = True, area_cap: Optional[float] = AREA_CAP,
-                   trend: bool = False) -> int:
+                   trend: bool = False, calibrate: bool = False) -> int:
     """Value each sold house as at the day its sale was agreed and compare
     the estimate with the price it sold for."""
     repo = BacktestRepository(db)
     variant = _variant(area_factor, own_epc, typical_area, area_cap, trend)
+    if calibrate and variant != "current":
+        raise UsageError("--calibrate stores the model as it is: run it without the variant's options")
     try:
         pairs = await repo.pairs()
     except asyncpg.UndefinedFunctionError:
@@ -613,6 +623,22 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
         print(f"  On the {both['houses']:,} houses the model as it is valued too: median error "
               f"{100 * both['error']:.1f}% (as it is {100 * both['base_error']:.1f}%), bias {_pct(both['bias'])} "
               f"(as it is {_pct(both['base_bias'])})")
+    cal = await repo.calibration(variant) if r["valued"] else None
+    if cal:
+        print(f"  Calibration: × {cal['factor']:.3f}, the median of what they sold for over their estimates: "
+              f"median error {100 * cal['error']:.1f}%, {100 * cal['within_10']:.0f}% within 10%, "
+              f"{100 * cal['within_20']:.0f}% within 20%")
+        if cal["early_factor"] is not None and cal["later"]:
+            print(f"    Fitted on the {cal['houses'] - cal['later']:,} agreed first (× {cal['early_factor']:.3f}), "
+                  f"on the {cal['later']:,} agreed later: bias {_pct(cal['later_bias'])} → "
+                  f"{_pct(cal['later_bias_calibrated'])}, median error {100 * cal['later_error']:.1f}% → "
+                  f"{100 * cal['later_error_calibrated']:.1f}%")
+        if calibrate:
+            stored = await AppSettingsRepository(db).set("valuation.calibration", round(float(cal["factor"]), 3))
+            print(f"  Stored valuation.calibration = {stored['value']}: estimate_price multiplies every estimate "
+                  f"from sales by it from now")
+    elif calibrate:
+        raise UsageError("No house was valued from sales: nothing to calibrate")
     for g in await repo.large(variant):
         print(f"  Listed area {'over' if g['large'] else 'up to'} {LARGE:g}× the usual for houses like it: "
               f"{g['houses']:,} houses, error {100 * g['error']:.1f}%, bias {_pct(g['bias'])}")
@@ -687,6 +713,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="value a listed area far above the usual one as listed")
     bt.add_argument("--trend", action="store_true",
                     help="carry the House Price Index on to the day valued at its last 6 months' pace")
+    bt.add_argument("--calibrate", action="store_true",
+                    help="store the calibration as valuation.calibration, for estimate_price to apply")
     bt.add_argument("--worst", type=int, default=5, help="list this many furthest out (default 5)")
     bt.add_argument("--limit", type=int, help="value only the first N houses")
     sub.add_parser("summary", help="the sales stored, by postcode district")
@@ -711,7 +739,7 @@ async def run(args) -> int:
             return await show(pool, args.listing_id, args.radius, args.tolerance, args.type)
         if args.command == "backtest":
             return await backtest(pool, args.area_factor, args.worst, args.limit, args.own_epc, args.typical_area,
-                                  args.area_cap, args.trend)
+                                  args.area_cap, args.trend, args.calibrate)
         if args.command == "type":
             if not args.file and not args.listing_id:
                 raise UsageError("Name a listing and its type, or --file")
