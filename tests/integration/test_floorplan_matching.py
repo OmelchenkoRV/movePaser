@@ -145,7 +145,7 @@ async def test_fr717_only_candidates_with_plans_on_both_sides_are_compared(db):
     target, other_layout, bigger, far, no_plan = IDS[:5]
     await _scraped(db, target, "ITEST-P-ROMANS")
     await _scraped(db, other_layout, "ITEST-P-DAVIS", metres_north=20)
-    await _scraped(db, bigger, "ITEST-P-DAVIS", metres_north=20, bedrooms="4")
+    await _scraped(db, bigger, "ITEST-P-DAVIS", metres_north=20, bedrooms="5")   # two bedrooms more
     await _scraped(db, far, "ITEST-P-DAVIS", metres_north=400)
     await _scraped(db, no_plan, "ITEST-P-DAVIS", metres_north=20)
     await _plans(db, target, FIRST)
@@ -158,6 +158,20 @@ async def test_fr717_only_candidates_with_plans_on_both_sides_are_compared(db):
     assert list(stats["scores"]) == [tuple(sorted((target, other_layout)))]    # the only candidate with a plan
     assert 0.3 < stats["scores"][tuple(sorted((target, other_layout)))].score < 0.5
     assert await MatchRepository(db).for_listings([target]) == []
+
+
+async def test_fr717_a_bedroom_count_one_apart_is_compared_and_held_for_review(db):
+    """Agents disagree about a box room: a relisting may call the fourth
+    bedroom an office. Its plan matches, but a pair whose counts differ
+    never merges."""
+    a, b = IDS[0], IDS[1]
+    await _scraped(db, a, "ITEST-P-ROMANS")
+    await _scraped(db, b, "ITEST-P-DAVIS", metres_north=20, bedrooms="4")
+    await _plans(db, a, FIRST)
+    await _plans(db, b, FIRST)
+    [found] = await match_floorplans(db, a)
+    assert (found.other_listing_id, found.confidence, found.reason, found.merge) == \
+        (b, "POSSIBLE", "bedrooms_differ", False)
 
 
 async def test_fr717_the_threshold_is_a_setting(db):

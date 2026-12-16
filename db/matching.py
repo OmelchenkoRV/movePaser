@@ -54,6 +54,9 @@ LOCATION = "LOCATION"
 ADDRESS = "ADDRESS"
 
 
+BEDROOMS_DIFFER = "bedrooms_differ"     # photo or floorplan candidates whose bedroom counts differ
+
+
 def _is_live(features: Dict[str, Any]) -> bool:
     return (features.get("status") or "").strip().upper() != "OFF THE MARKET"
 
@@ -66,6 +69,33 @@ def house_number(features: Dict[str, Any]) -> Optional[str]:
 
 def postcode(features: Dict[str, Any]) -> Optional[str]:
     return normalise_postcode(features.get("dwelling_postcode") or features.get("address_postcode"))
+
+
+def bedroom_count(value: Any) -> Optional[int]:
+    """A listing's bedrooms as a number ("3" is 3), or None."""
+    digits = re.sub(r"[^0-9]", "", str(value or ""))
+    return int(digits) if digits else None
+
+
+def bedrooms_near(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """FR-7.7: both bedroom counts known and at most one apart, as photo and
+    floorplan matching compare listings: agents disagree about a box room,
+    one calling it a fourth bedroom and the next an office."""
+    count_a, count_b = bedroom_count(a.get("bedrooms")), bedroom_count(b.get("bedrooms"))
+    return count_a is not None and count_b is not None and abs(count_a - count_b) <= 1
+
+
+def held_for_review(a: Dict[str, Any], b: Dict[str, Any]) -> Optional[str]:
+    """Why photo or floorplan matching must not merge a pair of its
+    candidates, however well they match, or None: blocked()'s reasons, or
+    bedroom counts that differ (BEDROOMS_DIFFER; the candidates allow them
+    one apart). Such a pair is stored as POSSIBLE for review."""
+    reason = blocked(a, b)
+    if reason:
+        return reason
+    if bedroom_count(a.get("bedrooms")) != bedroom_count(b.get("bedrooms")):
+        return BEDROOMS_DIFFER
+    return None
 
 
 def blocked(a: Dict[str, Any], b: Dict[str, Any]) -> Optional[str]:

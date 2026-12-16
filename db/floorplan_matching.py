@@ -8,9 +8,11 @@ plans (workers/task_handlers.py). It compares the plans' wall-line maps
 candidates only, never with every listing:
 
 - candidates (FR-7.17): those of the location rule (FR-4.3: the same
-  bedrooms and type, and the same address or pins within about 35 m) and
-  those of photo matching (FR-7.7: the same street, with pins up to 200 m
-  apart). Both listings need a plan with a wall map;
+  type, and the same address or pins within about 35 m) and those of
+  photo matching (FR-7.7: the same street, with pins up to 200 m apart),
+  their bedrooms at most one apart, as photo matching allows: a pair
+  whose counts differ is held for review and never merges
+  (bedrooms_differ). Both listings need a plan with a wall map;
 - a pair's score is the best overlay of any plan of one listing with any
   plan of the other: 1.00 for the same drawing. A score of at least the
   setting floorplan.min_overlay is a floorplan match;
@@ -49,7 +51,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import asyncpg
 
 from db.app_settings import AppSettings
-from db.matching import blocked
+from db.matching import bedrooms_near, held_for_review
 from db.photo_matching import NEAR, PhotoSettings, box_degrees, distance_band, photo_pairs, usable_photos, wide_candidate
 from db.repositories.app_settings import load_app_settings
 from db.repositories.floorplans import rooms_for, walls_for
@@ -89,7 +91,7 @@ class Scored:
     """A candidate pair with plans on both sides, matched or not."""
     score: float
     plans: Dict[str, str]               # listing -> its plan that overlays best
-    reason: Optional[str] = None        # blocked: same_agent or different_house_numbers
+    reason: Optional[str] = None        # held for review: same_agent, different_house_numbers, bedrooms_differ
     rooms: Optional[RoomComparison] = None      # the plans compared by their rooms (FR-7.22)
 
 
@@ -121,7 +123,7 @@ def _close(a: Dict, b: Dict, photo: PhotoSettings) -> bool:
 def is_candidate(a: Dict, b: Dict, settings: AppSettings = AppSettings()) -> bool:
     """FR-7.17: whether two listings' features (MatchRepository.features)
     make them a candidate pair of the location rule or of photo matching."""
-    same_kind = (a.get("bedrooms") is not None and a["bedrooms"] == b.get("bedrooms")
+    same_kind = (bedrooms_near(a, b)
                  and a.get("property_type_id") is not None and a["property_type_id"] == b.get("property_type_id"))
     return same_kind and _close(a, b, PhotoSettings.from_app(settings))
 
@@ -189,7 +191,7 @@ async def match_floorplans(
         if best is None:
             continue
         score, key, other_key = best
-        reason = blocked(target, candidate)
+        reason = held_for_review(target, candidate)
         by_rooms = rooms_between(rooms, listing_id, other_id)
         scores[tuple(sorted((listing_id, other_id)))] = Scored(
             score, {listing_id: key, other_id: other_key}, reason, by_rooms)

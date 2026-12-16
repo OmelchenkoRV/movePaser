@@ -112,8 +112,10 @@ ADDRESS_CANDIDATES_SQL = _FEATURES_SQL + """
       AND (upper(replace(d.paon, ' ', '')) = $4 OR a.building ~* $5)
 """ + _CANDIDATE_FILTER.format(days="$6", watched="$7")
 
-# FR-7.7: the wider candidates of photo matching: same bedrooms and type,
-# and the same address or a position inside a box around the listing.
+# FR-7.7: the wider candidates of photo matching: bedrooms at most one
+# apart (agents disagree about a box room; db/matching.py holds a pair
+# whose counts differ for review), the same type, and the same address or
+# a position inside a box around the listing.
 # The box is a prefilter; db/photo_matching.py checks the street and the
 # distance. $1 listing, $2 its dwelling, $3 bedrooms, $4 type, $5 address,
 # $6 latitude, $7 longitude, $8 half the box height and $9 half its width
@@ -121,7 +123,8 @@ ADDRESS_CANDIDATES_SQL = _FEATURES_SQL + """
 WIDE_CANDIDATES_SQL = _FEATURES_SQL + """
     WHERE l.listing_id <> $1
       AND l.dwelling_id <> $2
-      AND v.bedrooms = $3
+      AND abs(NULLIF(regexp_replace(v.bedrooms, '[^0-9]', '', 'g'), '')::int
+              - NULLIF(regexp_replace($3::text, '[^0-9]', '', 'g'), '')::int) <= 1
       AND v.property_type_id = $4
       AND (v.address_id = $5
            OR (abs(v.latitude - $6::numeric) <= $8::numeric AND abs(v.longitude - $7::numeric) <= $9::numeric))

@@ -33,7 +33,7 @@ import asyncpg
 
 from db.app_settings import AppSettings
 from db.floorplan_matching import candidates
-from db.matching import blocked
+from db.matching import held_for_review
 from db.photo_matching import PhotoSettings, photo_pairs, photo_settings, usable_photos
 from db.repositories.embeddings import embedded_keys, similarities
 from db.repositories.matches import MatchRepository
@@ -144,10 +144,11 @@ async def compare_pairs(pool: asyncpg.Pool, pairs: Iterable[Pair], settings: Opt
 
 async def candidate_pairs(pool: asyncpg.Pool, listing_ids: Sequence[str],
                           settings: AppSettings) -> Dict[Pair, Optional[str]]:
-    """{pair: why it must never match, or None} for the candidates of the
-    location rule and of photo matching (FR-4.3, FR-7.7) of each listing,
-    among the given listings, as floorplan matching proposes them
-    (db/floorplan_matching.py). A pair is found from either side."""
+    """{pair: why it must not merge (held_for_review), or None} for the
+    candidates of the location rule and of photo matching (FR-4.3, FR-7.7)
+    of each listing, among the given listings, as floorplan matching
+    proposes them (db/floorplan_matching.py). A pair is found from either
+    side."""
     wanted = set(listing_ids)
     matches = MatchRepository(pool)
     watched = await WatchlistRepository(pool).watched_dwelling_ids()
@@ -158,5 +159,5 @@ async def candidate_pairs(pool: asyncpg.Pool, listing_ids: Sequence[str],
             continue
         for c in await candidates(matches, target, watched, settings):
             if c["listing_id"] in wanted:
-                result.setdefault(tuple(sorted((listing_id, c["listing_id"]))), blocked(target, c))
+                result.setdefault(tuple(sorted((listing_id, c["listing_id"]))), held_for_review(target, c))
     return result

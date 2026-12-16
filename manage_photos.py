@@ -421,7 +421,7 @@ def room_comparison_text(found) -> str:
 # compare: why floorplan matching holds a pair for review (db/merge_check.py).
 FLOORPLAN_HELD_TEXT = {"same_agent": "one agent has both live", "different_house_numbers": "the house numbers differ",
                        "mirrored": "the plans are mirror images, likely neighbours",
-                       "rooms_differ": "their rooms differ"}
+                       "rooms_differ": "their rooms differ", "bedrooms_differ": "their bedroom counts differ"}
 
 
 async def _floorplan_verdict(pool, listing_a: str, listing_b: str, score: float, by_rooms=None) -> str:
@@ -1009,6 +1009,8 @@ def held_back_text(c) -> str:
         return "their plans' rooms differ"
     if c.reason == "mirrored":
         return "their plans' rooms agree only mirrored: likely neighbours"
+    if c.reason == "bedrooms_differ":
+        return "their bedroom counts differ"
     return "the house numbers differ"
 
 
