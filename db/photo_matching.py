@@ -401,6 +401,7 @@ class Comparison:
     rooms: Optional[RoomComparison] = None      # the plans compared by their rooms, when both have one
     room_photos: Optional[float] = None         # tier 2's score of the photos tier 1 did not pair, when asked
     tier2: bool = False                 # tier 1 pairs too few, and tier 2 stores the pair if it scores enough
+    same_house: bool = False            # both listings are of one house already: matching compares them no more
 
     @property
     def compared(self) -> int:
@@ -428,9 +429,10 @@ async def compare_listings(pool: asyncpg.Pool, listing_id: str, other_id: str,
     same_kind = bedrooms_near(a, b) and a["property_type_id"] == b["property_type_id"]
     candidate = same_kind and wide_candidate(a, b, settings.wide_metres)
     block = held_for_review(a, b)
+    same_house = a.get("dwelling_id") is not None and a["dwelling_id"] == b.get("dwelling_id")
     would = reason = room_photos = None
     by_rooms = rooms_between(rooms, listing_id, other_id)
-    if candidate and len(pairs) >= settings.min_pairs:
+    if candidate and not same_house and len(pairs) >= settings.min_pairs:
         decision = await decide(pool, listing_id, other_id, block, len(pairs),
                                 min(len(mine.photos), len(theirs.photos)), by_rooms, settings)
         reason, room_photos = decision.reason, decision.room_photos
@@ -443,6 +445,7 @@ async def compare_listings(pool: asyncpg.Pool, listing_id: str, other_id: str,
         (closest_misses(mine.photos, theirs.photos, pairs),
          closest_misses(theirs.photos, mine.photos, [(p[1], p[0], p[2]) for p in pairs])),
         settings, reason, by_rooms, room_photos,
-        bool(candidate and len(pairs) < settings.min_pairs and mine.photos and theirs.photos
+        bool(candidate and not same_house and len(pairs) < settings.min_pairs and mine.photos and theirs.photos
              and tier2_reach(a, b, settings)),
+        same_house,
     )

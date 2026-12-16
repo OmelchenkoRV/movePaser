@@ -296,6 +296,16 @@ async def test_compare_says_what_floorplan_matching_would_store(db, capsys):
             "that agree and photos of the rooms that agree." in capsys.readouterr().out)
 
 
+async def test_compare_says_when_the_two_are_already_one_house(db, capsys):
+    first, again = await _relisted(db, photos_shared=2)
+    await DwellingRepository(db).merge_listings(first, again)
+    await cli.compare(db, first, again)
+    out = capsys.readouterr().out
+    assert "already one house, so matching compares them no more" in out
+    assert "Photo matching would store nothing: they are already one house." in out
+    assert "Floorplan matching would not compare them: they are already one house." in out
+
+
 async def test_floorplan_report_counts_the_labelled_pairs(db, capsys, monkeypatch):
     monkeypatch.setattr(cli, "_minio", lambda: (None, "bucket"))
     monkeypatch.setattr(cli, "_read_object", lambda client, bucket, key: OBJECTS[key])
