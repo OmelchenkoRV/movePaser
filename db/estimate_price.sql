@@ -44,10 +44,18 @@
 --
 -- p_area_m2 values the house at an area given in the certificates'
 -- measure instead of its own (its own EPC's, say; area_from given), as is.
--- p_typical_area values a house whose listings give no area at the usual
--- area of houses like it for sale near it (typical_area; area_from
--- typical), its range from that area's quartiles, and returns the usual
--- area (typical_m2) of any house, to show an area far from it.
+-- A house whose listings give no area is valued at the usual area of
+-- houses like it for sale near it (typical_area; area_from typical), its
+-- range from that area's quartiles: the backtest found these no further
+-- from the prices houses sold for than listed areas (manage_sold_prices.py
+-- backtest, December 2026). p_typical_area => false leaves such a house
+-- unvalued, as before. The usual area (typical_m2) is returned for any
+-- house, to show a listed area far from it. p_area_cap values a listed
+-- area above that many times the usual one at the cap (area_from capped):
+-- the backtest found listed areas over 1.2 times the usual 20% too high.
+--
+-- The asking prices near a house (neighbour_comps) are searched only when
+-- too few sales are found; asking_comps is NULL when they were not.
 
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer);
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean);
@@ -55,6 +63,8 @@ DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision,
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric);
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
                                        numeric, boolean);
+DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
+                                       numeric, boolean, numeric);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
                                    numeric);
@@ -244,8 +254,8 @@ $$;
 -- its latest listing, within 1 km, else 2 km, else 3 km, wherever at
 -- least p_min are found; m2_low and m2_high their quartiles. No row for a
 -- house of no type or no bedrooms, or with fewer than p_min like it.
--- estimate_price values a house whose listings give no area at it
--- (p_typical_area), and shows how far a listed area is from it.
+-- estimate_price values a house whose listings give no area at it, and
+-- caps a listed area far above it (p_area_cap).
 CREATE FUNCTION typical_area(
     p_listing_id text,
     p_living     boolean DEFAULT true,   -- living areas (true) or total areas (false)
@@ -455,7 +465,8 @@ CREATE FUNCTION estimate_price(
     p_as_of      date             DEFAULT NULL,  -- value as at this day, from sales before it; NULL: today
     p_area_factor numeric         DEFAULT 1,     -- the house's area in the certificates' measure (sold basis)
     p_area_m2    numeric          DEFAULT NULL,  -- value at this area instead, in the certificates' measure
-    p_typical_area boolean        DEFAULT false  -- no area listed: value at typical_area's
+    p_typical_area boolean        DEFAULT true,  -- no area listed: value at typical_area's
+    p_area_cap   numeric          DEFAULT NULL   -- a listed area over this × typical_area's: valued at the cap
 ) RETURNS TABLE (
     listing_id          text,
     asking_price        bigint,
@@ -466,17 +477,17 @@ CREATE FUNCTION estimate_price(
     asking_vs_estimate  numeric,   -- % the asking price is above (+) or below (-) the estimate
     comps               integer,   -- the comparables of the basis
     sold_comps          integer,   -- the sales found, at the search that found them
-    asking_comps        integer,   -- the listings for sale found, likewise
+    asking_comps        integer,   -- the listings for sale found, likewise; NULL: not searched, sales sufficed
     median_price_per_m2 numeric,   -- weighted by sold_comps' weight on basis sold
     area_m2             numeric,   -- the area valued (× p_area_factor on basis sold, but a given one)
-    area_from           text,      -- plan; agent: the agent's size, the plans settling none; given; typical
+    area_from           text,      -- plan; agent: the agent's size, the plans settling none; given; typical; capped
     total_m2            numeric,   -- the size its plans give it, or NULL
     living_m2           numeric,   -- the living area its plans give it, or NULL
     sale_type           text,      -- the Land Registry type of the sales searched; NULL: none searched
     sale_type_from      text,      -- given, house (set by hand), listing, another listing or description
     radius_km           double precision,  -- the search that gave the basis's comparables
     size_tol            double precision,
-    typical_m2          numeric    -- typical_area's, with p_typical_area; NULL: not asked or none found
+    typical_m2          numeric    -- typical_area's; NULL: p_typical_area false, or too few houses like it
 ) LANGUAGE sql STABLE AS $$
 WITH listed AS (
     SELECT s.price,
@@ -493,17 +504,22 @@ WITH listed AS (
     WHERE s.listing_id = p_listing_id
 ), typical AS (
     SELECT ta.* FROM typical_area(p_listing_id, p_living, p_type) ta WHERE p_typical_area
-), me AS (                      -- the area valued: in plans' measure, and as the sales are searched
-    SELECT l.price, l.total_m2, l.living_m2, l.kind, l.kind_from, ty.m2 AS typical_m2,
-           CASE WHEN p_area_m2 IS NOT NULL THEN 'given'
-                WHEN l.m2 IS NOT NULL THEN l.area_from
-                WHEN ty.m2 IS NOT NULL THEN 'typical' END AS area_from,
-           coalesce(p_area_m2, l.m2, ty.m2) AS m2,
-           coalesce(p_area_m2, l.m2, ty.m2_low) AS m2_low,
-           coalesce(p_area_m2, l.m2, ty.m2_high) AS m2_high,
-           CASE WHEN p_area_m2 IS NOT NULL THEN 1 ELSE coalesce(p_area_factor, 1) END AS factor
+), capped AS (                  -- a listed area, at most p_area_cap × the usual one
+    SELECT l.*, ty.m2 AS typical_m2, ty.m2_low AS typical_low, ty.m2_high AS typical_high,
+           CASE WHEN l.m2 > p_area_cap * ty.m2 THEN round(p_area_cap * ty.m2, 1) END AS cap_m2
     FROM listed l
     LEFT JOIN typical ty ON true
+), me AS (                      -- the area valued: in plans' measure, and as the sales are searched
+    SELECT c.price, c.total_m2, c.living_m2, c.kind, c.kind_from, c.typical_m2,
+           CASE WHEN p_area_m2 IS NOT NULL THEN 'given'
+                WHEN c.cap_m2 IS NOT NULL THEN 'capped'
+                WHEN c.m2 IS NOT NULL THEN c.area_from
+                WHEN c.typical_m2 IS NOT NULL THEN 'typical' END AS area_from,
+           coalesce(p_area_m2, c.cap_m2, c.m2, c.typical_m2) AS m2,
+           coalesce(p_area_m2, c.cap_m2, c.m2, c.typical_low) AS m2_low,
+           coalesce(p_area_m2, c.cap_m2, c.m2, c.typical_high) AS m2_high,
+           CASE WHEN p_area_m2 IS NOT NULL THEN 1 ELSE coalesce(p_area_factor, 1) END AS factor
+    FROM capped c
 ), sold_rows AS (               -- each sale's share of the weight, cheapest per m² first
     SELECT sc.*,
            sum(sc.weight) OVER (ORDER BY sc.price_per_m2, sc.transaction_id) AS cum,
@@ -524,7 +540,7 @@ WITH listed AS (
     UNION ALL
     SELECT 1, coalesce(p_radius_km, 1.0), coalesce(p_size_tol, 0.15)
     WHERE p_radius_km IS NOT NULL OR p_size_tol IS NOT NULL
-), tried AS (
+), tried AS (                    -- asking prices, only when too few sales were found
     SELECT s.step, s.km, s.tol, c.*
     FROM steps s
     CROSS JOIN LATERAL (
@@ -534,6 +550,7 @@ WITH listed AS (
                percentile_cont(0.75) WITHIN GROUP (ORDER BY nc.price_per_m2) AS q3
         FROM neighbour_comps(p_listing_id, s.km, s.tol, p_living) nc
     ) c
+    WHERE (SELECT sold.n FROM sold) < p_min_comps
 ), asking AS (                  -- the first search with enough, else the widest
     SELECT * FROM tried
     ORDER BY tried.n >= p_min_comps DESC,
@@ -546,7 +563,7 @@ WITH listed AS (
            me.m2_high * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2_high,
            sold.n AS sold_n, asking.n AS asking_n,
            b.*
-    FROM me CROSS JOIN sold CROSS JOIN asking
+    FROM me CROSS JOIN sold LEFT JOIN asking ON true
     CROSS JOIN LATERAL (
         SELECT 'sold' AS basis, sold.n AS n, sold.km, sold.tol, sold.q1, sold.q2, sold.q3
         WHERE sold.n >= p_min_comps
@@ -734,7 +751,7 @@ CREATE FUNCTION offer_price(
     comps           integer,    -- the estimate's comparables, and the search that found them
     radius_km       double precision,
     size_tol        double precision,
-    area_from       text        -- plan, or agent: the agent's size, the plans settling none
+    area_from       text        -- as estimate_price's: plan, agent, typical or capped
 ) LANGUAGE sql STABLE AS $$
 WITH e AS (
     SELECT * FROM estimate_price(p_listing_id, p_radius_km, p_size_tol, p_min_comps, p_living, p_type)
