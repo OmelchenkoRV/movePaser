@@ -62,6 +62,16 @@
 -- latest month stay too high. Valued as at a past day (p_as_of), the
 -- index is read as published by then: its months up to 2 months before.
 --
+-- An estimate from sales is calibrated (FR-12.12): times the median of
+-- what houses sold for over their estimates in the backtest, stored by
+-- manage_sold_prices.py backtest --calibrate as the setting
+-- valuation.calibration (0.5 to 1.5; none stored: 1). The backtest of
+-- December 2026 found estimates a steady 7% above the prices, quarter
+-- after quarter, and a factor fitted on the earlier half of the houses
+-- took the later half's bias to about nothing. p_calibration passes
+-- another (1: none); calibration says the factor applied. The range is
+-- calibrated with it; median_price_per_m2 stays the sales' own.
+--
 -- The asking prices near a house (neighbour_comps) are searched only when
 -- too few sales are found; asking_comps is NULL when they were not.
 
@@ -75,6 +85,8 @@ DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision,
                                        numeric, boolean, numeric);
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
                                        numeric, boolean, numeric, boolean);
+DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
+                                       numeric, boolean, numeric, boolean, numeric);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
                                    numeric);
@@ -510,12 +522,13 @@ CREATE FUNCTION estimate_price(
     p_area_m2    numeric          DEFAULT NULL,  -- value at this area instead, in the certificates' measure
     p_typical_area boolean        DEFAULT true,  -- no area listed: value at typical_area's
     p_area_cap   numeric          DEFAULT 1.2,   -- a listed area over this × typical_area's: valued at the cap
-    p_trend      boolean          DEFAULT false  -- sold_comps' p_trend
+    p_trend      boolean          DEFAULT false, -- sold_comps' p_trend
+    p_calibration numeric         DEFAULT NULL   -- × an estimate from sales; NULL: valuation.calibration, else 1
 ) RETURNS TABLE (
     listing_id          text,
     asking_price        bigint,
     basis               text,      -- sold: from sold_comps; asking: from neighbour_comps' asking prices
-    estimate            numeric,   -- median £/m² × the listing's area
+    estimate            numeric,   -- median £/m² × the listing's area (× calibration on basis sold)
     estimate_low        numeric,   -- 25th percentile £/m² × area
     estimate_high       numeric,   -- 75th percentile £/m² × area
     asking_vs_estimate  numeric,   -- % the asking price is above (+) or below (-) the estimate
@@ -531,7 +544,8 @@ CREATE FUNCTION estimate_price(
     sale_type_from      text,      -- given, house (set by hand), listing, another listing or description
     radius_km           double precision,  -- the search that gave the basis's comparables
     size_tol            double precision,
-    typical_m2          numeric    -- typical_area's; NULL: p_typical_area false, or too few houses like it
+    typical_m2          numeric,   -- typical_area's; NULL: p_typical_area false, or too few houses like it
+    calibration         numeric    -- the factor the estimate and its range were multiplied by; 1 on basis asking
 ) LANGUAGE sql STABLE AS $$
 WITH listed AS (
     SELECT s.price,
@@ -600,14 +614,21 @@ WITH listed AS (
     ORDER BY tried.n >= p_min_comps DESC,
              CASE WHEN tried.n >= p_min_comps THEN tried.step ELSE -tried.step END
     LIMIT 1
+), calibration AS (             -- p_calibration, else the stored setting within its rule, else none
+    SELECT coalesce(p_calibration,
+                    (SELECT (s.value #>> '{}')::numeric FROM app_settings s
+                     WHERE s.key = 'valuation.calibration' AND jsonb_typeof(s.value) = 'number'
+                       AND (s.value #>> '{}')::numeric > 0.5 AND (s.value #>> '{}')::numeric <= 1.5),
+                    1) AS f
 ), ok AS (
     SELECT me.price, me.total_m2, me.living_m2, me.area_from, me.kind, me.kind_from, me.typical_m2,
            me.m2 * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2,
            me.m2_low * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2_low,
            me.m2_high * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2_high,
+           CASE WHEN b.basis = 'sold' THEN cal.f ELSE 1 END AS cal,
            sold.n AS sold_n, asking.n AS asking_n,
            b.*
-    FROM me CROSS JOIN sold LEFT JOIN asking ON true
+    FROM me CROSS JOIN sold LEFT JOIN asking ON true CROSS JOIN calibration cal
     CROSS JOIN LATERAL (
         SELECT 'sold' AS basis, sold.n AS n, sold.km, sold.tol, sold.q1, sold.q2, sold.q3
         WHERE sold.n >= p_min_comps
@@ -622,10 +643,10 @@ WITH listed AS (
 SELECT p_listing_id,
        ok.price,
        ok.basis,
-       round((ok.q2 * ok.m2)::numeric, -3),
-       round((ok.q1 * ok.m2_low)::numeric, -3),
-       round((ok.q3 * ok.m2_high)::numeric, -3),
-       round((100 * (ok.price / (ok.q2 * ok.m2) - 1))::numeric, 1),
+       round((ok.q2 * ok.m2 * ok.cal)::numeric, -3),
+       round((ok.q1 * ok.m2_low * ok.cal)::numeric, -3),
+       round((ok.q3 * ok.m2_high * ok.cal)::numeric, -3),
+       round((100 * (ok.price / (ok.q2 * ok.m2 * ok.cal) - 1))::numeric, 1),
        ok.n,
        ok.sold_n,
        ok.asking_n,
@@ -638,7 +659,8 @@ SELECT p_listing_id,
        ok.kind_from,
        ok.km,
        ok.tol,
-       ok.typical_m2
+       ok.typical_m2,
+       ok.cal
 FROM ok;
 $$;
 

@@ -227,6 +227,50 @@ async def test_the_index_is_carried_on_at_its_recent_pace_when_asked(pool, fn): 
     assert {float(c["hpi_change"]) for c in lagged} == {0.0}
 
 
+async def test_an_estimate_from_sales_is_calibrated_by_the_stored_factor(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)
+    plain = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert float(plain["calibration"]) == 1                  # none stored
+    comps = await fn.fetch("SELECT * FROM sold_comps($1)", me)
+    raw = float(_weighted(comps, "0.5")) * float(plain["area_m2"])
+
+    await fn.execute("""INSERT INTO app_settings (key, value, description)
+                        VALUES ('valuation.calibration', '0.935', 'test')""")
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (float(found["calibration"]), float(found["estimate"])) == (0.935, round(raw * 0.935, -3))
+    assert float(found["estimate_low"]) == round(float(_weighted(comps, "0.25")) * float(plain["area_m2"]) * 0.935,
+                                                 -3)
+    assert found["median_price_per_m2"] == plain["median_price_per_m2"]          # the sales' own
+    assert float(found["asking_vs_estimate"]) == round(100 * (found["asking_price"] / (raw * 0.935) - 1), 1)
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1, p_calibration => 1)", me)
+    assert found["estimate"] == plain["estimate"]
+
+    # A stored value its rule refuses is ignored; an estimate from asking prices is never calibrated.
+    await fn.execute("UPDATE app_settings SET value = '3' WHERE key = 'valuation.calibration'")
+    assert float((await fn.fetchrow("SELECT * FROM estimate_price($1)", me))["calibration"]) == 1
+    await fn.execute("UPDATE app_settings SET value = '0.9' WHERE key = 'valuation.calibration'")
+    asking = await fn.fetchrow("SELECT * FROM estimate_price($1, p_type => 'D')", me)
+    assert (asking["basis"], float(asking["calibration"])) == ("asking", 1)
+
+
+async def test_the_backtest_measures_and_stores_the_calibration(pool, fn, capsys):  # noqa: F811
+    me = await _semi(pool, fn)                  # on Itest Circuit Road; four semis on Itest Road sold 3 months ago
+    await _agreed(fn, me, 60, 420000)
+    await _sale(fn, 410000, 88, street="ITEST CIRCUIT RD", paon="12", km=0.1, months=1)
+    with pytest.raises(cli.UsageError, match="without the variant"):
+        await cli.backtest(fn, trend=True, calibrate=True)
+    assert await cli.backtest(fn, worst=0, calibrate=True) == 0
+    out = capsys.readouterr().out
+    stored = await fn.fetchrow("SELECT * FROM valuation_backtest WHERE variant = 'current'")
+    factor = round(410000 / float(stored["estimate"]), 3)
+    assert f"Calibration: × {factor:.3f}, the median of what they sold for over their estimates" in out
+    assert "median error 0.0%" in out                       # one house: calibrated to its price
+    assert f"Stored valuation.calibration = {factor}" in out
+    assert await fn.fetchval("SELECT value::text FROM app_settings WHERE key = 'valuation.calibration'") == str(factor)
+    assert float(stored["estimate"]) == float((await fn.fetchrow(  # stored uncalibrated
+        "SELECT estimate FROM estimate_price($1, p_as_of => $2, p_calibration => 1)", me, stored["agreed_on"]))[0])
+
+
 @pytest.mark.parametrize("street, key", [
     ("Tyle Rd", "TYLE ROAD"), ("Chitty's Walk", "CHITTYS WALK"), ("St Peters Road", "ST PETERS ROAD"),
     ("  hatford   road ", "HATFORD ROAD"), ("", None), (None, None),

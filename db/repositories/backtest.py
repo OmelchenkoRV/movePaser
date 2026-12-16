@@ -18,7 +18,14 @@ far estimate_price's values are from what houses really sold for.
   (p_typical_area false), value a listed area far above the usual one as
   listed or capped elsewhere (p_area_cap), or carry the House Price Index
   on to the day at its recent pace (p_trend). The index is read as
-  published by that day: its months to 2 months before.
+  published by that day: its months to 2 months before. Estimates are
+  stored uncalibrated (p_calibration 1).
+- calibration (FR-12.12): the median of what the houses sold for over
+  their estimates, the factor estimate_price multiplies an estimate from
+  sales by once stored as valuation.calibration; the error with it; and,
+  to show it holds for houses it was not fitted on, the factor fitted on
+  the earlier half of the houses by the day their sales were agreed,
+  applied to the later half.
 - store and report: a variant's rows, replacing its last run's, and their
   error against the prices the houses sold for, beside the asking prices'
   own error, the sold houses' certificate area over the floorplan area
@@ -37,6 +44,7 @@ COMPLETES_WITHIN = 270      # days
 PRICE_FROM, PRICE_TO = 0.85, 1.05
 LARGE = 1.2                 # a listed area this far above the usual one is reported apart
 AREA_CAP = 1.2              # estimate_price's p_area_cap default
+CALIBRATION = 1.0           # valuation.calibration with none stored: none
 
 PAIRS_SQL = f"""
 WITH agreed AS (            -- each house's first sale agreed, by any of its listings
@@ -90,7 +98,8 @@ ORDER BY agreed_on, dwelling_id
 VALUE_SQL = """
 SELECT basis, estimate, estimate_low, estimate_high, sold_comps, area_m2, area_from, typical_m2
 FROM estimate_price($1, p_as_of => $2::date, p_area_factor => $3::numeric, p_area_m2 => $4::numeric,
-                    p_typical_area => $5::boolean, p_area_cap => $6::numeric, p_trend => $7::boolean)
+                    p_typical_area => $5::boolean, p_area_cap => $6::numeric, p_trend => $7::boolean,
+                    p_calibration => 1)
 """
 
 REPORT_SQL = """
@@ -142,6 +151,34 @@ SELECT area_from = 'capped' OR area_m2 / area_factor > {LARGE} * typical_m2 AS l
 FROM valuation_backtest
 WHERE variant = $1 AND {SOLD} AND area_from IN ('plan', 'agent', 'capped') AND typical_m2 IS NOT NULL
 GROUP BY 1 ORDER BY 1 DESC
+"""
+
+# The factor (median sale price over estimate) on all the houses, and on
+# the earlier half by the day their sales were agreed applied to the later
+# half: estimate × f / sold - 1 is (1 + err) × f - 1.
+CALIBRATION_SQL = f"""
+WITH b AS (
+    SELECT sold_price / estimate AS ratio, {ERR} AS err,
+           row_number() OVER (ORDER BY agreed_on, dwelling_id) AS k, count(*) OVER () AS n
+    FROM valuation_backtest WHERE variant = $1 AND {SOLD} AND estimate > 0
+), fit AS (
+    SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY ratio) AS factor,
+           percentile_cont(0.5) WITHIN GROUP (ORDER BY ratio) FILTER (WHERE k <= n / 2) AS early_factor
+    FROM b
+)
+SELECT fit.factor, fit.early_factor, count(*) AS houses,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY abs((1 + err) * fit.factor - 1)) AS error,
+       avg((abs((1 + err) * fit.factor - 1) <= 0.10)::int) AS within_10,
+       avg((abs((1 + err) * fit.factor - 1) <= 0.20)::int) AS within_20,
+       count(*) FILTER (WHERE k > n / 2) AS later,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY err) FILTER (WHERE k > n / 2) AS later_bias,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY abs(err)) FILTER (WHERE k > n / 2) AS later_error,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY (1 + err) * fit.early_factor - 1)
+           FILTER (WHERE k > n / 2) AS later_bias_calibrated,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY abs((1 + err) * fit.early_factor - 1))
+           FILTER (WHERE k > n / 2) AS later_error_calibrated
+FROM b CROSS JOIN fit
+GROUP BY fit.factor, fit.early_factor
 """
 
 BY_QUARTER_SQL = f"""
@@ -198,6 +235,12 @@ class BacktestRepository:
 
     async def by_area(self, variant: str) -> List[Dict]:
         return [dict(r) for r in await self.db.fetch(BY_AREA_SQL, variant)]
+
+    async def calibration(self, variant: str) -> Optional[Dict]:
+        """The calibration factor and how it does (CALIBRATION_SQL); None
+        when no house was valued from sales."""
+        row = await self.db.fetchrow(CALIBRATION_SQL, variant)
+        return dict(row) if row else None
 
     async def by_quarter(self, variant: str) -> List[Dict]:
         """The error by the quarter the sales were agreed in: a bias growing

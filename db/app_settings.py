@@ -14,6 +14,7 @@ owns, stored in app_settings (Alembic 031) when changed.
     location.longitude_tolerance   degrees of longitude of a location match (FR-4.3)
     flags.phrases                  the flag phrases of a description (FR-3.5)
     push.look_back_days            days a change stays pushable (FR-5.7)
+    valuation.calibration          × an estimate from sales, from the backtest (FR-12.12)
 
 The defaults stay in the code, next to the code that uses them, and a
 missing row means the default. A value is checked when it is read
@@ -35,6 +36,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
+from db.repositories.backtest import CALIBRATION
 from db.repositories.embeddings import MIN_SIMILARITY
 from db.repositories.floorplans import MIN_OVERLAY
 from db.repositories.matches import LATITUDE_TOLERANCE, LONGITUDE_TOLERANCE
@@ -63,6 +65,7 @@ class AppSettings:
     longitude_tolerance: float = LONGITUDE_TOLERANCE
     flag_phrases: FlagPhrases = DEFAULT_FLAGS
     push_look_back_days: int = EVENT_WINDOW_DAYS
+    valuation_calibration: float = CALIBRATION
 
 
 # ---------------------------------------------------------------------------
@@ -169,6 +172,10 @@ SETTINGS: Dict[str, Setting] = {s.key: s for s in (
     Setting("push.look_back_days", "push_look_back_days",
             "Days a change stays pushable: an older one is not pushed, and an unsent push gives up "
             "after this long (FR-5.7).", whole(1, 30)),
+    Setting("valuation.calibration", "valuation_calibration",
+            "What estimate_price multiplies an estimate from sales by: the median of what houses sold for "
+            "over their estimates, which manage_sold_prices.py backtest --calibrate measures and stores "
+            "(FR-12.12). 1 is none. db/estimate_price.sql reads it at each valuation.", above(0.5, 1.5)),
 )}
 
 
