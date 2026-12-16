@@ -91,6 +91,13 @@
 -- construction), so it is the better guide to a sale; the estimate stays
 -- the independent check. NULL for an estimate from asking prices.
 --
+-- condition and layout (FR-12.15) are what the house's descriptions name
+-- (house_condition): the works its condition needs, cost_per_m2 × the
+-- area valued, and what a layout such as a "2+1" takes off. The estimate
+-- stays the value of a house in the state of the sales it is made from;
+-- value_as_is is it less both. offer_price takes the works off when no
+-- viewing has found any, and the layout's amount off the value.
+--
 -- The asking prices near a house (neighbour_comps) are searched only when
 -- too few sales are found; asking_comps is NULL when they were not.
 
@@ -532,6 +539,42 @@ ORDER BY n.same_as IS NULL, n.km, n.sold_on DESC;
 $$;
 
 
+-- The condition and layout a house's descriptions name (FR-12.15): the
+-- latest description of each of its listings (as at p_as_of), in lower
+-- case with spaces run together and none around a plus, searched for the
+-- phrases of house_condition_phrases (Alembic 056). A row for each aspect
+-- found: of the conditions the highest rank (touch_up, modernise,
+-- refurbish), the longest phrase first; of the layouts likewise.
+DROP FUNCTION IF EXISTS house_condition(text, date);
+CREATE FUNCTION house_condition(
+    p_listing_id text,
+    p_as_of      date DEFAULT NULL   -- the descriptions as at this day; NULL: the latest
+) RETURNS TABLE (
+    aspect      text,       -- condition or layout
+    level       text,
+    phrase      text,       -- the phrase found
+    cost_per_m2 numeric,    -- a condition's works per m²
+    amount      numeric     -- a layout's amount off the value
+) LANGUAGE sql STABLE AS $$
+WITH texts AS (
+    SELECT DISTINCT ON (ls.listing_id)
+           regexp_replace(regexp_replace(lower(ls.description), '\s+', ' ', 'g'), ' ?\+ ?', '+', 'g') AS d
+    FROM listings me
+    JOIN listings l ON l.listing_id = me.listing_id OR l.dwelling_id = me.dwelling_id
+    JOIN listing_snapshots ls ON ls.listing_id = l.listing_id
+    WHERE me.listing_id = p_listing_id
+      AND ls.description IS NOT NULL
+      AND (p_as_of IS NULL OR ls.created_at < p_as_of + 1)
+    ORDER BY ls.listing_id, ls.created_at DESC
+)
+SELECT DISTINCT ON (lv.aspect) lv.aspect, lv.level, p.phrase, lv.cost_per_m2, lv.amount
+FROM texts t
+JOIN house_condition_phrases p ON strpos(t.d, p.phrase) > 0
+JOIN house_condition_levels lv ON lv.level = p.level
+ORDER BY lv.aspect, lv.rank DESC, length(p.phrase) DESC, p.phrase;
+$$;
+
+
 CREATE FUNCTION estimate_price(
     p_listing_id text,
     p_radius_km  double precision DEFAULT NULL,  -- NULL: 1 km, widened when too few
@@ -573,7 +616,14 @@ CREATE FUNCTION estimate_price(
     calibration         numeric,   -- the factor the estimate and its range were multiplied by; 1 on basis asking
     local_comps         integer,   -- with p_estate: the comparables next to the house
     estate_factor       numeric,   -- with p_estate: what they moved the estimate by; 1 otherwise
-    expected_price      numeric    -- what it is likely to sell for (FR-12.14); NULL on basis asking
+    expected_price      numeric,   -- what it is likely to sell for (FR-12.14); NULL on basis asking
+    condition           text,      -- what its descriptions say it needs (FR-12.15): touch_up, modernise, refurbish
+    condition_phrase    text,
+    works               numeric,   -- the condition's cost per m² × the area valued
+    layout              text,      -- two_plus_one: the third bedroom a box room
+    layout_phrase       text,
+    layout_discount     numeric,   -- what the layout takes off the value
+    value_as_is         numeric    -- the estimate less the works and the layout's discount
 ) LANGUAGE sql STABLE AS $$
 WITH listed AS (
     SELECT s.price,
@@ -662,6 +712,14 @@ WITH listed AS (
                      WHERE s.key = 'valuation.calibration' AND jsonb_typeof(s.value) = 'number'
                        AND (s.value #>> '{}')::numeric > 0.5 AND (s.value #>> '{}')::numeric <= 1.5),
                     1) AS f
+), hc AS (                      -- what the descriptions name, one row (FR-12.15)
+    SELECT max(c.level) FILTER (WHERE c.aspect = 'condition') AS level,
+           max(c.phrase) FILTER (WHERE c.aspect = 'condition') AS phrase,
+           max(c.cost_per_m2) FILTER (WHERE c.aspect = 'condition') AS cost_per_m2,
+           max(c.level) FILTER (WHERE c.aspect = 'layout') AS layout,
+           max(c.phrase) FILTER (WHERE c.aspect = 'layout') AS layout_phrase,
+           max(c.amount) FILTER (WHERE c.aspect = 'layout') AS amount
+    FROM house_condition(p_listing_id, p_as_of) c
 ), sale_fit AS (                -- the stored weight and shift, each within its rule (db/app_settings.py)
     SELECT coalesce((SELECT (s.value #>> '{}')::numeric FROM app_settings s
                      WHERE s.key = 'valuation.sale_weight' AND jsonb_typeof(s.value) = 'number'
@@ -717,9 +775,18 @@ SELECT p_listing_id,
        round(ok.estate_f, 3),
        CASE WHEN ok.basis = 'sold' AND ok.price > 0 AND ok.q2 > 0
             THEN round((ok.price * sf.shift * power(ok.q2 * ok.m2 * ok.estate_f / ok.price, sf.weight))::numeric, -3)
-       END
+       END,
+       hc.level,
+       hc.phrase,
+       round(hc.cost_per_m2 * ok.m2, -3),
+       hc.layout,
+       hc.layout_phrase,
+       hc.amount,
+       round((ok.q2 * ok.m2 * ok.cal)::numeric, -3) - coalesce(round(hc.cost_per_m2 * ok.m2, -3), 0)
+           - coalesce(hc.amount, 0)
 FROM ok
-CROSS JOIN sale_fit sf;
+CROSS JOIN sale_fit sf
+CROSS JOIN hc;
 $$;
 
 
@@ -817,8 +884,11 @@ $$;
 --
 -- The works are p_refurb_cost when it is passed; else the house's estimate
 -- (refurb_estimate, FR-11.7): the middle of its range, or its high end with
--- p_refurb_high; none without p_needs_refurb. refurb_from says which, and
--- refurb_provisional whether the estimate used is provisional.
+-- p_refurb_high; else, with no viewing findings, the works its descriptions
+-- name (estimate_price's works, FR-12.15); none without p_needs_refurb.
+-- refurb_from says which, and refurb_provisional whether the estimate
+-- used is provisional. A layout its descriptions name (a "2+1") takes its
+-- amount off the value made from the estimate (layout_discount).
 --
 --   SELECT * FROM offer_price('93547062');                          -- the works its viewings found
 --   SELECT * FROM offer_price('93547062', p_refurb_high => true);   -- their high end
@@ -862,7 +932,7 @@ CREATE FUNCTION offer_price(
     basis           text,       -- sold or asking: what the estimate was made from
     value           numeric,    -- what it will be worth: p_value, the estimate, or less p_sold_discount (asking)
     refurb_cost     numeric,
-    refurb_from     text,       -- passed, estimate (the house's findings) or none
+    refurb_from     text,       -- passed, estimate (the house's findings), description (FR-12.15) or none
     refurb_provisional boolean, -- the estimate used is provisional (refurb_estimate)
     stamp_duty      numeric,    -- at max_offer
     legal_fees      numeric,
@@ -875,7 +945,8 @@ CREATE FUNCTION offer_price(
     comps           integer,    -- the estimate's comparables, and the search that found them
     radius_km       double precision,
     size_tol        double precision,
-    area_from       text        -- as estimate_price's: plan, agent, typical or capped
+    area_from       text,       -- as estimate_price's: plan, agent, typical or capped
+    layout_discount numeric     -- off the value, for a layout its descriptions name (FR-12.15)
 ) LANGUAGE sql STABLE AS $$
 WITH e AS (
     SELECT * FROM estimate_price(p_listing_id, p_radius_km, p_size_tol, p_min_comps, p_living, p_type)
@@ -886,15 +957,19 @@ WITH e AS (
            e.estimate,
            e.basis,
            e.comps, e.radius_km, e.size_tol, e.area_from,
+           CASE WHEN p_value IS NULL THEN e.layout_discount END AS layout_discount,
            round(coalesce(p_value, CASE WHEN e.basis = 'sold' THEN e.estimate
-                                        ELSE e.estimate * (1 - p_sold_discount) END)) AS value,
+                                        ELSE e.estimate * (1 - p_sold_discount) END
+                                   - coalesce(e.layout_discount, 0))) AS value,
            CASE WHEN NOT p_needs_refurb THEN 0
                 WHEN p_refurb_cost IS NOT NULL THEN p_refurb_cost
-                WHEN p_refurb_high THEN coalesce(r.high, 0)
-                ELSE coalesce((r.low + r.high) / 2.0, 0) END AS refurb,
+                WHEN coalesce(r.findings, 0) > 0 AND p_refurb_high THEN coalesce(r.high, 0)
+                WHEN coalesce(r.findings, 0) > 0 THEN coalesce((r.low + r.high) / 2.0, 0)
+                ELSE coalesce(e.works, 0) END AS refurb,
            CASE WHEN NOT p_needs_refurb THEN 'none'
                 WHEN p_refurb_cost IS NOT NULL THEN 'passed'
                 WHEN coalesce(r.findings, 0) > 0 THEN 'estimate'
+                WHEN e.works IS NOT NULL THEN 'description'
                 ELSE 'none' END AS refurb_from,
            p_needs_refurb AND p_refurb_cost IS NULL AND coalesce(r.provisional, false) AS refurb_provisional
     FROM (SELECT 1) one LEFT JOIN e ON true LEFT JOIN r ON true
@@ -929,6 +1004,7 @@ SELECT p_listing_id,
        best.comps,
        best.radius_km,
        best.size_tol,
-       best.area_from
+       best.area_from,
+       best.layout_discount
 FROM best;
 $$;
