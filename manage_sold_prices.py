@@ -92,7 +92,15 @@ backtest     how far the valuation is from what houses really sold for
              multiplies every estimate from sales by from then on, when at
              least 30 houses were valued from sales and the factor fitted
              on the earlier half did not make the later half's error
-             worse; else the stored one stays. The weekly
+             worse; else the stored one stays. It also gives the houses by
+             how far the model was above their asking price, with how they
+             sold against it, and the expected sale price (FR-12.14): the
+             asking price moved toward the estimate by a weight fitted on
+             what they sold for, beside the asking price alone, and fitted
+             on the earlier half applied to the later half; --calibrate
+             stores it as valuation.sale_weight and valuation.sale_shift
+             when that beat the asking price alone, and estimate_price
+             gives expected_price from it. The weekly
              sold_prices_update runs it after loading the new sales. Load
              db/estimate_price.sql first.
 summary      the sales stored, by postcode district.
@@ -121,6 +129,7 @@ from typing import AsyncIterator, Dict, Iterable, List, Optional, Sequence, Tupl
 import asyncpg
 
 from db.config import DB_CONFIG
+from db.app_settings import SALE_SHIFT_RANGE, SALE_WEIGHT_RANGE
 from db.repositories.app_settings import AppSettingsRepository
 from db.repositories.backtest import (
     AREA_CAP, CALIBRATION_MIN_HOUSES, ESTATE_K, ESTATE_KM, LARGE, BacktestRepository,
@@ -489,6 +498,8 @@ def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence
                 + (f", × {estimate['calibration']:g} calibrated" if estimate.get("calibration") not in (None, 1) else "")
                 + (f", × {estimate['estate_factor']:g} for the {estimate['local_comps']} sales next to it"
                    if estimate.get("local_comps") else "")
+                + (f"; likely to sell for {_pounds(estimate['expected_price'])}, its asking price "
+                   f"{_pounds(estimate['asking_price'])}" if estimate.get("expected_price") else "")
                 + (f"; {kind} as {source} says" if source else ""))
     else:
         why = ("neither its listings nor its description say whether it is detached, semi-detached or "
@@ -587,6 +598,21 @@ def _variant(area_factor: float, own_epc: bool, typical_area: bool, area_cap: Op
     return ", ".join(parts) or "current"
 
 
+def sale_fit_holds(fit: Dict) -> Optional[str]:
+    """Why the expected sale price's fit must not be stored, or None: too
+    few houses, a weight or shift outside its rule, or, fitted on the
+    earlier half, it was no closer to the later half's prices than their
+    asking prices alone."""
+    if fit["houses"] < CALIBRATION_MIN_HOUSES:
+        return f"{fit['houses']} houses valued from sales, under {CALIBRATION_MIN_HOUSES}"
+    if not (SALE_WEIGHT_RANGE[0] <= fit["weight"] <= SALE_WEIGHT_RANGE[1]
+            and SALE_SHIFT_RANGE[0] < fit["shift"] <= SALE_SHIFT_RANGE[1]):
+        return f"weight {fit['weight']:.3f} or shift {fit['shift']:.3f} outside the setting's rule"
+    if fit["later_error"] is not None and fit["later_error"] > fit["later_asking_error"]:
+        return "fitted on the houses agreed first, it was no closer to the later ones' prices than their asking prices"
+    return None
+
+
 def calibration_holds(cal: Dict) -> Optional[str]:
     """Why a calibration must not be stored, or None: too few houses, or
     the factor fitted on the earlier half made the later half's error
@@ -672,6 +698,30 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
                       f"estimate from sales by it from now")
     elif calibrate:
         raise UsageError("No house was valued from sales: nothing to calibrate")
+    if cal:
+        bands = await repo.gap(variant, float(cal["factor"]))
+        print(f"  By how far the estimate (× {cal['factor']:.3f}) was above the asking price: " + ", ".join(
+            f"{b['label']} {b['houses']:,} (sold {_pct(b['sold_vs_asking'])} on asking, model {_pct(b['bias'])})"
+            for b in bands))
+    fit = await repo.sale_fit(variant) if r["valued"] else None
+    if fit:
+        print(f"  Expected sale price, asking × {fit['shift']:.3f} × (estimate / asking)^{fit['weight']:.3f}: "
+              f"median error {100 * fit['error']:.1f}% (asking alone {100 * fit['asking_error']:.1f}%), "
+              f"{100 * fit['within_5']:.0f}% within 5%")
+        if fit["early_weight"] is not None and fit["later"]:
+            print(f"    Fitted on the {fit['houses'] - fit['later']:,} agreed first (weight "
+                  f"{fit['early_weight']:.3f}), on the {fit['later']:,} agreed later: median error "
+                  f"{100 * fit['later_error']:.1f}% (asking alone {100 * fit['later_asking_error']:.1f}%)")
+        if calibrate:
+            refused = sale_fit_holds(fit)
+            if refused:
+                print(f"  Sale fit not stored: {refused}; the stored one stays")
+            else:
+                settings = AppSettingsRepository(db)
+                weight = await settings.set("valuation.sale_weight", round(float(fit["weight"]), 3))
+                shift = await settings.set("valuation.sale_shift", round(float(fit["shift"]), 3))
+                print(f"  Stored valuation.sale_weight = {weight['value']}, valuation.sale_shift = "
+                      f"{shift['value']}: estimate_price's expected_price uses them from now")
     for g in await repo.large(variant):
         print(f"  Listed area {'over' if g['large'] else 'up to'} {LARGE:g}× the usual for houses like it: "
               f"{g['houses']:,} houses, error {100 * g['error']:.1f}%, bias {_pct(g['bias'])}")

@@ -298,6 +298,84 @@ async def test_an_estimate_moves_toward_the_sales_next_to_the_house_when_asked(p
     assert float(found["estate_factor"]) == round(factor ** (5 / 2 * 2 / 3), 3)
 
 
+async def test_the_expected_sale_price_moves_the_asking_price_toward_the_estimate(pool, fn, capsys):  # noqa: F811
+    me = await _semi(pool, fn)                  # asking £420,000
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (found["basis"], found["expected_price"]) == ("sold", 420000)        # none stored: the asking price
+    raw = float(found["estimate"])              # no calibration stored
+
+    await fn.execute("""INSERT INTO app_settings (key, value, description)
+                        VALUES ('valuation.sale_weight', '0.25', 'test'), ('valuation.sale_shift', '0.98', 'test')""")
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    comps = await fn.fetch("SELECT * FROM sold_comps($1)", me)
+    model = float(_weighted(comps, "0.5")) * float(found["area_m2"])
+    assert abs(raw - model) < 500
+    assert float(found["expected_price"]) == round(420000 * 0.98 * (model / 420000) ** 0.25, -3)
+    asking = await fn.fetchrow("SELECT * FROM estimate_price($1, p_type => 'D')", me)
+    assert (asking["basis"], asking["expected_price"]) == ("asking", None)
+
+    assert await cli.show(fn, me) == 0
+    assert f"likely to sell for £{found['expected_price']:,.0f}, its asking price £420,000" in capsys.readouterr().out
+
+
+async def _backtested(fn, rows):
+    """valuation_backtest rows of variant 'test', one a house of the test's
+    listings: (asking, estimate, sold), agreed a day apart in that order."""
+    dwellings = await fn.fetch("SELECT DISTINCT dwelling_id FROM listings WHERE listing_id = ANY($1) ORDER BY 1",
+                               IDS)
+    for n, ((asking, estimate, sold), d) in enumerate(zip(rows, dwellings)):
+        await fn.execute(
+            """INSERT INTO valuation_backtest (variant, dwelling_id, listing_id, transaction_id, agreed_on,
+                                               asking_price, sold_price, sold_on, basis, estimate)
+               VALUES ('test', $1, 'x', gen_random_uuid(), DATE '2026-01-01' + $2::int, $3, $4, DATE '2026-06-01',
+                       'sold', $5)""", d["dwelling_id"], n, asking, sold, estimate)
+
+
+async def test_the_backtest_fits_the_expected_sale_price_and_bands_the_gap(pool, fn):  # noqa: F811
+    await _unmeasured(pool, fn)                 # nine houses
+    ratios = [0.95, 1.05, 1.15, 1.25, 1.0, 1.1, 1.2, 1.3]
+    await _backtested(fn, [(400000, 400000 * r, round(400000 * 0.98 * r ** 0.2)) for r in ratios])
+    repo = BacktestRepository(fn)
+    fit = await repo.sale_fit("test")
+    assert (round(fit["weight"], 3), round(fit["shift"], 3), fit["houses"], fit["later"]) == (0.2, 0.98, 8, 4)
+    assert fit["error"] < 0.001 and fit["later_error"] < 0.001 and fit["asking_error"] > 0.01
+    assert cli.sale_fit_holds({**fit, "houses": 30}) is None
+    assert "under 30" in cli.sale_fit_holds(fit)
+    assert "asking prices" in cli.sale_fit_holds({**fit, "houses": 30, "later_error": 0.5})
+    assert "outside" in cli.sale_fit_holds({**fit, "houses": 30, "weight": 1.5})
+
+    bands = await repo.gap("test", 1.0)
+    assert [(b["label"], b["houses"]) for b in bands] == [
+        ("below its asking price", 1), ("0-10% above", 2), ("10-20% above", 2), ("over 20% above", 3)]
+    assert [b["label"] for b in await repo.gap("test", 0.8)][0] == "below its asking price"
+
+
+async def test_the_backtest_stores_the_sale_fit_when_it_holds(pool, fn, capsys, monkeypatch):  # noqa: F811
+    me = await _semi(pool, fn)
+    await _agreed(fn, me, 60, 420000)
+    await _sale(fn, 410000, 88, street="ITEST CIRCUIT RD", paon="12", km=0.1, months=1)
+    fit = {"weight": 0.21, "shift": 0.985, "early_weight": 0.2, "early_shift": 0.98, "houses": 216, "error": 0.03,
+           "asking_error": 0.025, "within_5": 0.7, "later": 108, "later_error": 0.024, "later_asking_error": 0.026}
+
+    async def sale_fit(self, variant):
+        return fit
+    monkeypatch.setattr(BacktestRepository, "sale_fit", sale_fit)
+    await cli.backtest(fn, worst=0, calibrate=True)
+    out = capsys.readouterr().out
+    assert "Expected sale price, asking × 0.985 × (estimate / asking)^0.210: median error 3.0% (asking alone 2.5%)" \
+        in out
+    assert "on the 108 agreed later: median error 2.4% (asking alone 2.6%)" in out
+    assert "Stored valuation.sale_weight = 0.21, valuation.sale_shift = 0.985" in out
+    assert "By how far the estimate (×" in out and "sold " in out
+    stored = {r["key"]: float(r["value"]) for r in await fn.fetch(
+        "SELECT key, value::text AS value FROM app_settings WHERE key LIKE 'valuation.sale_%'")}
+    assert stored == {"valuation.sale_weight": 0.21, "valuation.sale_shift": 0.985}
+
+    fit["later_error"] = 0.03                   # no closer than the asking prices: kept as it was
+    await cli.backtest(fn, worst=0, calibrate=True)
+    assert "Sale fit not stored: fitted on the houses agreed first" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("street, key", [
     ("Tyle Rd", "TYLE ROAD"), ("Chitty's Walk", "CHITTYS WALK"), ("St Peters Road", "ST PETERS ROAD"),
     ("  hatford   road ", "HATFORD ROAD"), ("", None), (None, None),
