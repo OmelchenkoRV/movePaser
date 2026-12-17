@@ -15,14 +15,19 @@ a detached, semi-detached or terraced house (VALUED_TYPES) since a date.
   in full through fetch_area, once, and the first with an area wins; one
   fetch_area cannot read now (NotNow) is skipped and read on another run.
   A sale no certificate names keeps none.
+- listing_postcodes: the full postcodes of houses whose listings give no
+  floor area, the live first (FR-12.10); to_read_for_form: the latest
+  certificate of each address in a postcode not read for its form yet;
+  store_details: what such a read found (Alembic 059). typical_area in
+  db/estimate_price.sql sizes such a house from them.
 """
 from collections import defaultdict
 from datetime import date
-from typing import Awaitable, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Awaitable, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import asyncpg
 
-from utils.epc import Certificate, in_preference, is_certificate_of
+from utils.epc import Certificate, Details, in_preference, is_certificate_of
 
 VALUED_TYPES = ("D", "S", "T")
 
@@ -53,7 +58,15 @@ class NotNow(Exception):
     this one again on another run."""
 MATCH_CHUNK = 2000      # postcodes matched at a time
 
-FetchArea = Callable[[str], Awaitable[Optional[float]]]
+FetchArea = Callable[[str], Awaitable[Union[None, float, Details]]]
+
+# The latest certificate of each address of a postcode (u.postcode): one
+# per UPRN, or per address where the register has none.
+_LATEST = """SELECT DISTINCT ON (coalesce(uprn, lower(concat_ws(',', address1, address2, address3, address4))))
+                    certificate_id, form_read_at, lodged_on
+             FROM epc_certificates WHERE postcode = u.postcode
+             ORDER BY coalesce(uprn, lower(concat_ws(',', address1, address2, address3, address4))),
+                      lodged_on DESC NULLS LAST"""
 
 
 class EpcRepository:
@@ -97,6 +110,65 @@ class EpcRepository:
                         list(counts), list(counts.values()))
         return len(certificates)
 
+    async def listing_postcodes(self, limit: Optional[int] = None, searched_within_days: int = 90) -> List[str]:
+        """The full postcodes of houses for sale whose listings give no
+        floor area (no plan, no agent's size), those still on the market
+        first: the postcodes not searched within searched_within_days, or
+        holding a certificate not read for its form."""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """WITH unsized AS (
+                       SELECT upper(trim(d.postcode)) AS postcode,
+                              bool_or(coalesce(upper(st.name) <> 'OFF THE MARKET', true)) AS live
+                       FROM listings l
+                       JOIN dwellings d              ON d.id = l.dwelling_id
+                       JOIN v_listing_latest v       ON v.listing_id = l.listing_id
+                       LEFT JOIN offer_types ot      ON ot.id = v.offer_type_id
+                       LEFT JOIN property_types pt   ON pt.id = v.property_type_id
+                       LEFT JOIN statuses st         ON st.id = v.status_id
+                       LEFT JOIN v_plan_sizes ps     ON ps.listing_id = l.listing_id
+                       WHERE coalesce(ot.name, '') <> 'For rent'
+                         AND coalesce(d.sale_type, '') NOT IN ('F', 'O')    -- houses, as land_registry_type
+                         AND lower(coalesce(pt.name, '')) !~ '(flat|apartment|maisonette|studio|penthouse|land|plot)'
+                         AND coalesce(ps.living_sqft, ps.size_sqft, NULLIF(v.size, 0)) IS NULL
+                         AND upper(trim(d.postcode)) ~ '^[A-Z]{1,2}[0-9][A-Z0-9]? [0-9][A-Z]{2}$'
+                       GROUP BY 1
+                   )
+                   SELECT u.postcode FROM unsized u
+                   LEFT JOIN epc_postcodes p ON p.postcode = u.postcode
+                   WHERE p.fetched_at IS NULL OR p.fetched_at < now() - make_interval(days => $2)
+                      OR EXISTS (SELECT 1 FROM (""" + _LATEST + """) c WHERE c.form_read_at IS NULL)
+                   ORDER BY u.live DESC, u.postcode
+                   LIMIT $1""", limit, searched_within_days)
+        return [r["postcode"] for r in rows]
+
+    async def searched_within(self, postcode: str, days: int) -> bool:
+        return bool(await self.pool.fetchval(
+            "SELECT 1 FROM epc_postcodes WHERE postcode = $1 AND fetched_at >= now() - make_interval(days => $2)",
+            postcode, days))
+
+    async def to_read_for_form(self, postcode: str, limit: int) -> List[str]:
+        """The latest certificate of each address of a postcode, of those
+        not read for their form yet, the latest lodged first."""
+        rows = await self.pool.fetch(
+            """SELECT certificate_id FROM (""" + _LATEST.replace("u.postcode", "$1") + """) latest
+               WHERE form_read_at IS NULL
+               ORDER BY lodged_on DESC NULLS LAST
+               LIMIT $2""", postcode, limit)
+        return [r["certificate_id"] for r in rows]
+
+    async def store_details(self, certificate_id: str, details: Optional[Details], conn=None) -> None:
+        """What reading a certificate found; read even when it found
+        nothing, so it is not read again."""
+        d = details or Details(None, None, None, None)
+        await (conn or self.pool).execute(
+            """UPDATE epc_certificates
+               SET floor_m2 = coalesce($2, floor_m2), built_form = $3, property_type = $4, kind = $5,
+                   habitable_rooms = $6, form_read_at = now(),
+                   details_at = CASE WHEN $2::numeric IS NOT NULL THEN now() ELSE details_at END
+               WHERE certificate_id = $1""",
+            certificate_id, d.floor_m2, d.built_form, d.property_type, d.kind, d.habitable_rooms)
+
     async def _store_area(self, conn, certificate_id: str, area: Optional[float]) -> None:
         await conn.execute("UPDATE epc_certificates SET floor_m2 = $2, details_at = now() WHERE certificate_id = $1",
                            certificate_id, area)
@@ -135,10 +207,15 @@ class EpcRepository:
                         area, was_read = known[c.certificate_id]
                         if area is None and not was_read and fetch_area is not None:
                             try:
-                                area = await fetch_area(c.certificate_id)
+                                got = await fetch_area(c.certificate_id)
                             except NotNow:
                                 continue
-                            await self._store_area(conn, c.certificate_id, area)
+                            if isinstance(got, Details):     # the form too (Alembic 059)
+                                await self.store_details(c.certificate_id, got, conn)
+                                area = got.floor_m2 if got else None
+                            else:
+                                area = got
+                                await self._store_area(conn, c.certificate_id, area)
                             known[c.certificate_id] = (area, True)
                             read += 1
                         if area:

@@ -65,6 +65,20 @@ async def test_a_certificate_s_floor_area():
 
 
 @pytest.mark.asyncio
+async def test_fr1210_a_certificate_s_form():
+    def handler(request):
+        if request.url.params["certificate_number"] == "0000-0000-0000-0000-0002":
+            return httpx.Response(404, json={"error": "none"})
+        return httpx.Response(200, json={"data": {"total_floor_area": 65, "built_form": "Mid-Terrace",
+                                                  "property_type": "House", "number_habitable_rooms": 4}})
+
+    async with _client(handler) as client:
+        found = await client.details("0000-0000-0000-0000-0001")
+        assert (found.floor_m2, found.kind, found.habitable_rooms) == (65.0, "T", 4)
+        assert await client.details("0000-0000-0000-0000-0002") is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", [401, 403])
 async def test_a_refused_token_raises_permission_error(status):
     async with _client(lambda request: httpx.Response(status)) as client:

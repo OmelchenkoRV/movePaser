@@ -138,6 +138,69 @@ def floor_area_of(certificate: dict) -> Optional[float]:
     return _number(certificate.get("total_floor_area"))
 
 
+@dataclass(frozen=True)
+class Details:
+    """What a full certificate says of a house's size and form (FR-12.15):
+    its floor area, built form and property type as the register writes
+    them, the D/S/T/F they make (kind_of), and its habitable rooms."""
+    floor_m2: Optional[float]
+    built_form: Optional[str]
+    property_type: Optional[str]
+    habitable_rooms: Optional[int]
+
+    @property
+    def kind(self) -> Optional[str]:
+        return kind_of(self.built_form, self.property_type)
+
+
+# The register's codes, as the SAP and RdSAP schemas number them.
+_BUILT_FORM_CODES = {"1": "D", "2": "S", "3": "T", "4": "T", "5": "T", "6": "T"}
+_PROPERTY_TYPE_CODES = {"0": "house", "1": "bungalow", "2": "flat", "3": "maisonette", "4": "park home"}
+
+
+def kind_of(built_form: Optional[str], property_type: Optional[str]) -> Optional[str]:
+    """D, S, T or F from a certificate's built form and property type, by
+    name ("Mid-Terrace", "Semi-Detached", "Flat") or by the schemas' code;
+    None when neither says (a park home, "NO DATA!")."""
+    kind = str(property_type or "").strip().lower()
+    kind = _PROPERTY_TYPE_CODES.get(kind, kind)
+    if "flat" in kind or "maisonette" in kind:
+        return "F"
+    if kind == "park home":
+        return None
+    form = str(built_form or "").strip().lower()
+    if form in _BUILT_FORM_CODES:
+        return _BUILT_FORM_CODES[form]
+    if "semi" in form:
+        return "S"
+    if "terrace" in form:
+        return "T"
+    if "detached" in form:
+        return "D"
+    return None
+
+
+def _field(data: dict, *names: str):
+    for name in names:
+        value = data.get(name)
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def details_of(certificate: dict) -> Details:
+    """The size and form of a full certificate's data, by the names the
+    register has used for them."""
+    rooms = _number(_field(certificate, "number_habitable_rooms", "habitable_room_count", "numberHabitableRooms",
+                           "habitable_rooms"))
+    built = _field(certificate, "built_form", "builtForm")
+    kind = _field(certificate, "property_type", "propertyType", "dwelling_type", "dwellingType")
+    return Details(floor_m2=floor_area_of(certificate),
+                   built_form=None if built is None else str(built),
+                   property_type=None if kind is None else str(kind),
+                   habitable_rooms=int(rooms) if rooms else None)
+
+
 # A bulk file's columns, by the names the register has used for them.
 _COLUMNS = {
     "certificate_id": ("LMK_KEY", "CERTIFICATE_NUMBER", "RRN", "REPORT_REFERENCE_NUMBER"),

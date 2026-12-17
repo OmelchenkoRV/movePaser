@@ -116,7 +116,7 @@ SELECT basis, estimate, estimate_low, estimate_high, sold_comps, area_m2, area_f
 FROM estimate_price($1, p_as_of => $2::date, p_area_factor => $3::numeric, p_area_m2 => $4::numeric,
                     p_typical_area => $5::boolean, p_area_cap => $6::numeric, p_trend => $7::boolean,
                     p_calibration => 1, p_estate => $8::boolean, p_estate_km => $9::float8,
-                    p_estate_k => $10::numeric)
+                    p_estate_k => $10::numeric, p_certificate_area => $11::boolean)
 """
 
 REPORT_SQL = """
@@ -145,7 +145,9 @@ SOLD = "basis = 'sold' AND estimate IS NOT NULL"
 BY_AREA_SQL = f"""
 SELECT area_from, count(*) AS houses,
        percentile_cont(0.5) WITHIN GROUP (ORDER BY abs({ERR})) AS error,
-       percentile_cont(0.5) WITHIN GROUP (ORDER BY {ERR}) AS bias
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY {ERR}) AS bias,
+       count(epc_m2) AS sized,          -- the area valued against the house's own certificate's
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY abs(area_m2 / epc_m2 - 1)) FILTER (WHERE epc_m2 > 0) AS size_error
 FROM valuation_backtest WHERE variant = $1 AND {SOLD}
 GROUP BY area_from ORDER BY count(*) DESC
 """
@@ -309,9 +311,9 @@ class BacktestRepository:
     async def value(self, listing_id: str, as_of: date, area_factor: float = 1.0, area_m2: Optional[float] = None,
                     typical_area: bool = True, area_cap: Optional[float] = AREA_CAP,
                     trend: bool = False, estate: bool = False, estate_km: float = ESTATE_KM,
-                    estate_k: float = ESTATE_K) -> Optional[Dict]:
+                    estate_k: float = ESTATE_K, certificate_area: bool = True) -> Optional[Dict]:
         row = await self.db.fetchrow(VALUE_SQL, listing_id, as_of, area_factor, area_m2, typical_area, area_cap, trend,
-                                     estate, estate_km, estate_k)
+                                     estate, estate_km, estate_k, certificate_area)
         return dict(row) if row else None
 
     async def store(self, variant: str, area_factor: float, rows: Sequence[Dict]) -> int:

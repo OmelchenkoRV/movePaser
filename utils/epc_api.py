@@ -10,7 +10,8 @@ service (EPC_API_TOKEN) and Accept: application/json:
         addressLine1 to addressLine4, postcode, registrationDate, uprn ...;
         404 when it has none; more than page_size come in pages
     GET /api/certificate?certificate_number=1111-2222-3333-4444-5555
-        a full certificate, whose data holds total_floor_area
+        a full certificate, whose data holds total_floor_area, built_form,
+        property_type and number_habitable_rooms
 
 A refused token raises PermissionError, so a run stops at once; a 429
 waits as long as Retry-After asks, a few times, before giving up.
@@ -22,7 +23,7 @@ from typing import List, Optional
 
 import httpx
 
-from utils.epc import Certificate, floor_area_of
+from utils.epc import Certificate, Details, details_of
 
 BASE_URL = "https://api.get-energy-performance-data.communities.gov.uk"
 PAGE_SIZE = 5000
@@ -118,9 +119,15 @@ class EpcApiClient:
                 return found
             page = next_page
 
+    async def details(self, certificate_id: str) -> Optional[Details]:
+        """A certificate's floor area, built form, property type and
+        habitable rooms; None when the register does not know the number."""
+        payload = await self._get("/api/certificate", {"certificate_number": certificate_id})
+        data = (payload or {}).get("data")
+        return details_of(data) if isinstance(data, dict) else None
+
     async def floor_area(self, certificate_id: str) -> Optional[float]:
         """A certificate's total floor area in m2, or None when it has none
         or the register does not know the number."""
-        payload = await self._get("/api/certificate", {"certificate_number": certificate_id})
-        data = (payload or {}).get("data")
-        return floor_area_of(data) if isinstance(data, dict) else None
+        found = await self.details(certificate_id)
+        return found.floor_m2 if found else None
