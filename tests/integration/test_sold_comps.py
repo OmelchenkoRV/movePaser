@@ -578,6 +578,21 @@ async def _agreed(conn, listing_id, days_ago, price):
         listing_id, status, price, LAT, LON, days_ago)
 
 
+async def test_fr723_a_plan_s_walk_through_bedroom_is_the_layout_two_plus_one(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)                  # its descriptions name no layout
+    assert await fn.fetch("SELECT * FROM house_condition($1) WHERE aspect = 'layout'", me) == []
+    await fn.execute(
+        """UPDATE listing_floorplans SET room_graph = $2::jsonb WHERE listing_id = $1""", me,
+        '{"model": "claude-haiku-5-5", "walk_through": [{"floor": "first", "bedroom": "Bedroom 3", '
+        '"through": ["Bedroom 2"]}]}')
+    found = await fn.fetchrow("SELECT * FROM house_condition($1) WHERE aspect = 'layout'", me)
+    assert (found["level"], found["phrase"], float(found["amount"])) == \
+        ("two_plus_one", "plan: Bedroom 3 through Bedroom 2", 25000)
+    value = await fn.fetchrow("SELECT layout, layout_phrase, layout_discount FROM estimate_price($1)", me)
+    assert (value["layout"], value["layout_phrase"], float(value["layout_discount"])) == \
+        ("two_plus_one", "plan: Bedroom 3 through Bedroom 2", 25000.0)
+
+
 async def test_a_value_as_at_a_past_day_counts_only_the_sales_before_it(pool, fn):  # noqa: F811
     me = await _semi(pool, fn)                  # its four semis sold three months ago
     found = await fn.fetchrow("SELECT basis, sold_comps FROM estimate_price($1, p_as_of => current_date - 60)", me)

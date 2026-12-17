@@ -65,20 +65,21 @@ async def new_urls(conn: asyncpg.Connection, listing_id: str, urls: Sequence[str
 async def record(conn: asyncpg.Connection, listing_id: str, rows: Sequence[Sequence]) -> int:
     """Store plans: StoredPlan rows, or tuples in its order (image_key,
     source_url, walls, area_sqft, area_source, rooms, area_excludes_garage,
-    area_garage_sqft, area_with_parts_sqft) that may stop after any field
-    from walls on. A key stored before keeps its row. Returns the rows
-    added."""
+    area_garage_sqft, area_with_parts_sqft, room_graph) that may stop after
+    any field from walls on. A key stored before keeps its row. Returns the
+    rows added."""
     added = 0
     for row in rows:
         plan = StoredPlan(*row)
         result = await conn.execute(
             """INSERT INTO listing_floorplans (listing_id, image_key, source_url, walls, area_sqft, area_source,
-                                               rooms, area_excludes_garage, area_garage_sqft, area_with_parts_sqft)
-               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10)
+                                               rooms, area_excludes_garage, area_garage_sqft, area_with_parts_sqft,
+                                               room_graph)
+               VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11::jsonb)
                ON CONFLICT (listing_id, image_key) DO NOTHING""",
             listing_id, plan.image_key, plan.source_url, plan.walls, plan.area_sqft, plan.area_source,
             None if plan.rooms is None else json.dumps(plan.rooms), plan.area_excludes_garage, plan.area_garage_sqft,
-            plan.area_with_parts_sqft,
+            plan.area_with_parts_sqft, None if plan.room_graph is None else json.dumps(plan.room_graph),
         )
         added += result.endswith(" 1")
     return added
@@ -191,6 +192,31 @@ async def set_rooms(conn: asyncpg.Connection, listing_id: str, image_key: str,
     await conn.execute(
         "UPDATE listing_floorplans SET rooms = $3::jsonb WHERE listing_id = $1 AND image_key = $2",
         listing_id, image_key, None if rooms is None else json.dumps(rooms),
+    )
+
+
+async def graphs_to_read(conn: asyncpg.Connection, everything: bool = False, limit: Optional[int] = None,
+                         listing_ids: Optional[Sequence[str]] = None) -> List[Tuple[str, str]]:
+    """(listing_id, image_key) of the plans whose room graph is not read
+    yet, or of every plan, or of these listings' plans (FR-7.23): those of
+    listings still on the market first."""
+    rows = await conn.fetch(
+        """SELECT f.listing_id, f.image_key FROM listing_floorplans f
+           LEFT JOIN v_listing_latest v ON v.listing_id = f.listing_id
+           LEFT JOIN statuses st ON st.id = v.status_id
+           WHERE ($1 OR f.room_graph IS NULL) AND ($3::text[] IS NULL OR f.listing_id = ANY($3::text[]))
+           ORDER BY coalesce(upper(st.name) = 'OFF THE MARKET', false), f.listing_id, f.image_key
+           LIMIT $2""",
+        everything or listing_ids is not None, limit, None if listing_ids is None else list(listing_ids),
+    )
+    return [(r["listing_id"], r["image_key"]) for r in rows]
+
+
+async def set_graph(conn: asyncpg.Connection, listing_id: str, image_key: str, graph: Optional[Dict[str, Any]]) -> None:
+    """Store a plan's room graph (utils/floorplan_graph.py: RoomGraph.as_json)."""
+    await conn.execute(
+        "UPDATE listing_floorplans SET room_graph = $3::jsonb WHERE listing_id = $1 AND image_key = $2",
+        listing_id, image_key, None if graph is None else json.dumps(graph),
     )
 
 
