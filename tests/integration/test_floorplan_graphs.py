@@ -93,6 +93,8 @@ async def test_fr723_floorplan_graphs_reads_the_plans_without_a_graph_and_lists_
     # A listing's plans are read again on asking.
     await cli.floorplan_graphs(db, [IDS[1]], False, None, True)
     assert claude[-1] == f"floorplans/{IDS[1]}/plan.png" and "Dry run: nothing stored." in capsys.readouterr().out
+    await cli.floorplan_graphs(db, ["99999999"], False, None, False)
+    assert "No floorplan is stored for 99999999: manage_photos.py floorplans --listing" in capsys.readouterr().out
 
 
 async def test_floorplan_graphs_needs_the_key(db, monkeypatch):
