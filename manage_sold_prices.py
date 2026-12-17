@@ -515,11 +515,13 @@ def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence
                 f"{_pounds(estimate['estimate'])}"
                 + (f" ({_pounds(estimate['estimate_low'])} to {_pounds(estimate['estimate_high'])})"
                    if estimate["estimate"] is not None else ""))
-    if estimate.get("condition") or estimate.get("layout"):
+    if estimate.get("condition") or estimate.get("layout") or estimate.get("construction"):
         named = [f"{estimate['condition']} (\"{estimate['condition_phrase']}\"): works about "
                  f"{_pounds(estimate['works'])}"] if estimate.get("condition") else []
         named += [f"{estimate['layout']} (\"{estimate['layout_phrase']}\"): "
                   f"{_pounds(estimate['layout_discount'])} off"] if estimate.get("layout") else []
+        named += [f"{estimate['construction']} (\"{estimate['construction_phrase']}\"): "
+                  f"{_pounds(estimate['construction_discount'])} off"] if estimate.get("construction") else []
         head += f"\n  Its descriptions say {'; '.join(named)}; as it is {_pounds(estimate['value_as_is'])}"
     lines = [head]
     if comps:
@@ -719,6 +721,9 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
             if c["aspect"] == "condition":
                 measured = (f"{_pounds(c['cost_per_m2'])}/m² under the rest (the dictionary's "
                             f"{_pounds(c['dictionary_per_m2'])}/m²)")
+            elif c["aspect"] == "construction":
+                measured = (f"{_pct(c['share'] and -c['share'])} on the rest (the dictionary's "
+                            f"{_pct(-c['dictionary_share'])})")
             else:
                 measured = f"{_pounds(c['cost'])} under the rest (the dictionary's {_pounds(c['dictionary_amount'])})"
             print(f"  {c['aspect'].capitalize()} {c['level']}: {c['houses']:,} houses sold {measured}; "

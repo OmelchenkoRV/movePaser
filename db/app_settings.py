@@ -17,6 +17,7 @@ owns, stored in app_settings (Alembic 031) when changed.
     valuation.calibration          × an estimate from sales, from the backtest (FR-12.12)
     valuation.sale_weight          the model's weight in the expected sale price, from the backtest (FR-12.14)
     valuation.sale_shift           × the asking price in the expected sale price, likewise
+    valuation.works_inflation      a year's rise in building costs, for the works priced (FR-12.15)
 
 The defaults stay in the code, next to the code that uses them, and a
 missing row means the default. A value is checked when it is read
@@ -40,6 +41,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 SALE_WEIGHT, SALE_WEIGHT_RANGE = 0.0, (0.0, 1.0)    # none stored: the asking price, unmoved by the model
 SALE_SHIFT, SALE_SHIFT_RANGE = 1.0, (0.8, 1.2)      # more than the first, at most the second
+WORKS_INFLATION = 0.05                              # building costs a year: the works' prices rise by it
 
 from db.repositories.backtest import CALIBRATION
 from db.repositories.embeddings import MIN_SIMILARITY
@@ -73,6 +75,7 @@ class AppSettings:
     valuation_calibration: float = CALIBRATION
     valuation_sale_weight: float = SALE_WEIGHT
     valuation_sale_shift: float = SALE_SHIFT
+    valuation_works_inflation: float = WORKS_INFLATION
 
 
 # ---------------------------------------------------------------------------
@@ -202,6 +205,10 @@ SETTINGS: Dict[str, Setting] = {s.key: s for s in (
             "What the expected sale price multiplies the asking price by besides the model's pull "
             "(valuation.sale_weight): below 1 where houses sell under their asking prices (FR-12.14).",
             above(*SALE_SHIFT_RANGE)),
+    Setting("valuation.works_inflation", "valuation_works_inflation",
+            "How much building costs rise in a year: a condition's works per m² in house_condition_levels "
+            "rise by it from the day they were priced (priced_on) to the day valued (FR-12.15). "
+            "db/estimate_price.sql reads it at each valuation.", between(0, 0.3)),
 )}
 
 
