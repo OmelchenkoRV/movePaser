@@ -27,6 +27,7 @@ from typing import Dict, List, Optional, Sequence
 
 import asyncpg
 
+from db.repositories.house_condition import MERGE_CONDITION_SQL
 from db.repositories.listings import LATEST_ADDRESS_SQL
 from db.repositories.matches import MATCH, ordered_pair
 from db.repositories.neighbours import NEIGHBOUR
@@ -293,7 +294,7 @@ async def _merge_dwellings(conn, older: int, newer: int) -> None:
     for sql in MERGE_WATCH_SQL:
         await conn.execute(sql, older, newer)
     await merge_verdicts(conn, older, newer)
-    for sql in MERGE_VIEWINGS_SQL:
+    for sql in MERGE_VIEWINGS_SQL + MERGE_CONDITION_SQL:
         await conn.execute(sql, older, newer)
     await conn.execute("UPDATE listings SET dwelling_id = $1 WHERE dwelling_id = $2", older, newer)
     await conn.execute("UPDATE dwellings SET merged_into = $1, updated_at = now() WHERE id = $2", older, newer)

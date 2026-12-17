@@ -658,7 +658,10 @@ $$;
 -- too, its phrase "plan: Bedroom 3 through Bedroom 2": a 2+1 the text
 -- does not mention. A row for each aspect found: of the conditions the
 -- highest rank (touch_up, modernise, refurbish), the longest phrase
--- first; of the layouts, constructions and uses likewise.
+-- first; of the layouts, constructions and uses likewise. A level set by
+-- hand on the house (house_condition_set, manage_sold_prices.py
+-- condition) overrides what was found for its aspect, its phrase "set by
+-- hand" and its note; set with no level, the aspect is none.
 DROP FUNCTION IF EXISTS house_condition(text, date);
 CREATE FUNCTION house_condition(
     p_listing_id text,
@@ -696,11 +699,25 @@ WITH texts AS (
     CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(fp.room_graph -> 'walk_through') = 'array'
                                                  THEN fp.room_graph -> 'walk_through' ELSE '[]' END) w
     WHERE me.listing_id = p_listing_id
+), by_hand AS (                 -- house_condition_set (Alembic 062): overrides its aspect
+    SELECT hs.aspect, hs.level, hs.note
+    FROM listings me
+    JOIN house_condition_set hs ON hs.dwelling_id = me.dwelling_id
+    WHERE me.listing_id = p_listing_id
 )
-SELECT DISTINCT ON (lv.aspect) lv.aspect, lv.level, f.found, lv.cost_per_m2, lv.amount, lv.share, lv.priced_on
-FROM found f
-JOIN house_condition_levels lv ON lv.level = f.level
-ORDER BY lv.aspect, lv.rank DESC, length(f.found) DESC, f.found;
+SELECT DISTINCT ON (x.aspect) x.aspect, x.level, x.found, x.cost_per_m2, x.amount, x.share, x.priced_on
+FROM (
+    SELECT lv.aspect, lv.level, 'set by hand' || coalesce(': ' || h.note, '') AS found, lv.cost_per_m2, lv.amount,
+           lv.share, lv.priced_on, 0 AS o, lv.rank
+    FROM by_hand h
+    JOIN house_condition_levels lv ON lv.level = h.level
+    UNION ALL
+    SELECT lv.aspect, lv.level, f.found, lv.cost_per_m2, lv.amount, lv.share, lv.priced_on, 1, lv.rank
+    FROM found f
+    JOIN house_condition_levels lv ON lv.level = f.level
+    WHERE lv.aspect NOT IN (SELECT aspect FROM by_hand)
+) x
+ORDER BY x.aspect, x.o, x.rank DESC, length(x.found) DESC, x.found;
 $$;
 
 

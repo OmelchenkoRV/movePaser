@@ -593,6 +593,74 @@ async def test_fr723_a_plan_s_walk_through_bedroom_is_the_layout_two_plus_one(po
         ("two_plus_one", "plan: Bedroom 3 through Bedroom 2", 25000.0)
 
 
+async def test_fr1215_a_level_set_by_hand_overrides_the_descriptions_and_plans(pool, fn, capsys):  # noqa: F811
+    me = await _semi(pool, fn)
+    await fn.execute("UPDATE listing_snapshots SET description = 'Requiring modernisation throughout.' "
+                     "WHERE listing_id = $1", me)
+    await fn.execute(
+        "UPDATE listing_floorplans SET room_graph = $2::jsonb WHERE listing_id = $1", me,
+        '{"walk_through": [{"floor": "first", "bedroom": "Bedroom 3", "through": ["Bedroom 2"]}]}')
+    assert await cli.house_condition_cmd(fn, me, None, None) == 0
+    out = capsys.readouterr().out
+    assert "  condition: modernise (requiring modernisation)" in out
+    assert "  layout: two_plus_one (plan: Bedroom 3 through Bedroom 2)" in out and "  use: none found" in out
+
+    # Seen on the viewing: refurbishment, and the plan's 2+1 read wrong.
+    await cli.house_condition_cmd(fn, me, "refurbish", None, "seen on the viewing")
+    await cli.house_condition_cmd(fn, me, "none", "layout")
+    out = capsys.readouterr().out
+    assert "condition set by hand to refurbish" in out and "has no layout to take off, set by hand" in out
+    rows = {r["aspect"]: r for r in await fn.fetch("SELECT * FROM house_condition($1)", me)}
+    assert (rows["condition"]["level"], rows["condition"]["phrase"]) == ("refurbish", "set by hand: seen on the viewing")
+    assert "layout" not in rows
+    value = await fn.fetchrow("SELECT condition, layout, layout_discount FROM estimate_price($1)", me)
+    assert (value["condition"], value["layout"], value["layout_discount"]) == ("refurbish", None, None)
+    assert "  layout: none, set by hand" in (await cli.house_condition_cmd(fn, me, None, None), capsys.readouterr().out)[1]
+
+    # Back to the descriptions and plans.
+    await cli.house_condition_cmd(fn, me, "auto", "layout")
+    assert "layout is left to its descriptions and plans" in capsys.readouterr().out
+    assert (await fn.fetchrow("SELECT level FROM house_condition($1) WHERE aspect = 'layout'", me))["level"] == \
+        "two_plus_one"
+    for args, message in [(("loft", None), "Not a level: loft"), (("none", None), "Name the aspect for none"),
+                          (("refurbish", "layout"), "refurbish is a condition, not a layout")]:
+        with pytest.raises(cli.UsageError, match=message):
+            await cli.house_condition_cmd(fn, me, *args)
+    with pytest.raises(cli.UsageError, match="no such listing"):
+        await cli.house_condition_cmd(fn, "99999999", None, None)
+
+
+async def test_fr1215_a_merge_moves_what_was_set_by_hand_to_the_house_kept(pool, fn):  # noqa: F811
+    from db.repositories.dwellings import _merge_dwellings
+    from db.repositories.house_condition import set_condition
+    me = await _semi(pool, fn)
+    await _like(pool, 5, "3", 1000, 0.2)
+    other = IDS[5]
+    older, newer = [await fn.fetchval("SELECT dwelling_id FROM listings WHERE listing_id = $1", x) for x in (me, other)]
+    await set_condition(fn, newer, "layout", "two_plus_one", "the plan")
+    await set_condition(fn, newer, "condition", "touch_up")
+    await set_condition(fn, older, "condition", "refurbish")
+    await _merge_dwellings(fn, older, newer)
+    rows = {r["aspect"]: r["level"] for r in await fn.fetch(
+        "SELECT aspect, level FROM house_condition_set WHERE dwelling_id = $1", older)}
+    assert rows == {"layout": "two_plus_one", "condition": "refurbish"}       # the house kept keeps its own
+    assert await fn.fetchval("SELECT count(*) FROM house_condition_set WHERE dwelling_id = $1", newer) == 0
+
+
+@pytest.mark.parametrize("text, found", [
+    ("Bedroom three, which is accessed via bedroom two, overlooks the garden.", True),
+    ("Access to the third bedroom is through the master bedroom.", True),
+    ("Bedroom 3 off bedroom 2.", True),
+    ("The en-suite shower room is accessed from the master bedroom.", False),
+    ("Bedroom 3 off the landing.", False),
+])
+async def test_fr1215_agents_ways_of_saying_the_third_bedroom_is_through_another(pool, fn, text, found):  # noqa: F811
+    me = await _semi(pool, fn)
+    await fn.execute("UPDATE listing_snapshots SET description = $2 WHERE listing_id = $1", me, text)
+    rows = await fn.fetch("SELECT level FROM house_condition($1) WHERE aspect = 'layout'", me)
+    assert bool(rows) is found and all(r["level"] == "two_plus_one" for r in rows)
+
+
 async def test_a_value_as_at_a_past_day_counts_only_the_sales_before_it(pool, fn):  # noqa: F811
     me = await _semi(pool, fn)                  # its four semis sold three months ago
     found = await fn.fetchrow("SELECT basis, sold_comps FROM estimate_price($1, p_as_of => current_date - 60)", me)
