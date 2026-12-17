@@ -91,18 +91,19 @@
 -- construction), so it is the better guide to a sale; the estimate stays
 -- the independent check. NULL for an estimate from asking prices.
 --
--- condition, layout and construction (FR-12.15) are what the house's
+-- condition, layout, construction and use (FR-12.15) are what the house's
 -- descriptions name (house_condition): the works its condition needs,
 -- cost_per_m2 × the area valued, raised by the setting
 -- valuation.works_inflation (5% a year) from the day the dictionary priced
 -- it to the day valued; what a layout such as a "2+1" takes off; and the
--- share of the estimate a non-standard construction takes off. p_works
+-- share of the estimate a non-standard construction, or a house converted
+-- to flats or let as an HMO (use), takes off. p_works
 -- passes the works' whole amount, or p_works_per_m2 their rate, instead
 -- of the dictionary's (works_from passed), also for a house whose
 -- descriptions name none. The estimate stays the value of a house in the
--- state and of the construction of the sales it is made from;
--- value_as_is is it less all three. offer_price takes the works off when
--- no viewing has found any, and the layout's and construction's off the
+-- state, construction and use of the sales it is made from; value_as_is
+-- is it less all four. offer_price takes the works off when no viewing
+-- has found any, and the layout's, construction's and use's off the
 -- value.
 --
 -- The asking prices near a house (neighbour_comps) are searched only when
@@ -552,21 +553,22 @@ $$;
 -- The condition and layout a house's descriptions name (FR-12.15): the
 -- latest description of each of its listings (as at p_as_of), in lower
 -- case with spaces run together and none around a plus, searched for the
--- phrases of house_condition_phrases (Alembic 056, 057). A row for each
--- aspect found: of the conditions the highest rank (touch_up, modernise,
--- refurbish), the longest phrase first; of the layouts and constructions
--- likewise.
+-- phrases of house_condition_phrases (Alembic 056 to 058): text, or with
+-- pattern a regular expression, whose match is the phrase reported. A row
+-- for each aspect found: of the conditions the highest rank (touch_up,
+-- modernise, refurbish), the longest phrase first; of the layouts,
+-- constructions and uses likewise.
 DROP FUNCTION IF EXISTS house_condition(text, date);
 CREATE FUNCTION house_condition(
     p_listing_id text,
     p_as_of      date DEFAULT NULL   -- the descriptions as at this day; NULL: the latest
 ) RETURNS TABLE (
-    aspect      text,       -- condition, layout or construction
+    aspect      text,       -- condition, layout, construction or use
     level       text,
     phrase      text,       -- the phrase found
     cost_per_m2 numeric,    -- a condition's works per m², as priced on priced_on
     amount      numeric,    -- a layout's amount off the value
-    share       numeric,    -- a construction's share off the value
+    share       numeric,    -- a construction's or use's share off the value
     priced_on   date
 ) LANGUAGE sql STABLE AS $$
 WITH texts AS (
@@ -580,11 +582,13 @@ WITH texts AS (
       AND (p_as_of IS NULL OR ls.created_at < p_as_of + 1)
     ORDER BY ls.listing_id, ls.created_at DESC
 )
-SELECT DISTINCT ON (lv.aspect) lv.aspect, lv.level, p.phrase, lv.cost_per_m2, lv.amount, lv.share, lv.priced_on
+SELECT DISTINCT ON (lv.aspect) lv.aspect, lv.level, m.found, lv.cost_per_m2, lv.amount, lv.share, lv.priced_on
 FROM texts t
-JOIN house_condition_phrases p ON strpos(t.d, p.phrase) > 0
+JOIN house_condition_phrases p
+  ON CASE WHEN p.pattern THEN t.d ~ p.phrase ELSE strpos(t.d, p.phrase) > 0 END
+CROSS JOIN LATERAL (SELECT CASE WHEN p.pattern THEN substring(t.d FROM p.phrase) ELSE p.phrase END AS found) m
 JOIN house_condition_levels lv ON lv.level = p.level
-ORDER BY lv.aspect, lv.rank DESC, length(p.phrase) DESC, p.phrase;
+ORDER BY lv.aspect, lv.rank DESC, length(m.found) DESC, m.found;
 $$;
 
 
@@ -642,7 +646,10 @@ CREATE FUNCTION estimate_price(
     construction        text,      -- non_standard: concrete, steel frame
     construction_phrase text,
     construction_discount numeric, -- its share of the estimate, off the value
-    value_as_is         numeric    -- the estimate less the works and both discounts
+    house_use           text,      -- converted: let as flats or an HMO
+    use_phrase          text,
+    use_discount        numeric,   -- its share of the estimate, off the value
+    value_as_is         numeric    -- the estimate less the works and the three discounts
 ) LANGUAGE sql STABLE AS $$
 WITH listed AS (
     SELECT s.price,
@@ -745,7 +752,10 @@ WITH listed AS (
            max(c.amount) FILTER (WHERE c.aspect = 'layout') AS amount,
            max(c.level) FILTER (WHERE c.aspect = 'construction') AS construction,
            max(c.phrase) FILTER (WHERE c.aspect = 'construction') AS construction_phrase,
-           max(c.share) FILTER (WHERE c.aspect = 'construction') AS share
+           max(c.share) FILTER (WHERE c.aspect = 'construction') AS share,
+           max(c.level) FILTER (WHERE c.aspect = 'use') AS house_use,
+           max(c.phrase) FILTER (WHERE c.aspect = 'use') AS use_phrase,
+           max(c.share) FILTER (WHERE c.aspect = 'use') AS use_share
     FROM house_condition(p_listing_id, p_as_of) c
 ), sale_fit AS (                -- the stored weight and shift, each within its rule (db/app_settings.py)
     SELECT coalesce((SELECT (s.value #>> '{}')::numeric FROM app_settings s
@@ -814,8 +824,12 @@ SELECT p_listing_id,
        hc.construction,
        hc.construction_phrase,
        round(hc.share * round((ok.q2 * ok.m2 * ok.cal)::numeric, -3), -3),
+       hc.house_use,
+       hc.use_phrase,
+       round(hc.use_share * round((ok.q2 * ok.m2 * ok.cal)::numeric, -3), -3),
        round((ok.q2 * ok.m2 * ok.cal)::numeric, -3) - coalesce(w.works, 0) - coalesce(hc.amount, 0)
            - coalesce(round(hc.share * round((ok.q2 * ok.m2 * ok.cal)::numeric, -3), -3), 0)
+           - coalesce(round(hc.use_share * round((ok.q2 * ok.m2 * ok.cal)::numeric, -3), -3), 0)
 FROM ok
 CROSS JOIN sale_fit sf
 CROSS JOIN hc
@@ -922,8 +936,9 @@ $$;
 -- (estimate_price's works, FR-12.15, as costs are today); none without
 -- p_needs_refurb. refurb_from says which, and refurb_provisional whether
 -- the estimate used is provisional. A layout its descriptions name (a
--- "2+1") and a non-standard construction take their amounts off the value
--- made from the estimate (layout_discount, construction_discount).
+-- "2+1"), a non-standard construction and a house converted to flats or
+-- an HMO take their amounts off the value made from the estimate
+-- (layout_discount, construction_discount, use_discount).
 --
 --   SELECT * FROM offer_price('93547062');                          -- the works its viewings found
 --   SELECT * FROM offer_price('93547062', p_refurb_high => true);   -- their high end
@@ -987,7 +1002,8 @@ CREATE FUNCTION offer_price(
     size_tol        double precision,
     area_from       text,       -- as estimate_price's: plan, agent, typical or capped
     layout_discount numeric,    -- off the value, for a layout its descriptions name (FR-12.15)
-    construction_discount numeric   -- off the value, for a non-standard construction they name
+    construction_discount numeric,  -- off the value, for a non-standard construction they name
+    use_discount    numeric     -- off the value, for a house converted to flats or an HMO
 ) LANGUAGE sql STABLE AS $$
 WITH e AS (
     SELECT * FROM estimate_price(p_listing_id, p_radius_km, p_size_tol, p_min_comps, p_living, p_type,
@@ -1001,9 +1017,11 @@ WITH e AS (
            e.comps, e.radius_km, e.size_tol, e.area_from,
            CASE WHEN p_value IS NULL THEN e.layout_discount END AS layout_discount,
            CASE WHEN p_value IS NULL THEN e.construction_discount END AS construction_discount,
+           CASE WHEN p_value IS NULL THEN e.use_discount END AS use_discount,
            round(coalesce(p_value, CASE WHEN e.basis = 'sold' THEN e.estimate
                                         ELSE e.estimate * (1 - p_sold_discount) END
-                                   - coalesce(e.layout_discount, 0) - coalesce(e.construction_discount, 0))) AS value,
+                                   - coalesce(e.layout_discount, 0) - coalesce(e.construction_discount, 0)
+                                   - coalesce(e.use_discount, 0))) AS value,
            CASE WHEN NOT p_needs_refurb THEN 0
                 WHEN p_refurb_cost IS NOT NULL THEN p_refurb_cost
                 WHEN p_refurb_per_m2 IS NOT NULL THEN coalesce(e.works, 0)
@@ -1051,6 +1069,7 @@ SELECT p_listing_id,
        best.size_tol,
        best.area_from,
        best.layout_discount,
-       best.construction_discount
+       best.construction_discount,
+       best.use_discount
 FROM best;
 $$;

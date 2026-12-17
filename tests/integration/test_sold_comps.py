@@ -8,6 +8,7 @@ asking-to-sold discount off only an estimate made from asking prices.
 """
 from decimal import Decimal
 
+import asyncpg
 import pytest
 
 import manage_sold_prices as cli
@@ -436,6 +437,25 @@ async def test_the_condition_and_layout_a_house_s_descriptions_name(pool, fn, ca
     offer = await fn.fetchrow("SELECT * FROM offer_price($1)", me)
     assert (offer["value"], offer["construction_discount"]) == \
         (concrete["estimate"] - concrete["construction_discount"], concrete["construction_discount"])
+
+    # Patterns find words between, and the text they matched is reported; a house let as flats loses a share.
+    await fn.execute("UPDATE listing_snapshots SET description = $2 WHERE listing_id = $1", me,
+                     "Converted into two self-contained apartments, in need of general modernisation; "
+                     "the 3rd bedroom being off Bedroom 2.")
+    found = {r["aspect"]: (r["level"], r["phrase"]) for r in await fn.fetch("SELECT * FROM house_condition($1)", me)}
+    assert found == {"condition": ("modernise", "in need of general modernisation"),
+                     "layout": ("two_plus_one", "3rd bedroom being off bedroom"),
+                     "use": ("converted", "self-contained apartments")}
+    flats = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (flats["house_use"], float(flats["use_discount"])) == ("converted", round(0.2 * float(flats["estimate"]), -3))
+    assert flats["value_as_is"] == flats["estimate"] - flats["works"] - 25000 - flats["use_discount"]
+    offer = await fn.fetchrow("SELECT * FROM offer_price($1)", me)
+    assert offer["use_discount"] == flats["use_discount"]
+    with pytest.raises(asyncpg.InvalidRegularExpressionError):       # a pattern that does not compile is refused
+        async with fn.transaction():
+            await fn.execute("INSERT INTO house_condition_phrases VALUES ('[unclosed', 'touch_up', true)")
+    await fn.execute("UPDATE listing_snapshots SET description = 'NB - Concrete Construction.' WHERE listing_id = $1",
+                     me)
 
     # The dictionary is a table: a phrase added is found.
     await fn.execute("INSERT INTO house_condition_phrases VALUES ('concrete', 'touch_up')")
