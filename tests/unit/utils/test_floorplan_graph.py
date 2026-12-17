@@ -48,7 +48,8 @@ def test_fr723_a_bedroom_whose_links_all_go_to_bedrooms_is_a_walk_through():
 
 @pytest.mark.parametrize("name, bedroom", [("Bedroom 3", True), ("Master Bedroom", True), ("Bed 2", True),
                                            ("Nursery", True), ("Bedroom 1 En-suite", False),
-                                           ("Bedroom Wardrobe", False), ("Bedsit Kitchen", False),
+                                           ("Bedroom Wardrobe", False), ("Wdbe (Bedroom 1 left)", False),
+                                           ("Bedsit Kitchen", False),
                                            ("Landing", False)])
 def test_what_counts_as_a_bedroom(name, bedroom):
     assert is_bedroom(name) is bedroom
@@ -95,9 +96,13 @@ def _client(answers, asked, sleeps=None):
     return GraphClient("k3y", client=http, sleep=(sleeps.append if sleeps is not None else lambda s: None))
 
 
+SEMI = _floor(["Landing", "Bedroom 1", "Bedroom 2", "Wdbe (Bedroom 1 left)"],
+              [("Landing", "Bedroom 1"), ("Landing", "Bedroom 2"), ("Bedroom 1", "Wdbe (Bedroom 1 left)")])
+
+
 def test_fr723_haiku_reads_a_plan_it_is_sure_of_alone():
     asked = []
-    client = _client([_reply(_answer([TERRACE], ["Bedroom (rear)"]))], asked)
+    client = _client([_reply(_answer([SEMI], []))], asked)
     graph = client.graph(_png()).as_json()
     assert graph["model"] == PRIMARY and "first_read" not in graph
     request = asked[0]
@@ -113,6 +118,7 @@ def test_fr723_haiku_reads_a_plan_it_is_sure_of_alone():
 
 
 @pytest.mark.parametrize("first", [
+    _reply(_answer([TERRACE], ["Bedroom (rear)"])),             # a walk-through: Sonnet confirms it or not
     _reply(_answer([TERRACE], ["Bedroom (rear)"], "low")),      # unsure
     _reply(_answer([TERRACE], [])),                             # its links and its answer disagree
     _reply({"oops": 1}),                                        # not the schema
@@ -130,7 +136,7 @@ def test_fr723_sonnet_reads_again_a_plan_haiku_is_unsure_of(first):
 def test_busy_waits_as_asked_then_goes_on_and_a_refused_key_stops():
     asked, sleeps = [], []
     client = _client([httpx.Response(429, headers={"retry-after": "7"}), httpx.Response(529),
-                      _reply(_answer([TERRACE], ["Bedroom (rear)"]))], asked, sleeps)
+                      _reply(_answer([SEMI], []))], asked, sleeps)
     assert client.graph(_png()).as_json()["model"] == PRIMARY
     assert sleeps == [7.0, 10.0]
     with pytest.raises(PermissionError, match="401"):

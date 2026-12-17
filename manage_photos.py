@@ -96,7 +96,8 @@ floorplan-graphs  read which rooms of each stored floorplan open into
           which (FR-7.23, utils/floorplan_graph.py), for the plans whose
           graph is not read yet, those of listings on the market first:
           Claude Haiku reads each plan, and Claude Sonnet again where
-          Haiku is unsure (ANTHROPIC_API_KEY). Plans stored before the
+          Haiku is unsure or finds a bedroom reached only through another
+          (ANTHROPIC_API_KEY). Plans stored before the
           floorplan task read them, or whose reading failed. --listing
           reads those listings' plans again, --all every plan. Lists the
           bedrooms reached only through another bedroom (a "2+1", which
@@ -677,7 +678,8 @@ async def floorplan_graphs(pool, listing_ids: Optional[List[str]], everything: b
     async with pool.acquire() as conn:
         todo = await graphs_to_read(conn, everything, limit, listing_ids)
     if not todo:
-        print("Every stored floorplan has its room graph read.")
+        print(f"No floorplan is stored for {', '.join(listing_ids)}: manage_photos.py floorplans --listing "
+              f"fetches a listing's plans." if listing_ids else "Every stored floorplan has its room graph read.")
         return 0
     minio, bucket = _minio()
     counts, tokens = Counter(), Counter()

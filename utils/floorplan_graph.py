@@ -20,8 +20,11 @@ door or an opening, as drawn; and the bedrooms the model reads as reached
 only through another bedroom, with how sure it is. Claude Sonnet
 (FALLBACK) reads the plan again when Haiku is unsure (confidence low),
 when the bedrooms its links leave reached only through bedrooms are not
-the ones it named, or when its answer cannot be used (a refusal, cut
-short, or not the schema); its reading is kept, with Haiku's first one.
+the ones it named, when it finds any such bedroom (each takes £25,000
+off a valuation, and Haiku read a door onto a landing beside a bedroom
+as one into it on three of the first four checked), or when its answer
+cannot be used (a refusal, cut short, or not the schema); its reading is
+kept, with Haiku's first one.
 
 walk_through: worked out from the links, not taken on the model's word: a
 bedroom whose links, a cupboard's, a wardrobe's or an en-suite's aside,
@@ -70,6 +73,9 @@ For each floor drawn (ground, first, second, a basement or an outbuilding):
 
 walk_through_bedrooms: the bedrooms reached only through another bedroom: their only door opens into another
 bedroom, not onto the landing, a hall or any other space. This is the "2+1" layout. Empty when there is none.
+Before naming one, find that bedroom's door and the space its opening faces. A landing is often a narrow passage
+running beside the bedrooms, from the stairs to the rooms at the back: a bedroom whose door opens onto it is not
+reached through another bedroom, however close the next bedroom's door is.
 
 is_floorplan: false when the image is not a floorplan (a photo, a site plan, a blank page); then leave floors empty.
 confidence: high when every door is clear; medium when a few are hard to make out; low when the plan is too small,
@@ -115,8 +121,8 @@ SCHEMA: Dict[str, Any] = {
 
 _BEDROOM = re.compile(r"\b(?:bed ?rooms?|bed|master|nursery)\b", re.IGNORECASE)
 # Rooms a bedroom opens into that are no way into it.
-_INSIDE = re.compile(r"en[- ]?suite|wardrobe|w/?robe|dressing|cupboard|cpd|store|storage|closet|airing|linen|"
-                     r"walk[- ]in", re.IGNORECASE)
+_INSIDE = re.compile(r"en[- ]?suite|wardrobe|w/?robe|wdbe|wdrb|wdrobe|dressing|cupboard|cpd|store|storage|closet|"
+                     r"airing|linen|walk[- ]in", re.IGNORECASE)
 
 
 def is_bedroom(name: str) -> bool:
@@ -171,6 +177,10 @@ class Reading:
 
     @property
     def sure(self) -> bool:
+        """Usable, not low in confidence, and its links agreeing with the
+        bedrooms it named. A walk-through bedroom is still read again: a
+        door onto a passage beside a bedroom is easily read as one into it,
+        and Haiku did so on three of four plans checked (December 2026)."""
         return self.answer is not None and self.confidence != "low" and self.agrees
 
 
@@ -247,7 +257,7 @@ class GraphClient:
         the API cannot answer now."""
         media, image = plan_image(data)
         found = RoomGraph([self.read(media, image, PRIMARY)])
-        if not found.readings[0].sure:
+        if not found.readings[0].sure or found.readings[0].walk_through:
             try:
                 found.readings.append(self.read(media, image, FALLBACK))
             except NotNow:
