@@ -135,6 +135,9 @@ jobs:
           # EPC register (FR-12.2): the bearer token that reads floor areas
           EPC_API_TOKEN=${{ secrets.EPC_API_TOKEN }}
 
+          # Claude API (FR-7.23): reads which rooms of each floorplan open into which
+          ANTHROPIC_API_KEY=${{ secrets.ANTHROPIC_API_KEY }}
+
           # Management API (phase 9): the bearer token of every route but /api/health
           API_TOKEN=${{ secrets.API_TOKEN }}
           ENVEOF

@@ -29,7 +29,9 @@ class StoredPlan(NamedTuple):
     area leaves the plan's garage out, area_garage_sqft is the garage's
     own area when the plan prints one, and area_with_parts_sqft the total
     with the parts the plan prints apart from its area, when it prints
-    one (utils/floorplan_area.py); all None with no floor area."""
+    one (utils/floorplan_area.py); all None with no floor area. room_graph
+    is which rooms open into which (FR-7.23, utils/floorplan_graph.py:
+    RoomGraph.as_json), None when not read."""
     image_key: str
     source_url: str
     walls: Optional[bytes] = None
@@ -39,6 +41,7 @@ class StoredPlan(NamedTuple):
     area_excludes_garage: Optional[bool] = None
     area_garage_sqft: Optional[int] = None
     area_with_parts_sqft: Optional[int] = None
+    room_graph: Optional[Dict[str, Any]] = None
 
 
 # A file name safe as the last part of an object key.

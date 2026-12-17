@@ -652,10 +652,13 @@ $$;
 -- latest description of each of its listings (as at p_as_of), in lower
 -- case with spaces run together and none around a plus, searched for the
 -- phrases of house_condition_phrases (Alembic 056 to 058): text, or with
--- pattern a regular expression, whose match is the phrase reported. A row
--- for each aspect found: of the conditions the highest rank (touch_up,
--- modernise, refurbish), the longest phrase first; of the layouts,
--- constructions and uses likewise.
+-- pattern a regular expression, whose match is the phrase reported. A
+-- plan of any of its listings whose room graph (FR-7.23, Alembic 061) has
+-- a bedroom reached only through another names the layout two_plus_one
+-- too, its phrase "plan: Bedroom 3 through Bedroom 2": a 2+1 the text
+-- does not mention. A row for each aspect found: of the conditions the
+-- highest rank (touch_up, modernise, refurbish), the longest phrase
+-- first; of the layouts, constructions and uses likewise.
 DROP FUNCTION IF EXISTS house_condition(text, date);
 CREATE FUNCTION house_condition(
     p_listing_id text,
@@ -679,14 +682,25 @@ WITH texts AS (
       AND ls.description IS NOT NULL
       AND (p_as_of IS NULL OR ls.created_at < p_as_of + 1)
     ORDER BY ls.listing_id, ls.created_at DESC
+), found AS (
+    SELECT p.level, CASE WHEN p.pattern THEN substring(t.d FROM p.phrase) ELSE p.phrase END AS found
+    FROM texts t
+    JOIN house_condition_phrases p
+      ON CASE WHEN p.pattern THEN t.d ~ p.phrase ELSE strpos(t.d, p.phrase) > 0 END
+    UNION ALL
+    SELECT 'two_plus_one', 'plan: ' || (w ->> 'bedroom') || ' through '
+                           || (SELECT string_agg(x, ', ') FROM jsonb_array_elements_text(w -> 'through') x)
+    FROM listings me
+    JOIN listings l ON l.listing_id = me.listing_id OR l.dwelling_id = me.dwelling_id
+    JOIN listing_floorplans fp ON fp.listing_id = l.listing_id
+    CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(fp.room_graph -> 'walk_through') = 'array'
+                                                 THEN fp.room_graph -> 'walk_through' ELSE '[]' END) w
+    WHERE me.listing_id = p_listing_id
 )
-SELECT DISTINCT ON (lv.aspect) lv.aspect, lv.level, m.found, lv.cost_per_m2, lv.amount, lv.share, lv.priced_on
-FROM texts t
-JOIN house_condition_phrases p
-  ON CASE WHEN p.pattern THEN t.d ~ p.phrase ELSE strpos(t.d, p.phrase) > 0 END
-CROSS JOIN LATERAL (SELECT CASE WHEN p.pattern THEN substring(t.d FROM p.phrase) ELSE p.phrase END AS found) m
-JOIN house_condition_levels lv ON lv.level = p.level
-ORDER BY lv.aspect, lv.rank DESC, length(m.found) DESC, m.found;
+SELECT DISTINCT ON (lv.aspect) lv.aspect, lv.level, f.found, lv.cost_per_m2, lv.amount, lv.share, lv.priced_on
+FROM found f
+JOIN house_condition_levels lv ON lv.level = f.level
+ORDER BY lv.aspect, lv.rank DESC, length(f.found) DESC, f.found;
 $$;
 
 

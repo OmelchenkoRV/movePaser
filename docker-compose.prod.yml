@@ -50,6 +50,11 @@ services:
       # manage_sold_prices.py areas stops and says so.
       EPC_API_TOKEN: ${EPC_API_TOKEN:-}
 
+      # Floorplans' room graphs by Claude (FR-7.23). Without it, the
+      # floorplan task stores plans without one, and
+      # manage_photos.py floorplan-graphs stops and says so.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+
     # Production uses host network to access PostgreSQL on localhost
     extra_hosts:
       - "host.docker.internal:host-gateway"

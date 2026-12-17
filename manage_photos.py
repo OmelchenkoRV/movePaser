@@ -1,5 +1,5 @@
 """
-Photo Matching CLI (FR-7.2, FR-7.8 to FR-7.11, FR-7.13, FR-7.15 to FR-7.19, FR-7.21, phases 7 and 8)
+Photo Matching CLI (FR-7.2, FR-7.8 to FR-7.11, FR-7.13, FR-7.15 to FR-7.19, FR-7.21, FR-7.23, phases 7 and 8)
 
 Usage:
     python manage_photos.py backfill [--listing ID ...] [--all] [--limit N]
@@ -12,6 +12,7 @@ Usage:
     python manage_photos.py floorplan-walls [--all] [--limit N]
     python manage_photos.py floorplan-areas [--all | --without-total | --garage-unknown] [--limit N] [--dry-run]
     python manage_photos.py floorplan-rooms [--all] [--limit N] [--dry-run]
+    python manage_photos.py floorplan-graphs [--listing ID ...] [--all] [--limit N] [--dry-run]
     python manage_photos.py floorplan-match [--listing ID ...] [--apply]
     python manage_photos.py embed [--listing ID ...] [--limit N] [--dry-run]
     python manage_photos.py floorplan-report [--top N] [--no-colours]
@@ -91,6 +92,17 @@ floorplan-rooms  read the rooms of each stored floorplan whose rooms are
           are read. Lists the plans that named no room and ends with how
           many rooms were read, how many with their dimensions, and by
           kind. --dry-run stores nothing.
+floorplan-graphs  read which rooms of each stored floorplan open into
+          which (FR-7.23, utils/floorplan_graph.py), for the plans whose
+          graph is not read yet, those of listings on the market first:
+          Claude Haiku reads each plan, and Claude Sonnet again where
+          Haiku is unsure (ANTHROPIC_API_KEY). Plans stored before the
+          floorplan task read them, or whose reading failed. --listing
+          reads those listings' plans again, --all every plan. Lists the
+          bedrooms reached only through another bedroom (a "2+1", which
+          house_condition then reads as the layout two_plus_one), and
+          ends with how many plans each model read and what the run cost
+          at list prices. --dry-run stores nothing.
 embed     embed stored photos for tier 2 (FR-7.8), those the embedding
           task has not: the photos stored before it, or any it left out.
           The photos tier 1 hashed, less white-canvas images, of every
@@ -646,6 +658,71 @@ async def floorplan_rooms(pool, everything: bool, limit: Optional[int], dry_run:
           f"floor headings on {counts['floors']:,} plan(s).")
     if kinds:
         print("By kind: " + ", ".join(f"{kind} {count:,}" for kind, count in kinds.most_common()))
+    return 0
+
+
+# floorplan-graphs: a progress line every this many plans.
+GRAPHS_PROGRESS = 25
+
+
+async def floorplan_graphs(pool, listing_ids: Optional[List[str]], everything: bool, limit: Optional[int],
+                           dry_run: bool) -> int:
+    """FR-7.23: read the room graphs of the stored plans that have none,
+    or of these listings' plans, or of every plan."""
+    from db.repositories.floorplans import graphs_to_read, set_graph
+    from utils.floorplan_graph import FALLBACK, PRICES, GraphClient, NotNow
+    client = GraphClient.from_env()
+    if client is None:
+        raise UsageError("ANTHROPIC_API_KEY is not set: create a key in the Claude Console and add it to .env.prod")
+    async with pool.acquire() as conn:
+        todo = await graphs_to_read(conn, everything, limit, listing_ids)
+    if not todo:
+        print("Every stored floorplan has its room graph read.")
+        return 0
+    minio, bucket = _minio()
+    counts, tokens = Counter(), Counter()
+    found: List[str] = []
+    try:
+        for n, (listing_id, key) in enumerate(todo, start=1):
+            try:
+                graph = client.graph(_read_object(minio, bucket, key)).as_json()
+            except PermissionError as e:
+                raise UsageError(str(e))
+            except NotNow as e:
+                counts["later"] += 1
+                print(f"  {key}: not read now ({e}); the next run tries again")
+                continue
+            except Exception as e:
+                counts["unread"] += 1
+                print(f"  {key}: could not be read ({type(e).__name__}: {e})")
+                continue
+            counts["plans"] += 1
+            counts[graph["model"]] += 1
+            counts["again"] += "first_read" in graph
+            counts["not_plans"] += graph.get("is_floorplan") is False
+            for model, (sent, got) in graph["tokens"].items():
+                tokens[(model, "in")] += sent
+                tokens[(model, "out")] += got
+            for w in graph["walk_through"]:
+                found.append(f"  {listing_id}: {w['bedroom']} through {', '.join(w['through'])}"
+                             f" ({graph['model']}, {graph['confidence']})")
+            if not dry_run:
+                async with pool.acquire() as conn:
+                    await set_graph(conn, listing_id, key, graph)
+            if n % GRAPHS_PROGRESS == 0:
+                print(f"  {n:,} of {len(todo):,} floorplans read")
+    finally:
+        client.close()
+    print(f"\nRead {counts['plans']:,} floorplan(s), {counts['again']:,} of them read again by "
+          f"{FALLBACK}; {counts['not_plans']:,} no floorplan; {counts['later']:,} left for the next run, "
+          f"{counts['unread']:,} could not be read." + (" Dry run: nothing stored." if dry_run else ""))
+    if found:
+        print(f"Bedrooms reached only through another bedroom ({len(found)}):")
+        print("\n".join(found))
+    cost = sum(tokens[(model, "in")] * price[0] / 1e6 + tokens[(model, "out")] * price[1] / 1e6
+               for model, price in PRICES.items())
+    print("Tokens: " + "; ".join(f"{model} {tokens[(model, 'in')]:,} in, {tokens[(model, 'out')]:,} out"
+                                 for model in PRICES if tokens[(model, "in")]) + f"; about ${cost:.2f} at list prices")
     return 0
 
 
@@ -1242,6 +1319,12 @@ def build_parser() -> argparse.ArgumentParser:
     fo.add_argument("--limit", type=int, help="at most this many plans")
     fo.add_argument("--dry-run", action="store_true", help="read the plans, store nothing")
 
+    fg = sub.add_parser("floorplan-graphs", help="read which rooms of stored floorplans open into which")
+    fg.add_argument("--listing", action="append", help="only this listing's plans, read again; may be repeated")
+    fg.add_argument("--all", action="store_true", help="read every plan again")
+    fg.add_argument("--limit", type=int, help="at most this many plans")
+    fg.add_argument("--dry-run", action="store_true", help="read the plans, store nothing")
+
     fa = sub.add_parser("floorplan-areas", help="read the floor area of stored floorplans")
     which = fa.add_mutually_exclusive_group()
     which.add_argument("--all", action="store_true", help="read every plan again")
@@ -1303,6 +1386,10 @@ async def run(args) -> int:
             if args.limit is not None and args.limit < 1:
                 raise UsageError("--limit must be at least 1")
             return await floorplan_rooms(pool, args.all, args.limit, args.dry_run)
+        if args.command == "floorplan-graphs":
+            if args.limit is not None and args.limit < 1:
+                raise UsageError("--limit must be at least 1")
+            return await floorplan_graphs(pool, listings, args.all, args.limit, args.dry_run)
         if args.command == "floorplan-match":
             return await floorplan_match(pool, listings, args.apply)
         if args.command == "floorplan-report":
