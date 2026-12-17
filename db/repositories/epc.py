@@ -16,8 +16,10 @@ a detached, semi-detached or terraced house (VALUED_TYPES) since a date.
   fetch_area cannot read now (NotNow) is skipped and read on another run.
   A sale no certificate names keeps none.
 - listing_postcodes: the full postcodes of houses whose listings give no
-  floor area, the live first (FR-12.10); to_read_for_form: the latest
-  certificate of each address in a postcode not read for its form yet;
+  floor area, the live first, and where too few certificates there are
+  like the house, the other postcodes its street's sales are in
+  (FR-12.10); to_read_for_form: the latest certificate of each house (no
+  flat) in a postcode not read for its form yet;
   store_details: what such a read found (Alembic 059). typical_area in
   db/estimate_price.sql sizes such a house from them.
 """
@@ -27,6 +29,7 @@ from typing import Awaitable, Callable, Dict, Iterable, List, Optional, Sequence
 
 import asyncpg
 
+from utils.address_parts import normalise_street
 from utils.epc import Certificate, Details, in_preference, is_certificate_of
 
 VALUED_TYPES = ("D", "S", "T")
@@ -60,13 +63,57 @@ MATCH_CHUNK = 2000      # postcodes matched at a time
 
 FetchArea = Callable[[str], Awaitable[Union[None, float, Details]]]
 
-# The latest certificate of each address of a postcode (u.postcode): one
-# per UPRN, or per address where the register has none.
-_LATEST = """SELECT DISTINCT ON (coalesce(uprn, lower(concat_ws(',', address1, address2, address3, address4))))
-                    certificate_id, form_read_at, lodged_on
-             FROM epc_certificates WHERE postcode = u.postcode
-             ORDER BY coalesce(uprn, lower(concat_ws(',', address1, address2, address3, address4))),
-                      lodged_on DESC NULLS LAST"""
+# The latest certificate of each house of a postcode (u.postcode): one per
+# UPRN, or per address where the register has none. A flat's address is
+# left out (FLAT_SQL): only houses are sized from certificates, and a
+# block's flats would spend a postcode's reads.
+FLAT_SQL = (r"concat_ws(' ', address1, address2, address3, address4) "
+            r"~* '\m(flats?|apartment|apt|unit|maisonette|studio|room)\M'")
+_LATEST = f"""SELECT DISTINCT ON (coalesce(uprn, lower(concat_ws(',', address1, address2, address3, address4))))
+                     certificate_id, form_read_at, lodged_on, kind, habitable_rooms, floor_m2
+              FROM epc_certificates WHERE postcode = u.postcode AND NOT {FLAT_SQL}
+              ORDER BY coalesce(uprn, lower(concat_ws(',', address1, address2, address3, address4))),
+                       lodged_on DESC NULLS LAST"""
+
+# The houses for sale whose listings give no floor area (no plan, no
+# agent's size), each with its full postcode, street, whether on the
+# market, its type and bedrooms, and whether its postcode's certificates
+# read so far size it (enough): at least CERTIFICATES_NEEDED of its type,
+# a semi-detached or terraced house taking either, and of its bedrooms and
+# one or two more habitable rooms, as certificate_area in
+# db/estimate_price.sql counts them. Its type is the one set on the house,
+# else its listing's by land_registry_type's words.
+_UNSIZED_SQL = f"""
+WITH unsized AS (
+    SELECT d.id, upper(trim(d.postcode)) AS postcode, d.street,
+           bool_or(coalesce(upper(st.name) <> 'OFF THE MARKET', true)) AS live,
+           max(coalesce(d.sale_type, CASE WHEN lower(pt.name) ~ 'semi' THEN 'S'
+                                          WHEN lower(pt.name) ~ '(terrace|mews|town ?house)' THEN 'T'
+                                          WHEN lower(pt.name) ~ 'detached' THEN 'D' END)) AS kind,
+           max(NULLIF(regexp_replace(v.bedrooms::text, '[^0-9]', '', 'g'), '')::int) AS beds
+    FROM listings l
+    JOIN dwellings d              ON d.id = l.dwelling_id
+    JOIN v_listing_latest v       ON v.listing_id = l.listing_id
+    LEFT JOIN offer_types ot      ON ot.id = v.offer_type_id
+    LEFT JOIN property_types pt   ON pt.id = v.property_type_id
+    LEFT JOIN statuses st         ON st.id = v.status_id
+    LEFT JOIN v_plan_sizes ps     ON ps.listing_id = l.listing_id
+    WHERE coalesce(ot.name, '') <> 'For rent'
+      AND coalesce(d.sale_type, '') NOT IN ('F', 'O')    -- houses, as land_registry_type
+      AND lower(coalesce(pt.name, '')) !~ '(flat|apartment|maisonette|studio|penthouse|land|plot)'
+      AND coalesce(ps.living_sqft, ps.size_sqft, NULLIF(v.size, 0)) IS NULL
+      AND upper(trim(d.postcode)) ~ '^[A-Z]{{1,2}}[0-9][A-Z0-9]? [0-9][A-Z]{{2}}$'
+    GROUP BY d.id, d.postcode, d.street
+)
+SELECT u.postcode, u.street, u.live,
+       (SELECT count(*) FROM ({_LATEST}) c
+        WHERE c.floor_m2 > 0 AND c.kind IN ('D', 'S', 'T')
+          AND (u.kind IS NULL OR c.kind = u.kind OR (u.kind IN ('S', 'T') AND c.kind IN ('S', 'T')))
+          AND (c.habitable_rooms IS NULL OR u.beds IS NULL
+               OR c.habitable_rooms BETWEEN u.beds + 1 AND u.beds + 2)) >= $1 AS enough
+FROM unsized u
+"""
+CERTIFICATES_NEEDED = 3     # certificate_area's p_min
 
 
 class EpcRepository:
@@ -111,36 +158,39 @@ class EpcRepository:
         return len(certificates)
 
     async def listing_postcodes(self, limit: Optional[int] = None, searched_within_days: int = 90) -> List[str]:
-        """The full postcodes of houses for sale whose listings give no
-        floor area (no plan, no agent's size), those still on the market
-        first: the postcodes not searched within searched_within_days, or
-        holding a certificate not read for its form."""
+        """The full postcodes to read for houses for sale whose listings give
+        no floor area, those still on the market first: each house's own,
+        and, where its own does not size it yet (fewer than three
+        certificates like it), the others of its postcode sector that its
+        street's sales are in (FR-12.10). Of those, the ones not searched
+        within searched_within_days, or holding a house's latest
+        certificate not read for its form."""
         async with self.pool.acquire() as conn:
+            houses = await conn.fetch(_UNSIZED_SQL, CERTIFICATES_NEEDED)
+            sectors = sorted({h["postcode"][:-2] for h in houses if not h["enough"]})
+            on_street: Dict[Tuple[str, str], set] = defaultdict(set)
+            if sectors:
+                for r in await conn.fetch(
+                        """SELECT DISTINCT postcode, street FROM sold_prices
+                           WHERE left(postcode, -2) = ANY($1::text[]) AND street IS NOT NULL""", sectors):
+                    key = normalise_street(r["street"])
+                    if key:
+                        on_street[(r["postcode"][:-2], key)].add(r["postcode"])
+            live: Dict[str, bool] = {}
+            for h in houses:
+                postcodes = {h["postcode"]}
+                if not h["enough"]:
+                    postcodes |= on_street.get((h["postcode"][:-2], normalise_street(h["street"]) or ""), set())
+                for postcode in postcodes:
+                    live[postcode] = live.get(postcode, False) or h["live"]
             rows = await conn.fetch(
-                """WITH unsized AS (
-                       SELECT upper(trim(d.postcode)) AS postcode,
-                              bool_or(coalesce(upper(st.name) <> 'OFF THE MARKET', true)) AS live
-                       FROM listings l
-                       JOIN dwellings d              ON d.id = l.dwelling_id
-                       JOIN v_listing_latest v       ON v.listing_id = l.listing_id
-                       LEFT JOIN offer_types ot      ON ot.id = v.offer_type_id
-                       LEFT JOIN property_types pt   ON pt.id = v.property_type_id
-                       LEFT JOIN statuses st         ON st.id = v.status_id
-                       LEFT JOIN v_plan_sizes ps     ON ps.listing_id = l.listing_id
-                       WHERE coalesce(ot.name, '') <> 'For rent'
-                         AND coalesce(d.sale_type, '') NOT IN ('F', 'O')    -- houses, as land_registry_type
-                         AND lower(coalesce(pt.name, '')) !~ '(flat|apartment|maisonette|studio|penthouse|land|plot)'
-                         AND coalesce(ps.living_sqft, ps.size_sqft, NULLIF(v.size, 0)) IS NULL
-                         AND upper(trim(d.postcode)) ~ '^[A-Z]{1,2}[0-9][A-Z0-9]? [0-9][A-Z]{2}$'
-                       GROUP BY 1
-                   )
-                   SELECT u.postcode FROM unsized u
-                   LEFT JOIN epc_postcodes p ON p.postcode = u.postcode
-                   WHERE p.fetched_at IS NULL OR p.fetched_at < now() - make_interval(days => $2)
-                      OR EXISTS (SELECT 1 FROM (""" + _LATEST + """) c WHERE c.form_read_at IS NULL)
-                   ORDER BY u.live DESC, u.postcode
-                   LIMIT $1""", limit, searched_within_days)
-        return [r["postcode"] for r in rows]
+                f"""SELECT u.postcode FROM unnest($1::text[]) u (postcode)
+                    LEFT JOIN epc_postcodes p ON p.postcode = u.postcode
+                    WHERE p.fetched_at IS NULL OR p.fetched_at < now() - make_interval(days => $2)
+                       OR EXISTS (SELECT 1 FROM ({_LATEST}) c WHERE c.form_read_at IS NULL)""",
+                list(live), searched_within_days)
+        found = sorted((r["postcode"] for r in rows), key=lambda p: (not live[p], p))
+        return found[:limit] if limit else found
 
     async def searched_within(self, postcode: str, days: int) -> bool:
         return bool(await self.pool.fetchval(
@@ -148,10 +198,10 @@ class EpcRepository:
             postcode, days))
 
     async def to_read_for_form(self, postcode: str, limit: int) -> List[str]:
-        """The latest certificate of each address of a postcode, of those
-        not read for their form yet, the latest lodged first."""
+        """The latest certificate of each house of a postcode (no flat), of
+        those not read for their form yet, the latest lodged first."""
         rows = await self.pool.fetch(
-            """SELECT certificate_id FROM (""" + _LATEST.replace("u.postcode", "$1") + """) latest
+            f"""SELECT certificate_id FROM ({_LATEST.replace("u.postcode", "$1")}) latest
                WHERE form_read_at IS NULL
                ORDER BY lodged_on DESC NULLS LAST
                LIMIT $2""", postcode, limit)

@@ -333,19 +333,23 @@ $$;
 
 
 -- The usual area of a house like the listing's by the Energy Performance
--- Certificates of its own postcode (FR-12.10): the median floor area of
--- the latest certificate of each address there of its Land Registry type
--- (listing_sale_type; the certificate's by its built form and property
--- type, epc_certificates.kind, Alembic 059) and, where both are known, of
--- as many habitable rooms as its bedrooms and one or two more; those on
--- its own street when at least p_min are (scope street), else the
--- postcode's (scope postcode); m2_low and m2_high their quartiles. An
--- estate is built to a few sizes, often unlike the streets around it, so
--- its own certificates size a house better than listings 1 to 3 km away.
--- The areas are the certificates' measure. No row for a house with no
--- full postcode, of no type or a flat, or with fewer than p_min like it:
--- manage_sold_prices.py areas reads the postcodes of listings without an
--- area for them.
+-- Certificates around it (FR-12.10): the median floor area of the latest
+-- certificate of each house (epc_certificates.kind, from its built form
+-- and property type, Alembic 059) of its Land Registry type
+-- (listing_sale_type) and, where both are known, of as many habitable
+-- rooms as its bedrooms and one or two more, from the first of these to
+-- hold at least p_min: on its own street in its postcode (scope street);
+-- in its postcode (postcode); in its postcode, a semi-detached or terraced
+-- house taking both (postcode, S and T: a listing and a certificate often
+-- disagree on which an end house is); on its street in the other
+-- postcodes of its sector, GU24 0 for GU24 0EH (street nearby), and so
+-- with both (street nearby, S and T). m2_low and m2_high their quartiles.
+-- An estate is built to a few sizes, often unlike the streets around it,
+-- so these size a house better than listings 1 to 3 km away. The areas
+-- are the certificates' measure. No row for a house with no full postcode,
+-- of no type or a flat, or with too few like it: manage_sold_prices.py
+-- areas reads the postcodes of listings without an area, and their
+-- streets', for them.
 CREATE FUNCTION certificate_area(
     p_listing_id text,
     p_type       text    DEFAULT NULL,   -- D, S or T; NULL: listing_sale_type
@@ -358,35 +362,45 @@ CREATE FUNCTION certificate_area(
     scope        text
 ) LANGUAGE sql STABLE AS $$
 WITH me AS (
-    SELECT upper(trim(d.postcode)) AS postcode, street_key(d.street) AS street,
+    SELECT upper(trim(d.postcode)) AS postcode, left(upper(trim(d.postcode)), -2) AS sector,
+           street_key(d.street) AS street,
            NULLIF(regexp_replace(v.bedrooms::text, '[^0-9]', '', 'g'), '')::int AS beds,
            (SELECT t.kind FROM listing_sale_type(p_listing_id, p_type) t) AS kind
     FROM listings l
     JOIN dwellings d ON d.id = l.dwelling_id
     LEFT JOIN v_listing_latest v ON v.listing_id = l.listing_id
     WHERE l.listing_id = p_listing_id
-), latest AS (                  -- each address once, by its latest certificate
-    SELECT DISTINCT ON (coalesce(c.uprn, lower(concat_ws(',', c.address1, c.address2, c.address3, c.address4))))
-           c.floor_m2, c.kind, c.habitable_rooms,
+      AND upper(trim(d.postcode)) ~ '^[A-Z]{1,2}[0-9][A-Z0-9]? [0-9][A-Z]{2}$'
+), latest AS (                  -- each address of its sector once, by its latest certificate
+    SELECT DISTINCT ON (c.postcode, coalesce(c.uprn, lower(concat_ws(',', c.address1, c.address2, c.address3,
+                                                                     c.address4))))
+           c.postcode, c.floor_m2, c.kind, c.habitable_rooms,
            ' ' || concat_ws(' | ', street_key(c.address1), street_key(c.address2), street_key(c.address3),
                             street_key(c.address4)) || ' ' AS words
     FROM me
-    JOIN epc_certificates c ON c.postcode = me.postcode
-    ORDER BY coalesce(c.uprn, lower(concat_ws(',', c.address1, c.address2, c.address3, c.address4))),
+    JOIN epc_certificates c ON left(c.postcode, -2) = me.sector     -- idx_epc_certificates_sector
+    ORDER BY c.postcode, coalesce(c.uprn, lower(concat_ws(',', c.address1, c.address2, c.address3, c.address4))),
              c.lodged_on DESC NULLS LAST
 ), alike AS (
-    SELECT l.floor_m2, strpos(l.words, ' ' || me.street || ' ') > 0 AS on_street
+    SELECT l.floor_m2, l.postcode = me.postcode AS own, l.kind = me.kind AS same,
+           coalesce(strpos(l.words, ' ' || me.street || ' ') > 0, false) AS on_street
     FROM latest l
     CROSS JOIN me
-    WHERE me.kind IN ('D', 'S', 'T') AND l.kind = me.kind AND l.floor_m2 > 0
+    WHERE me.kind IN ('D', 'S', 'T') AND l.floor_m2 > 0
+      AND (l.kind = me.kind OR (me.kind IN ('S', 'T') AND l.kind IN ('S', 'T')))
       AND (l.habitable_rooms IS NULL OR me.beds IS NULL OR l.habitable_rooms BETWEEN me.beds + 1 AND me.beds + 2)
 ), tried AS (
     SELECT sc.scope, sc.o, count(a.floor_m2)::int AS n,
            percentile_cont(0.25) WITHIN GROUP (ORDER BY a.floor_m2) AS q1,
            percentile_cont(0.50) WITHIN GROUP (ORDER BY a.floor_m2) AS q2,
            percentile_cont(0.75) WITHIN GROUP (ORDER BY a.floor_m2) AS q3
-    FROM (VALUES ('street', 1), ('postcode', 2)) sc (scope, o)
-    LEFT JOIN alike a ON sc.scope = 'postcode' OR a.on_street
+    FROM (VALUES ('street', 1), ('postcode', 2), ('postcode, S and T', 3), ('street nearby', 4),
+                 ('street nearby, S and T', 5)) sc (scope, o)
+    LEFT JOIN alike a ON CASE sc.o WHEN 1 THEN a.own AND a.on_street AND a.same
+                                   WHEN 2 THEN a.own AND a.same
+                                   WHEN 3 THEN a.own
+                                   WHEN 4 THEN a.on_street AND a.same
+                                   ELSE a.on_street END
     GROUP BY sc.scope, sc.o
 )
 SELECT round(q2::numeric, 1), round(q1::numeric, 1), round(q3::numeric, 1), n, scope
@@ -398,8 +412,8 @@ $$;
 
 
 -- The usual area of a house like the listing's: certificate_area's, from
--- its own postcode's certificates (source street or postcode, in the
--- certificates' measure) unless p_certificates is false; else the median
+-- the certificates around it (source its scope, in the certificates'
+-- measure) unless p_certificates is false; else the median
 -- of the areas the plans (or, without plans, the agents) give the other
 -- houses for sale near it with as many bedrooms and of its Land Registry
 -- type (listing_sale_type; theirs by land_registry_type), each house once
@@ -423,7 +437,7 @@ CREATE FUNCTION typical_area(
     m2_high   numeric,
     houses    integer,
     radius_km double precision,
-    source    text                       -- street, postcode (certificate_area's scope) or listings
+    source    text                       -- certificate_area's scope (street, postcode, ...) or listings
 ) LANGUAGE sql STABLE AS $$
 WITH certificates AS (
     SELECT ca.* FROM certificate_area(p_listing_id, p_type) ca WHERE p_certificates
@@ -718,7 +732,7 @@ CREATE FUNCTION estimate_price(
     radius_km           double precision,  -- the search that gave the basis's comparables
     size_tol            double precision,
     typical_m2          numeric,   -- typical_area's; NULL: p_typical_area false, or too few houses like it
-    typical_from        text,      -- typical_area's source: street, postcode (certificates) or listings
+    typical_from        text,      -- typical_area's source: certificate_area's scope, or listings
     calibration         numeric,   -- the factor the estimate and its range were multiplied by; 1 on basis asking
     local_comps         integer,   -- with p_estate: the comparables next to the house
     estate_factor       numeric,   -- with p_estate: what they moved the estimate by; 1 otherwise

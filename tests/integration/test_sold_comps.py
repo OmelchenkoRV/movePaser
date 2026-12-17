@@ -700,7 +700,9 @@ async def _on_an_estate(pool, fn):  # noqa: F811
     """_unmeasured's house in postcode ZZ9 9AC on Itest Circuit Road, whose
     certificates give three semi-detached houses of its size on its street
     80 to 88 m² (one also by an older certificate), a terrace and a larger
-    house there, and a fourth semi in the postcode on another street."""
+    house there, and a fourth semi in the postcode on another street; in
+    ZZ9 9AD, on its street, two more semis and a terrace, and a semi on
+    another street; and a flat, which is no house."""
     me = await _unmeasured(pool, fn)
     await fn.execute("""UPDATE dwellings SET postcode = 'ZZ9 9AC', street = 'Itest Circuit Rd'
                         WHERE id = (SELECT dwelling_id FROM listings WHERE listing_id = $1)""", me)
@@ -711,6 +713,11 @@ async def _on_an_estate(pool, fn):  # noqa: F811
     await _certificate(fn, 5, "7 Itest Circuit Road", 60, kind="T", form="Mid-Terrace")
     await _certificate(fn, 6, "9 Itest Circuit Road", 150, rooms=7)           # not of its size
     await _certificate(fn, 7, "2 Itest Close", 100)
+    await _certificate(fn, 8, "11 Itest Circuit Road", 90, postcode="ZZ9 9AD")
+    await _certificate(fn, 9, "13 Itest Circuit Road", 92, postcode="ZZ9 9AD")
+    await _certificate(fn, 10, "15 Itest Circuit Road", 62, postcode="ZZ9 9AD", kind="T", form="End-Terrace")
+    await _certificate(fn, 11, "4 Itest Close", 200, postcode="ZZ9 9AD")
+    await _certificate(fn, 12, "Flat 1, 17 Itest Circuit Road", 40, kind="F", form="Mid-Terrace")
     return me
 
 
@@ -721,8 +728,17 @@ async def test_fr1210_the_usual_area_comes_from_the_certificates_of_its_postcode
             found["scope"]) == (84.0, 82.0, 86.0, 3, "street")
     found = await fn.fetchrow("SELECT * FROM certificate_area($1, p_min => 4)", me)     # too few on the street
     assert (float(found["m2"]), found["certificates"], found["scope"]) == (86.0, 4, "postcode")
-    assert await fn.fetchval("SELECT count(*) FROM certificate_area($1, p_min => 5)", me) == 0
+    found = await fn.fetchrow("SELECT * FROM certificate_area($1, p_min => 5)", me)     # the terrace too
+    assert (float(found["m2"]), found["certificates"], found["scope"]) == (84.0, 5, "postcode, S and T")
     assert await fn.fetchval("SELECT count(*) FROM certificate_area($1, p_type => 'D')", me) == 0
+
+    # Its postcode too small, the other postcodes of its street.
+    await fn.execute("DELETE FROM epc_certificates WHERE certificate_id IN ('itest-cert-5', 'itest-cert-7')")
+    found = await fn.fetchrow("SELECT * FROM certificate_area($1, p_min => 4)", me)
+    assert (float(found["m2"]), found["certificates"], found["scope"]) == (88.0, 5, "street nearby")
+    found = await fn.fetchrow("SELECT * FROM certificate_area($1, p_min => 6)", me)
+    assert (float(found["m2"]), found["certificates"], found["scope"]) == (86.0, 6, "street nearby, S and T")
+    assert await fn.fetchval("SELECT count(*) FROM certificate_area($1, p_min => 7)", me) == 0
 
     found = await fn.fetchrow("SELECT * FROM typical_area($1)", me)
     assert (float(found["m2"]), found["houses"], found["radius_km"], found["source"]) == (84.0, 3, None, "street")
@@ -768,44 +784,60 @@ async def test_fr1210_the_postcodes_of_listings_without_an_area_are_read_for_the
     me, sized = IDS[:2]
     await _scraped(pool, me, "ITEST-M-ROMANS", building="Itest Circuit Road")
     await _scraped(pool, sized, "ITEST-M-DAVIS", building="Itest Other Road", size=1000)   # the agent's size
-    for listing, postcode in [(me, "ZY8 9AA"), (sized, "ZY8 9AB")]:
-        await pool.execute("""UPDATE dwellings SET postcode = $2
-                              WHERE id = (SELECT dwelling_id FROM listings WHERE listing_id = $1)""", listing, postcode)
+    for listing, postcode, street in [(me, "ZY8 9AA", "Itest Circuit Rd"), (sized, "ZY8 9AB", "Itest Other Road")]:
+        await pool.execute("""UPDATE dwellings SET postcode = $2, street = $3
+                              WHERE id = (SELECT dwelling_id FROM listings WHERE listing_id = $1)""",
+                           listing, postcode, street)
+    sales = ["0d1c2b3a-4e5f-4a6b-8c7d-0000000000f1", "0d1c2b3a-4e5f-4a6b-8c7d-0000000000f2"]
+    for sale, postcode, street in [(sales[0], "ZY8 9AC", "ITEST CIRCUIT ROAD"),     # its street, another postcode
+                                   (sales[1], "ZY8 9AD", "ITEST CLOSE")]:          # another street
+        await pool.execute(
+            """INSERT INTO sold_prices (transaction_id, price, sold_on, postcode, paon, street, property_type,
+                                        new_build, tenure, category)
+               VALUES ($1, 300000, current_date - 30, $2, '9', $3, 'S', false, 'F', 'A')""", sale, postcode, street)
     asked = []
 
     class Client:
         async def certificates(self, postcode):
             asked.append(postcode)
-            return [Certificate("itest-form-1", postcode, "1 Itest Circuit Road", None, None, "itest-u1", None,
-                                date(2015, 1, 1)),
-                    Certificate("itest-form-2", postcode, "1 Itest Circuit Road", None, None, "itest-u1", None,
-                                date(2024, 1, 1)),                  # the same house since: read instead
-                    Certificate("itest-form-3", postcode, "3 Itest Circuit Road", None, None, "itest-u3", None,
-                                date(2023, 1, 1))]
+            n = postcode[-3:]
+            return [Certificate(f"itest-form-{n}-1", postcode, "1 Itest Circuit Road", None, None, f"itest-{n}1",
+                                None, date(2015, 1, 1)),
+                    Certificate(f"itest-form-{n}-2", postcode, "1 Itest Circuit Road", None, None, f"itest-{n}1",
+                                None, date(2024, 1, 1)),            # the same house since: read instead
+                    Certificate(f"itest-form-{n}-3", postcode, "3 Itest Circuit Road", None, None, f"itest-{n}3",
+                                None, date(2023, 1, 1)),
+                    Certificate(f"itest-form-{n}-4", postcode, "Flat 2, 5 Itest Circuit Road", None, None,
+                                f"itest-{n}5", None, date(2023, 1, 1))]   # a flat: not read
 
         async def details(self, certificate_id):
             asked.append(certificate_id)
-            return {"itest-form-2": details_of({"total_floor_area": 80, "built_form": "Semi-Detached",
-                                                "property_type": "House", "number_habitable_rooms": 4})
-                    }.get(certificate_id)                           # the other: the register has no such number
+            if certificate_id.endswith("-2"):
+                return details_of({"total_floor_area": 80, "built_form": "Semi-Detached",
+                                   "property_type": "House", "number_habitable_rooms": 4})
+            return None                                         # the register has no such number
 
     epc = EpcRepository(pool)
     try:
-        assert await cli._listing_forms(epc, Client(), None, cli._Failures()) == (1, 2)
-        assert asked == ["ZY8 9AA", "itest-form-2", "itest-form-3"]
+        # Its own postcode, then, too few like it there, the other postcode its street's sales are in.
+        assert await cli._listing_forms(epc, Client(), None, cli._Failures()) == (2, 4)
+        assert asked == ["ZY8 9AA", "itest-form-9AA-2", "itest-form-9AA-3",
+                         "ZY8 9AC", "itest-form-9AC-2", "itest-form-9AC-3"]
         rows = {r["certificate_id"]: dict(r) for r in await pool.fetch(
             """SELECT certificate_id, floor_m2, built_form, kind, habitable_rooms, form_read_at IS NOT NULL AS read
                FROM epc_certificates WHERE postcode = 'ZY8 9AA'""")}
         assert {k: (v["floor_m2"] and float(v["floor_m2"]), v["kind"], v["habitable_rooms"], v["read"])
-                for k, v in rows.items()} == {"itest-form-1": (None, None, None, False),
-                                              "itest-form-2": (80.0, "S", 4, True),
-                                              "itest-form-3": (None, None, None, True)}
-        # Searched and read, the postcode is not looked up again.
+                for k, v in rows.items()} == {"itest-form-9AA-1": (None, None, None, False),
+                                              "itest-form-9AA-2": (80.0, "S", 4, True),
+                                              "itest-form-9AA-3": (None, None, None, True),
+                                              "itest-form-9AA-4": (None, None, None, False)}
+        # Searched and read, the postcodes are not looked up again.
         assert await cli._listing_forms(epc, Client(), None, cli._Failures()) == (0, 0)
-        assert len(asked) == 3
+        assert len(asked) == 6
     finally:
         await pool.execute("DELETE FROM epc_certificates WHERE certificate_id LIKE 'itest-form-%'")
         await pool.execute("DELETE FROM epc_postcodes WHERE postcode LIKE 'ZY8 %'")
+        await pool.execute("DELETE FROM sold_prices WHERE transaction_id = ANY($1::uuid[])", sales)
 
 
 async def test_a_house_without_an_area_is_valued_at_the_usual_one(pool, fn, capsys):  # noqa: F811

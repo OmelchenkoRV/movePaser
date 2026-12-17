@@ -41,9 +41,12 @@ areas        give the sales that value a house (category A sales of a
              certificates) instead. Then the postcodes of houses for sale
              whose listings give no floor area, those on the market first
              (FR-12.10): each searched when not searched in the last 90
-             days, and the latest certificate of each address in it read
-             for its floor area, built form and habitable rooms, which
-             size such a house (typical_area). --no-listings skips them.
+             days, and the latest certificate of each house in it (no
+             flat) read for its floor area, built form and habitable
+             rooms, which size such a house (typical_area); where its own
+             postcode holds fewer than three like it, the other postcodes
+             of its sector its street's sales are in too. --no-listings
+             skips them.
              Stopped, it goes on where it stopped.
 hpi          the UK House Price Index for the sales' local authorities,
              from the latest monthly full file (about 35 MB, read as it
@@ -285,7 +288,8 @@ def epc_client():
 
 PROGRESS = 250          # postcodes or certificates between progress lines
 SEARCH_DAYS = 90        # FR-12.10: a listing's postcode searched again after
-READ_PER_POSTCODE = 40  # FR-12.10: certificates read at most in one postcode
+READ_PER_POSTCODE = 40  # FR-12.10: houses' certificates read at most in one postcode
+LISTING_PASSES = 2      # FR-12.10: a house's own postcode, then its street's others
 BACKTEST_PROGRESS = 50  # houses valued between progress lines
 GIVE_UP = 20            # requests failing in a row before stopping
 VALUE_MONTHS = 24       # FR-12.4: the sales that value a house
@@ -327,7 +331,7 @@ async def _fetch(epc: EpcRepository, client, postcodes: List[str], failures: _Fa
     return looked, stored
 
 
-def _area_reader(client, failures: _Failures):
+def _area_reader(client, failures: _Failures, what: str = "their floor area"):
     """fetch_area for EpcRepository.match: a certificate's floor area and
     form (Details, with a client that reads them), a failure skipped for
     another run."""
@@ -348,32 +352,37 @@ def _area_reader(client, failures: _Failures):
         failures.ok()
         counter["read"] += 1
         if counter["read"] % PROGRESS == 0:
-            print(f"  {counter['read']:,} certificates read for their floor area")
+            print(f"  {counter['read']:,} certificates read for {what}")
         return area
     return fetch_area
 
 
 async def _listing_forms(epc: EpcRepository, client, limit: Optional[int], failures: _Failures) -> Tuple[int, int]:
     """Search the postcodes of houses for sale with no floor area and read
-    the latest certificate of each address in them for its form (FR-12.10).
-    Returns (postcodes, certificates read)."""
-    postcodes = await epc.listing_postcodes(limit, SEARCH_DAYS)
-    fetch = _area_reader(client, failures)
-    read = 0
-    for postcode in postcodes:
-        if not await epc.searched_within(postcode, SEARCH_DAYS):
-            looked, _ = await _fetch(epc, client, [postcode], failures)
-            if not looked:
-                continue
-        for certificate_id in await epc.to_read_for_form(postcode, READ_PER_POSTCODE):
-            try:
-                found = await fetch(certificate_id)
-            except NotNow:
-                continue
-            await epc.store_details(certificate_id, found if isinstance(found, Details)
-                                    else Details(found, None, None, None))
-            read += 1
-    return len(postcodes), read
+    the latest certificate of each house in them for its form (FR-12.10):
+    twice, as a house its own postcode does not size, once read, takes the
+    other postcodes of its street. Returns (postcodes, certificates read)."""
+    fetch = _area_reader(client, failures, "their form")
+    looked = read = 0
+    for _ in range(LISTING_PASSES):
+        postcodes = await epc.listing_postcodes(limit, SEARCH_DAYS)
+        if not postcodes:
+            break
+        for postcode in postcodes:
+            if not await epc.searched_within(postcode, SEARCH_DAYS):
+                searched, _ = await _fetch(epc, client, [postcode], failures)
+                if not searched:
+                    continue
+            for certificate_id in await epc.to_read_for_form(postcode, READ_PER_POSTCODE):
+                try:
+                    found = await fetch(certificate_id)
+                except NotNow:
+                    continue
+                await epc.store_details(certificate_id, found if isinstance(found, Details)
+                                        else Details(found, None, None, None))
+                read += 1
+        looked += len(postcodes)
+    return looked, read
 
 
 async def areas(repo: SoldPriceRepository, epc: EpcRepository, named: Optional[List[str]],
