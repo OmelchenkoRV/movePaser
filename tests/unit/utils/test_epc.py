@@ -8,8 +8,8 @@ from datetime import date
 import pytest
 
 from utils.epc import (
-    Certificate, certificate_for, certificates_from_file, certificates_in, floor_area_of, in_preference, is_certificate_of,
-    same_word,
+    Certificate, Details, certificate_for, certificates_from_file, certificates_in, details_of, floor_area_of,
+    in_preference, is_certificate_of, kind_of, same_word,
 )
 
 pytestmark = [pytest.mark.unit]
@@ -85,6 +85,24 @@ def test_fr122_certificates_are_tried_best_first_as_a_search_gives_no_area():
 ])
 def test_a_full_certificate_s_total_floor_area(data, area):
     assert floor_area_of(data) == area
+
+
+@pytest.mark.parametrize("built_form, property_type, kind", [
+    ("Mid-Terrace", "House", "T"), ("End-Terrace", "House", "T"), ("Enclosed Mid-Terrace", "House", "T"),
+    ("Semi-Detached", "House", "S"), ("Detached", "Bungalow", "D"), ("Semi-Detached", "Flat", "F"),
+    (None, "Maisonette", "F"), ("NO DATA!", "House", None), ("Detached", "Park home", None),
+    ("4", "0", "T"), ("2", "1", "S"), ("1", "2", "F"), (None, None, None),
+])
+def test_fr1210_a_certificate_s_form_is_the_land_registry_s_type(built_form, property_type, kind):
+    assert kind_of(built_form, property_type) == kind
+
+
+def test_fr1210_a_full_certificate_s_size_and_form():
+    found = details_of({"total_floor_area": 65.4, "built_form": "Mid-Terrace", "property_type": "House",
+                        "number_habitable_rooms": "4"})
+    assert found == Details(65.4, "Mid-Terrace", "House", 4) and found.kind == "T"
+    assert details_of({"totalFloorArea": 1, "builtForm": "Detached", "propertyType": "House"}).kind == "D"
+    assert details_of({}) == Details(None, None, None, None)
 
 
 HEADER = ["LMK_KEY", "ADDRESS1", "ADDRESS2", "ADDRESS3", "POSTCODE", "TOTAL_FLOOR_AREA", "LODGEMENT_DATE", "UPRN"]

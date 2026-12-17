@@ -7,12 +7,12 @@ Usage:
     python manage_sold_prices.py load [YEAR ...] [--district RG30 ...] [--file FILE]
     python manage_sold_prices.py update [--district RG30 ...] [--file FILE]
     python manage_sold_prices.py coordinates
-    python manage_sold_prices.py areas [--district RG30 ...] [--limit N] [--since YYYY-MM-DD] [--file FILE ...]
+    python manage_sold_prices.py areas [--district RG30 ...] [--limit N] [--since YYYY-MM-DD] [--file FILE ...] [--no-listings]
     python manage_sold_prices.py hpi [--month YYYY-MM] [--file FILE]
     python manage_sold_prices.py show LISTING_ID [--radius KM] [--tolerance 0.25] [--type D|S|T|F]
     python manage_sold_prices.py type LISTING_ID D|S|T|F|O|none
     python manage_sold_prices.py type --file FILE
-    python manage_sold_prices.py backtest [--area-factor 0.95] [--own-epc] [--no-typical-area]
+    python manage_sold_prices.py backtest [--area-factor 0.95] [--own-epc] [--no-typical-area] [--no-certificate-area]
                                           [--area-cap 1.3 | --no-area-cap] [--trend]
                                           [--estate [--estate-km 0.3] [--estate-k 3]] [--worst 10] [--calibrate]
     python manage_sold_prices.py summary
@@ -38,7 +38,13 @@ areas        give the sales that value a house (category A sales of a
              to one by house number or name, flat and street, and that
              certificate read in full for its floor area. --file reads a
              bulk download (a zip or CSV of a local authority's domestic
-             certificates) instead. Stopped, it goes on where it stopped.
+             certificates) instead. Then the postcodes of houses for sale
+             whose listings give no floor area, those on the market first
+             (FR-12.10): each searched when not searched in the last 90
+             days, and the latest certificate of each address in it read
+             for its floor area, built form and habitable rooms, which
+             size such a house (typical_area). --no-listings skips them.
+             Stopped, it goes on where it stopped.
 hpi          the UK House Price Index for the sales' local authorities,
              from the latest monthly full file (about 35 MB, read as it
              downloads), or --month's, or --file: by month and property
@@ -72,7 +78,9 @@ backtest     how far the valuation is from what houses really sold for
              area is worth: live, a listing names no house to find its
              certificate by), --no-typical-area leaving a house with no
              area unvalued, as before the usual area of houses like it
-             near it valued it, --no-area-cap valuing a listed area over
+             near it valued it, --no-certificate-area taking that usual
+             area from listings near it only, not from its postcode's
+             certificates first (FR-12.10), --no-area-cap valuing a listed area over
              1.2 times the usual one as listed (--area-cap another
              multiple), --trend carrying the House Price Index on to the
              day at its last 6 months' pace, --estate moving each estimate
@@ -142,7 +150,7 @@ from db.repositories.backtest import (
 from db.repositories.epc import EpcRepository, NotNow
 from db.repositories.sold_prices import Applied, SoldPriceRepository
 from manage_watchlist import UsageError
-from utils.epc import certificates_from_file
+from utils.epc import Details, certificates_from_file
 from utils.hpi import IndexReader, full_file_url, months_to_try
 from utils.price_paid import ATTRIBUTION, FIRST_YEAR, MONTHLY_URL, Reading, district, download_lines, kept, yearly_url
 
@@ -276,6 +284,8 @@ def epc_client():
 
 
 PROGRESS = 250          # postcodes or certificates between progress lines
+SEARCH_DAYS = 90        # FR-12.10: a listing's postcode searched again after
+READ_PER_POSTCODE = 40  # FR-12.10: certificates read at most in one postcode
 BACKTEST_PROGRESS = 50  # houses valued between progress lines
 GIVE_UP = 20            # requests failing in a row before stopping
 VALUE_MONTHS = 24       # FR-12.4: the sales that value a house
@@ -318,13 +328,18 @@ async def _fetch(epc: EpcRepository, client, postcodes: List[str], failures: _Fa
 
 
 def _area_reader(client, failures: _Failures):
-    """fetch_area for EpcRepository.match: a certificate's floor area, a
-    failure skipped for another run."""
+    """fetch_area for EpcRepository.match: a certificate's floor area and
+    form (Details, with a client that reads them), a failure skipped for
+    another run."""
     counter = {"read": 0}
+    details = getattr(client, "details", None)
 
     async def fetch_area(certificate_id: str):
         try:
-            area = await client.floor_area(certificate_id)
+            if details:
+                area = await details(certificate_id) or Details(None, None, None, None)
+            else:
+                area = await client.floor_area(certificate_id)
         except PermissionError as e:
             raise UsageError(f"The EPC register refused the token: {e}")
         except Exception as e:
@@ -338,8 +353,32 @@ def _area_reader(client, failures: _Failures):
     return fetch_area
 
 
+async def _listing_forms(epc: EpcRepository, client, limit: Optional[int], failures: _Failures) -> Tuple[int, int]:
+    """Search the postcodes of houses for sale with no floor area and read
+    the latest certificate of each address in them for its form (FR-12.10).
+    Returns (postcodes, certificates read)."""
+    postcodes = await epc.listing_postcodes(limit, SEARCH_DAYS)
+    fetch = _area_reader(client, failures)
+    read = 0
+    for postcode in postcodes:
+        if not await epc.searched_within(postcode, SEARCH_DAYS):
+            looked, _ = await _fetch(epc, client, [postcode], failures)
+            if not looked:
+                continue
+        for certificate_id in await epc.to_read_for_form(postcode, READ_PER_POSTCODE):
+            try:
+                found = await fetch(certificate_id)
+            except NotNow:
+                continue
+            await epc.store_details(certificate_id, found if isinstance(found, Details)
+                                    else Details(found, None, None, None))
+            read += 1
+    return len(postcodes), read
+
+
 async def areas(repo: SoldPriceRepository, epc: EpcRepository, named: Optional[List[str]],
-                limit: Optional[int], files: Optional[List[str]], since: Optional[date] = None) -> int:
+                limit: Optional[int], files: Optional[List[str]], since: Optional[date] = None,
+                listings: bool = True) -> int:
     """Give the sales that value a house their certificates' floor areas
     (FR-12.2)."""
     since = since or _months_ago(VALUE_MONTHS)
@@ -362,8 +401,13 @@ async def areas(repo: SoldPriceRepository, epc: EpcRepository, named: Optional[L
             looked, stored = await _fetch(epc, client, postcodes, failures)
             print(f"Certificates: {looked:,} postcodes searched, {stored:,} certificates kept")
             looked_at, matched, read = await epc.match(since, _area_reader(client, failures))
-        print(f"  {read:,} certificates read for their floor area"
-              + (f"; {failures.total:,} requests failed (the next run tries them again)" if failures.total else ""))
+            print(f"  {read:,} certificates read for their floor area")
+            if listings:
+                postcodes, forms = await _listing_forms(epc, client, limit, failures)
+                print(f"Listings without an area: {postcodes:,} postcodes, {forms:,} certificates read for "
+                      f"their form")
+        if failures.total:
+            print(f"  {failures.total:,} requests failed (the next run tries them again)")
     share = f" ({100 * matched / looked_at:.0f}%)" if looked_at else ""
     print(f"Floor areas: {matched:,} of {looked_at:,} house sales since {since:%d %b %Y} without one "
           f"given their certificate's{share}")
@@ -484,6 +528,7 @@ def _pounds(value) -> str:
 
 # show: where the area valued came from, where the word alone is unclear.
 _AREA_FROM = {"typical": "the usual area of houses like it, none listed",
+              "certificates": "the usual area of houses like it by its postcode's certificates, none listed",
               "capped": "capped: the listed area is far above the usual one"}
 
 
@@ -546,7 +591,8 @@ async def show(db, listing_id: str, radius: Optional[float] = None, tolerance: O
     try:
         estimate = await db.fetchrow("SELECT * FROM estimate_price($1, $2, $3, $4, $5, $6)", *args)
         # An area the listing does not give (the usual one) or caps is the one the sales were searched by.
-        area = estimate["area_m2"] if estimate and estimate["area_from"] in ("typical", "capped") else None
+        area = estimate["area_m2"] if estimate and estimate["area_from"] in ("typical", "certificates",
+                                                                              "capped") else None
         comps = await db.fetch("SELECT * FROM sold_comps($1, $2, $3, $4, $5, $6, p_area_m2 => $7::numeric)",
                                *args, area)
     except asyncpg.UndefinedFunctionError:
@@ -604,12 +650,13 @@ def _pct(value) -> str:
 
 def _variant(area_factor: float, own_epc: bool, typical_area: bool, area_cap: Optional[float],
              trend: bool = False, estate: bool = False, estate_km: float = ESTATE_KM,
-             estate_k: float = ESTATE_K) -> str:
+             estate_k: float = ESTATE_K, certificate_area: bool = True) -> str:
     cap = [] if area_cap == AREA_CAP else ["no cap"] if not area_cap else [f"cap {area_cap:g}"]
     near = (["estate" + (f" {estate_km:g} km" if estate_km != ESTATE_KM else "")
              + (f" k {estate_k:g}" if estate_k != ESTATE_K else "")] if estate else [])
     parts = ([f"area {area_factor:g}"] if area_factor != 1 else []) + (["own epc"] if own_epc else []) \
-        + ([] if typical_area else ["no typical area"]) + cap + (["trend"] if trend else []) + near
+        + ([] if typical_area else ["no typical area"]) + ([] if certificate_area else ["no certificate area"]) \
+        + cap + (["trend"] if trend else []) + near
     return ", ".join(parts) or "current"
 
 
@@ -642,11 +689,13 @@ def calibration_holds(cal: Dict) -> Optional[str]:
 async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional[int] = None,
                    own_epc: bool = False, typical_area: bool = True, area_cap: Optional[float] = AREA_CAP,
                    trend: bool = False, calibrate: bool = False, estate: bool = False,
-                   estate_km: float = ESTATE_KM, estate_k: float = ESTATE_K) -> int:
+                   estate_km: float = ESTATE_KM, estate_k: float = ESTATE_K,
+                   certificate_area: bool = True) -> int:
     """Value each sold house as at the day its sale was agreed and compare
     the estimate with the price it sold for."""
     repo = BacktestRepository(db)
-    variant = _variant(area_factor, own_epc, typical_area, area_cap, trend, estate, estate_km, estate_k)
+    variant = _variant(area_factor, own_epc, typical_area, area_cap, trend, estate, estate_km, estate_k,
+                       certificate_area)
     if calibrate and variant != "current":
         raise UsageError("--calibrate stores the model as it is: run it without the variant's options")
     try:
@@ -660,7 +709,7 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
     for n, pair in enumerate(pairs, start=1):
         value = await repo.value(pair["listing_id"], pair["agreed_on"], area_factor,
                                  pair["epc_m2"] if own_epc else None, typical_area, area_cap, trend,
-                                 estate, estate_km, estate_k)
+                                 estate, estate_km, estate_k, certificate_area)
         rows.append({**pair, **(value or {})})
         if n % BACKTEST_PROGRESS == 0:
             print(f"  {n:,} of {len(pairs):,} valued")
@@ -680,7 +729,9 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
     by_area = await repo.by_area(variant)
     if by_area:
         print("  By where the area came from: " + ", ".join(
-            f"{a['area_from']} {a['houses']:,} (error {100 * a['error']:.1f}%, bias {_pct(a['bias'])})"
+            f"{a['area_from']} {a['houses']:,} (error {100 * a['error']:.1f}%, bias {_pct(a['bias'])}"
+            + (f"; area off its certificate's by {100 * a['size_error']:.1f}% of {a['sized']:,}"
+               if a["size_error"] is not None else "") + ")"
             for a in by_area))
     quarters = await repo.by_quarter(variant)
     if len(quarters) > 1:
@@ -795,6 +846,8 @@ def build_parser() -> argparse.ArgumentParser:
     ar.add_argument("--file", action="append", help="a bulk download of certificates (zip or CSV); repeat")
     ar.add_argument("--since", type=date.fromisoformat, metavar="YYYY-MM-DD",
                     help=f"sales from this date; {VALUE_MONTHS} months back by default")
+    ar.add_argument("--no-listings", dest="listings", action="store_false",
+                    help="leave out the postcodes of listings without a floor area")
     hp = sub.add_parser("hpi", help="load the UK House Price Index for the sales' local authorities")
     hp.add_argument("--month", type=lambda v: date.fromisoformat(f"{v}-01"), metavar="YYYY-MM",
                     help="this month's full file; the latest by default")
@@ -816,6 +869,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="value at the house's own certificate's area (what a true area is worth)")
     bt.add_argument("--no-typical-area", dest="typical_area", action="store_false",
                     help="leave a house with no area unvalued, not valued at the usual one for houses like it")
+    bt.add_argument("--no-certificate-area", dest="certificate_area", action="store_false",
+                    help="the usual area from listings near it only, not from its postcode's certificates")
     bt.add_argument("--area-cap", type=float, default=AREA_CAP, metavar="1.3",
                     help=f"value a listed area over this × the usual one for houses like it at the cap "
                          f"(default {AREA_CAP:g})")
@@ -849,7 +904,8 @@ async def run(args) -> int:
         if args.command == "coordinates":
             return await coordinates(repo)
         if args.command == "areas":
-            return await areas(repo, EpcRepository(pool), args.district, args.limit, args.file, args.since)
+            return await areas(repo, EpcRepository(pool), args.district, args.limit, args.file, args.since,
+                               args.listings)
         if args.command == "hpi":
             return await hpi(repo, args.file, args.month)
         if args.command == "show":
@@ -857,7 +913,7 @@ async def run(args) -> int:
         if args.command == "backtest":
             return await backtest(pool, args.area_factor, args.worst, args.limit, args.own_epc, args.typical_area,
                                   args.area_cap, args.trend, args.calibrate, args.estate, args.estate_km,
-                                  args.estate_k)
+                                  args.estate_k, args.certificate_area)
         if args.command == "type":
             if not args.file and not args.listing_id:
                 raise UsageError("Name a listing and its type, or --file")

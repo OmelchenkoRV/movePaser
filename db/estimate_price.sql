@@ -45,11 +45,13 @@
 -- p_area_m2 values the house at an area given in the certificates'
 -- measure instead of its own (its own EPC's, say; area_from given), as is.
 -- A house whose listings give no area is valued at the usual area of
--- houses like it for sale near it (typical_area; area_from typical), its
--- range from that area's quartiles: the backtest found these no further
--- from the prices houses sold for than listed areas (manage_sold_prices.py
--- backtest, December 2026). p_typical_area => false leaves such a house
--- unvalued, as before. The usual area (typical_m2) is returned for any
+-- houses like it (typical_area): by the certificates of its own postcode
+-- (certificate_area; area_from certificates), else of houses for sale near
+-- it (area_from typical), its range from that area's quartiles: the
+-- backtest found these no further from the prices houses sold for than
+-- listed areas (manage_sold_prices.py backtest, December 2026).
+-- p_certificate_area => false takes the listings' only, p_typical_area =>
+-- false leaves such a house unvalued, as before. The usual area (typical_m2) is returned for any
 -- house, to show a listed area far from it. A listed area above
 -- p_area_cap (1.2) times the usual one is valued at the cap (area_from
 -- capped): the backtest found such areas 20% too high, and 13% capped,
@@ -127,6 +129,9 @@ DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision,
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
                                        numeric, boolean, numeric, boolean, numeric, boolean, double precision,
                                        numeric, numeric, numeric);
+DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
+                                       numeric, boolean, numeric, boolean, numeric, boolean, double precision,
+                                       numeric, numeric, numeric, boolean);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
                                    numeric);
@@ -135,6 +140,8 @@ DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, int
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
                                    numeric, numeric, boolean);
 DROP FUNCTION IF EXISTS typical_area(text, boolean, text, integer);
+DROP FUNCTION IF EXISTS typical_area(text, boolean, text, integer, boolean);
+DROP FUNCTION IF EXISTS certificate_area(text, text, integer);
 DROP FUNCTION IF EXISTS land_registry_type(text);
 DROP FUNCTION IF EXISTS street_key(text);
 DROP FUNCTION IF EXISTS listing_sale_type(text, text);
@@ -325,31 +332,102 @@ FROM (SELECT coalesce(regexp_split_to_array(nullif(trim(regexp_replace(
 $$;
 
 
--- The usual area of a house like the listing's: the median of the areas
--- the plans (or, without plans, the agents) give the other houses for sale
--- near it with as many bedrooms and of its Land Registry type
--- (listing_sale_type; theirs by land_registry_type), each house once by
--- the listing properties_summary shows for it (v_dwelling_latest, read
+-- The usual area of a house like the listing's by the Energy Performance
+-- Certificates of its own postcode (FR-12.10): the median floor area of
+-- the latest certificate of each address there of its Land Registry type
+-- (listing_sale_type; the certificate's by its built form and property
+-- type, epc_certificates.kind, Alembic 059) and, where both are known, of
+-- as many habitable rooms as its bedrooms and one or two more; those on
+-- its own street when at least p_min are (scope street), else the
+-- postcode's (scope postcode); m2_low and m2_high their quartiles. An
+-- estate is built to a few sizes, often unlike the streets around it, so
+-- its own certificates size a house better than listings 1 to 3 km away.
+-- The areas are the certificates' measure. No row for a house with no
+-- full postcode, of no type or a flat, or with fewer than p_min like it:
+-- manage_sold_prices.py areas reads the postcodes of listings without an
+-- area for them.
+CREATE FUNCTION certificate_area(
+    p_listing_id text,
+    p_type       text    DEFAULT NULL,   -- D, S or T; NULL: listing_sale_type
+    p_min        integer DEFAULT 3
+) RETURNS TABLE (
+    m2           numeric,
+    m2_low       numeric,
+    m2_high      numeric,
+    certificates integer,
+    scope        text
+) LANGUAGE sql STABLE AS $$
+WITH me AS (
+    SELECT upper(trim(d.postcode)) AS postcode, street_key(d.street) AS street,
+           NULLIF(regexp_replace(v.bedrooms::text, '[^0-9]', '', 'g'), '')::int AS beds,
+           (SELECT t.kind FROM listing_sale_type(p_listing_id, p_type) t) AS kind
+    FROM listings l
+    JOIN dwellings d ON d.id = l.dwelling_id
+    LEFT JOIN v_listing_latest v ON v.listing_id = l.listing_id
+    WHERE l.listing_id = p_listing_id
+), latest AS (                  -- each address once, by its latest certificate
+    SELECT DISTINCT ON (coalesce(c.uprn, lower(concat_ws(',', c.address1, c.address2, c.address3, c.address4))))
+           c.floor_m2, c.kind, c.habitable_rooms,
+           ' ' || concat_ws(' | ', street_key(c.address1), street_key(c.address2), street_key(c.address3),
+                            street_key(c.address4)) || ' ' AS words
+    FROM me
+    JOIN epc_certificates c ON c.postcode = me.postcode
+    ORDER BY coalesce(c.uprn, lower(concat_ws(',', c.address1, c.address2, c.address3, c.address4))),
+             c.lodged_on DESC NULLS LAST
+), alike AS (
+    SELECT l.floor_m2, strpos(l.words, ' ' || me.street || ' ') > 0 AS on_street
+    FROM latest l
+    CROSS JOIN me
+    WHERE me.kind IN ('D', 'S', 'T') AND l.kind = me.kind AND l.floor_m2 > 0
+      AND (l.habitable_rooms IS NULL OR me.beds IS NULL OR l.habitable_rooms BETWEEN me.beds + 1 AND me.beds + 2)
+), tried AS (
+    SELECT sc.scope, sc.o, count(a.floor_m2)::int AS n,
+           percentile_cont(0.25) WITHIN GROUP (ORDER BY a.floor_m2) AS q1,
+           percentile_cont(0.50) WITHIN GROUP (ORDER BY a.floor_m2) AS q2,
+           percentile_cont(0.75) WITHIN GROUP (ORDER BY a.floor_m2) AS q3
+    FROM (VALUES ('street', 1), ('postcode', 2)) sc (scope, o)
+    LEFT JOIN alike a ON sc.scope = 'postcode' OR a.on_street
+    GROUP BY sc.scope, sc.o
+)
+SELECT round(q2::numeric, 1), round(q1::numeric, 1), round(q3::numeric, 1), n, scope
+FROM tried
+WHERE n >= p_min
+ORDER BY o
+LIMIT 1;
+$$;
+
+
+-- The usual area of a house like the listing's: certificate_area's, from
+-- its own postcode's certificates (source street or postcode, in the
+-- certificates' measure) unless p_certificates is false; else the median
+-- of the areas the plans (or, without plans, the agents) give the other
+-- houses for sale near it with as many bedrooms and of its Land Registry
+-- type (listing_sale_type; theirs by land_registry_type), each house once
+-- by the listing properties_summary shows for it (v_dwelling_latest, read
 -- directly: through properties_summary's place lookups and ordering the
 -- planner scanned every snapshot against every house, about 2 s a call),
--- within 1 km, else 2 km, else 3 km, wherever at
--- least p_min are found; m2_low and m2_high their quartiles. No row for a
--- house of no type or no bedrooms, or with fewer than p_min like it.
+-- within 1 km, else 2 km, else 3 km, wherever at least p_min are found
+-- (source listings); m2_low and m2_high their quartiles, houses how many.
+-- No row for a house of no type or no bedrooms, or with too few like it.
 -- estimate_price values a house whose listings give no area at it, and
 -- caps a listed area far above it (p_area_cap).
 CREATE FUNCTION typical_area(
     p_listing_id text,
     p_living     boolean DEFAULT true,   -- living areas (true) or total areas (false)
     p_type       text    DEFAULT NULL,   -- D, S, T or F; NULL: listing_sale_type
-    p_min        integer DEFAULT 5
+    p_min        integer DEFAULT 5,
+    p_certificates boolean DEFAULT true  -- the postcode's certificates first
 ) RETURNS TABLE (
     m2        numeric,
     m2_low    numeric,
     m2_high   numeric,
-    listings  integer,
-    radius_km double precision
+    houses    integer,
+    radius_km double precision,
+    source    text                       -- street, postcode (certificate_area's scope) or listings
 ) LANGUAGE sql STABLE AS $$
-WITH me AS (
+WITH certificates AS (
+    SELECT ca.* FROM certificate_area(p_listing_id, p_type) ca WHERE p_certificates
+), me AS (
     SELECT s.latitude, s.longitude, s.dwelling_id, s.offer_type,
            NULLIF(regexp_replace(s.bedrooms::text, '[^0-9]', '', 'g'), '')::int AS beds,
            (SELECT t.kind FROM listing_sale_type(p_listing_id, p_type) t) AS kind
@@ -387,10 +465,16 @@ WITH me AS (
     LEFT JOIN near n ON n.km <= st.km
     GROUP BY st.km
 )
-SELECT round(q2::numeric, 1), round(q1::numeric, 1), round(q3::numeric, 1), n, km
-FROM tried
-WHERE n >= p_min
-ORDER BY km
+SELECT m2, m2_low, m2_high, houses, radius_km, source FROM (
+    SELECT c.m2, c.m2_low, c.m2_high, c.certificates AS houses, NULL::float8 AS radius_km, c.scope AS source,
+           0::float8 AS o
+    FROM certificates c
+    UNION ALL
+    SELECT round(q2::numeric, 1), round(q1::numeric, 1), round(q3::numeric, 1), n, km, 'listings', km
+    FROM tried
+    WHERE n >= p_min
+) found
+ORDER BY o
 LIMIT 1;
 $$;
 
@@ -610,7 +694,8 @@ CREATE FUNCTION estimate_price(
     p_estate_km  double precision DEFAULT 0.3,   -- next to it: within this, or on its street or in its postcode
     p_estate_k   numeric          DEFAULT 3,     -- that many sales next to it move the estimate half way
     p_works      numeric          DEFAULT NULL,  -- the works' whole amount, instead of the dictionary's
-    p_works_per_m2 numeric        DEFAULT NULL   -- or their cost per m² of the area valued
+    p_works_per_m2 numeric        DEFAULT NULL,  -- or their cost per m² of the area valued
+    p_certificate_area boolean    DEFAULT true   -- typical_area from the postcode's certificates first
 ) RETURNS TABLE (
     listing_id          text,
     asking_price        bigint,
@@ -624,7 +709,8 @@ CREATE FUNCTION estimate_price(
     asking_comps        integer,   -- the listings for sale found, likewise; NULL: not searched, sales sufficed
     median_price_per_m2 numeric,   -- weighted by sold_comps' weight on basis sold
     area_m2             numeric,   -- the area valued (× p_area_factor on basis sold, but a given one)
-    area_from           text,      -- plan; agent: the agent's size, the plans settling none; given; typical; capped
+    area_from           text,      -- plan; agent: the agent's size, the plans settling none; given; capped;
+                                   -- certificates or typical: typical_area's, from certificates or listings
     total_m2            numeric,   -- the size its plans give it, or NULL
     living_m2           numeric,   -- the living area its plans give it, or NULL
     sale_type           text,      -- the Land Registry type of the sales searched; NULL: none searched
@@ -632,6 +718,7 @@ CREATE FUNCTION estimate_price(
     radius_km           double precision,  -- the search that gave the basis's comparables
     size_tol            double precision,
     typical_m2          numeric,   -- typical_area's; NULL: p_typical_area false, or too few houses like it
+    typical_from        text,      -- typical_area's source: street, postcode (certificates) or listings
     calibration         numeric,   -- the factor the estimate and its range were multiplied by; 1 on basis asking
     local_comps         integer,   -- with p_estate: the comparables next to the house
     estate_factor       numeric,   -- with p_estate: what they moved the estimate by; 1 otherwise
@@ -665,18 +752,25 @@ WITH listed AS (
     LEFT JOIN v_plan_sizes ps ON ps.listing_id = s.listing_id
     WHERE s.listing_id = p_listing_id
 ), typical AS (
-    SELECT ta.* FROM typical_area(p_listing_id, p_living, p_type) ta WHERE p_typical_area
+    SELECT ta.m2 / f.f AS m2, ta.m2_low / f.f AS m2_low, ta.m2_high / f.f AS m2_high, ta.source
+    FROM typical_area(p_listing_id, p_living, p_type, p_certificates => p_certificate_area) ta
+    CROSS JOIN LATERAL (        -- certificates in plans' measure, as p_area_factor converts back
+        SELECT CASE WHEN ta.source = 'listings' THEN 1 ELSE coalesce(NULLIF(p_area_factor, 0), 1) END AS f
+    ) f
+    WHERE p_typical_area
 ), capped AS (                  -- a listed area, at most p_area_cap × the usual one
-    SELECT l.*, ty.m2 AS typical_m2, ty.m2_low AS typical_low, ty.m2_high AS typical_high,
+    SELECT l.*, round(ty.m2, 1) AS typical_m2, ty.m2_low AS typical_low, ty.m2_high AS typical_high,
+           ty.source AS typical_from,
            CASE WHEN l.m2 > p_area_cap * ty.m2 THEN round(p_area_cap * ty.m2, 1) END AS cap_m2
     FROM listed l
     LEFT JOIN typical ty ON true
 ), me AS (                      -- the area valued: in plans' measure, and as the sales are searched
-    SELECT c.price, c.total_m2, c.living_m2, c.kind, c.kind_from, c.typical_m2,
+    SELECT c.price, c.total_m2, c.living_m2, c.kind, c.kind_from, c.typical_m2, c.typical_from,
            CASE WHEN p_area_m2 IS NOT NULL THEN 'given'
                 WHEN c.cap_m2 IS NOT NULL THEN 'capped'
                 WHEN c.m2 IS NOT NULL THEN c.area_from
-                WHEN c.typical_m2 IS NOT NULL THEN 'typical' END AS area_from,
+                WHEN c.typical_from = 'listings' THEN 'typical'
+                WHEN c.typical_m2 IS NOT NULL THEN 'certificates' END AS area_from,
            coalesce(p_area_m2, c.cap_m2, c.m2, c.typical_m2) AS m2,
            coalesce(p_area_m2, c.cap_m2, c.m2, c.typical_low) AS m2_low,
            coalesce(p_area_m2, c.cap_m2, c.m2, c.typical_high) AS m2_high,
@@ -766,6 +860,7 @@ WITH listed AS (
                        AND (s.value #>> '{}')::numeric > 0.8 AND (s.value #>> '{}')::numeric <= 1.2), 1) AS shift
 ), ok AS (
     SELECT me.price, me.total_m2, me.living_m2, me.area_from, me.kind, me.kind_from, me.typical_m2,
+           me.typical_from,
            me.m2 * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2,
            me.m2_low * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2_low,
            me.m2_high * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2_high,
@@ -807,6 +902,7 @@ SELECT p_listing_id,
        ok.km,
        ok.tol,
        ok.typical_m2,
+       ok.typical_from,
        ok.calibrated,
        ok.local_n,
        round(ok.estate_f, 3),
@@ -1000,7 +1096,7 @@ CREATE FUNCTION offer_price(
     comps           integer,    -- the estimate's comparables, and the search that found them
     radius_km       double precision,
     size_tol        double precision,
-    area_from       text,       -- as estimate_price's: plan, agent, typical or capped
+    area_from       text,       -- as estimate_price's: plan, agent, certificates, typical or capped
     layout_discount numeric,    -- off the value, for a layout its descriptions name (FR-12.15)
     construction_discount numeric,  -- off the value, for a non-standard construction they name
     use_discount    numeric     -- off the value, for a house converted to flats or an HMO
