@@ -212,6 +212,18 @@ async def graphs_to_read(conn: asyncpg.Connection, everything: bool = False, lim
     return [(r["listing_id"], r["image_key"]) for r in rows]
 
 
+async def graph_costs(conn: asyncpg.Connection) -> Tuple[int, Dict[str, Tuple[int, int]]]:
+    """How many plans have their room graph read, and the tokens their
+    readings took, by model: (plans, {model: (input, output)})."""
+    plans = await conn.fetchval("SELECT count(*) FROM listing_floorplans WHERE room_graph ? 'tokens'")
+    rows = await conn.fetch(
+        """SELECT t.key AS model, sum((t.value ->> 0)::bigint) AS sent, sum((t.value ->> 1)::bigint) AS got
+           FROM listing_floorplans f, jsonb_each(f.room_graph -> 'tokens') t
+           WHERE jsonb_typeof(f.room_graph -> 'tokens') = 'object'
+           GROUP BY t.key""")
+    return plans, {r["model"]: (int(r["sent"] or 0), int(r["got"] or 0)) for r in rows}
+
+
 async def set_graph(conn: asyncpg.Connection, listing_id: str, image_key: str, graph: Optional[Dict[str, Any]]) -> None:
     """Store a plan's room graph (utils/floorplan_graph.py: RoomGraph.as_json)."""
     await conn.execute(

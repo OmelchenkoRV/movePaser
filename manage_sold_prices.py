@@ -12,6 +12,7 @@ Usage:
     python manage_sold_prices.py show LISTING_ID [--radius KM] [--tolerance 0.25] [--type D|S|T|F]
     python manage_sold_prices.py type LISTING_ID D|S|T|F|O|none
     python manage_sold_prices.py type --file FILE
+    python manage_sold_prices.py condition LISTING_ID [LEVEL|none|auto] [--aspect ASPECT] [--note TEXT]
     python manage_sold_prices.py backtest [--area-factor 0.95] [--own-epc] [--no-typical-area] [--no-certificate-area]
                                           [--area-cap 1.3 | --no-area-cap] [--trend]
                                           [--estate [--estate-km 0.3] [--estate-k 3]] [--worst 10] [--calibrate]
@@ -67,6 +68,17 @@ type         set the Land Registry type of a listing's house by hand, for
              a comma and the type, a letter or words ("T (End of
              Terrace)", "Link Detached"); a type that is none of these
              ("removed by agent", "Bungalow", "Park Home") is other.
+condition    a house's condition, layout, construction and use: what its
+             descriptions and plans say (house_condition) and what was set
+             by hand. With a level (touch_up, modernise, refurbish,
+             two_plus_one, non_standard, converted: house_condition_levels)
+             it sets that level by hand on the listing's house, overriding
+             what its descriptions and plans say for the level's aspect
+             (house_condition_set, Alembic 062); none --aspect says the
+             house has none of that aspect (a 2+1 read wrong), and auto
+             --aspect leaves it to the descriptions and plans again.
+             --note says why ("seen on the viewing"). Set on the house, a
+             relisting keeps it.
 backtest     how far the valuation is from what houses really sold for
              (Alembic 054): each house whose listing went sale agreed is
              linked to its own Land Registry sale (same street and type,
@@ -613,6 +625,52 @@ async def show(db, listing_id: str, radius: Optional[float] = None, tolerance: O
     return 0
 
 
+async def house_condition_cmd(db, listing_id: str, level: Optional[str], aspect: Optional[str],
+                              note: Optional[str] = None) -> int:
+    """FR-12.15: show a house's condition, layout, construction and use, or
+    set one by hand. db is a pool or a connection holding
+    db/estimate_price.sql's functions."""
+    from db.repositories.house_condition import (
+        ASPECTS, dwelling_of, forget_condition, levels, set_by_hand, set_condition,
+    )
+    conn = db                   # a pool or a connection: each call on its own
+    dwelling = await dwelling_of(conn, listing_id)
+    if dwelling is None:
+        raise UsageError(f"{listing_id}: no such listing")
+    known = await levels(conn)
+    if level is not None:
+        word = level.strip().lower()
+        if word in ("none", "auto"):
+            if aspect not in ASPECTS:
+                raise UsageError(f"Name the aspect for {word}: --aspect {'|'.join(ASPECTS)}")
+            if word == "auto":
+                forgot = await forget_condition(conn, dwelling, aspect)
+                print(f"{listing_id}: house {dwelling}'s {aspect} is left to its descriptions and plans"
+                      + ("" if forgot else " (it was not set by hand)"))
+            else:
+                await set_condition(conn, dwelling, aspect, None, note)
+                print(f"{listing_id}: house {dwelling} has no {aspect} to take off, set by hand")
+        else:
+            if word not in known:
+                raise UsageError(f"Not a level: {level}. One of {', '.join(sorted(known))}, none or auto")
+            if aspect and aspect != known[word]:
+                raise UsageError(f"{word} is a {known[word]}, not a {aspect}")
+            await set_condition(conn, dwelling, known[word], word, note)
+            print(f"{listing_id}: house {dwelling}'s {known[word]} set by hand to {word}")
+    rows = await conn.fetch("SELECT * FROM house_condition($1)", listing_id)
+    hand = {r["aspect"]: r for r in await set_by_hand(conn, dwelling)}
+    for aspect_name in ASPECTS:
+        row = next((r for r in rows if r["aspect"] == aspect_name), None)
+        if row is not None:
+            print(f"  {aspect_name}: {row['level']} ({row['phrase']})")
+        elif aspect_name in hand:
+            print(f"  {aspect_name}: none, set by hand" + (f" ({hand[aspect_name]['note']})"
+                                                           if hand[aspect_name]["note"] else ""))
+        else:
+            print(f"  {aspect_name}: none found")
+    return 0
+
+
 async def house_type(repo: SoldPriceRepository, listing_id: Optional[str], kind: Optional[str],
                      file: Optional[str] = None) -> int:
     """Set the type of a listing's house by hand, or of each in a list."""
@@ -871,6 +929,12 @@ def build_parser() -> argparse.ArgumentParser:
     ty.add_argument("listing_id", nargs="?")
     ty.add_argument("kind", nargs="?", metavar="D|S|T|F|O|none")
     ty.add_argument("--file", help="lines of a listing ID or URL, a comma and the type")
+    hc = sub.add_parser("condition", help="a house's condition, layout, construction and use; set one by hand")
+    hc.add_argument("listing_id")
+    hc.add_argument("level", nargs="?", metavar="LEVEL|none|auto")
+    hc.add_argument("--aspect", choices=("condition", "layout", "construction", "use"),
+                    help="the aspect none or auto is for")
+    hc.add_argument("--note", help="why, kept with what is set")
     bt = sub.add_parser("backtest", help="the valuation's error against what houses really sold for")
     bt.add_argument("--area-factor", type=float, default=1.0, metavar="0.95",
                     help="value with the house's area × this, as a certificate measures it")
@@ -923,6 +987,8 @@ async def run(args) -> int:
             return await backtest(pool, args.area_factor, args.worst, args.limit, args.own_epc, args.typical_area,
                                   args.area_cap, args.trend, args.calibrate, args.estate, args.estate_km,
                                   args.estate_k, args.certificate_area)
+        if args.command == "condition":
+            return await house_condition_cmd(pool, args.listing_id, args.level, args.aspect, args.note)
         if args.command == "type":
             if not args.file and not args.listing_id:
                 raise UsageError("Name a listing and its type, or --file")

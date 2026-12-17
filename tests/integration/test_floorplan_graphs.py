@@ -79,17 +79,31 @@ async def test_fr723_floorplan_graphs_reads_the_plans_without_a_graph_and_lists_
     async with db.acquire() as conn:
         assert await graphs_to_read(conn) == [(IDS[0], f"floorplans/{IDS[0]}/plan.png"),     # on the market first
                                               (IDS[2], f"floorplans/{IDS[2]}/plan.png")]
+    # A dry run sends nothing: it counts the plans and what they would cost.
+    assert await cli.floorplan_graphs(db, None, False, None, True) == 0
+    assert claude == [] and "2 floorplan(s) to read: about $0.01 at list prices, $0.0030 a plan. Nothing sent" \
+        in capsys.readouterr().out
+    async with db.acquire() as conn:            # a second copy of the terrace's plan: one line for both
+        await record(conn, IDS[0], [StoredPlan(f"floorplans/{IDS[0]}/plan-2.png", "https://media/p2")])
     assert await cli.floorplan_graphs(db, None, False, None, False) == 0
     out = capsys.readouterr().out
-    assert claude == [f"floorplans/{IDS[0]}/plan.png", f"floorplans/{IDS[2]}/plan.png"]
-    assert f"Read 2 floorplan(s), 1 of them read again by {FALLBACK}" in out
+    assert claude == [f"floorplans/{IDS[0]}/plan-2.png", f"floorplans/{IDS[0]}/plan.png",
+                      f"floorplans/{IDS[2]}/plan.png"]
+    assert out.count("Bedroom (rear) through") == 1 and "Bedrooms reached only through another bedroom (1)" in out
+    assert f"Read 3 floorplan(s), 2 of them read again by {FALLBACK}" in out
     assert f"{IDS[0]}: Bedroom (rear) through Bedroom (middle) ({FALLBACK}, high)" in out
-    assert f"{PRIMARY} 3,200 in, 700 out; {FALLBACK} 1,600 in, 500 out; about $0.01 at list prices" in out
+    assert f"{PRIMARY} 4,800 in, 1,100 out; {FALLBACK} 3,200 in, 1,000 out; about $0.02 at list prices" in out
     stored = await db.fetchval("SELECT room_graph FROM listing_floorplans WHERE listing_id = $1", IDS[0])
     assert '"bedroom": "Bedroom (rear)"' in stored and '"first_read"' in stored
 
     assert await cli.floorplan_graphs(db, None, False, None, False) == 0
     assert "Every stored floorplan has its room graph read." in capsys.readouterr().out
+    # The dry run's estimate now goes by what the plans read cost.
+    async with db.acquire() as conn:
+        await record(conn, IDS[2], [StoredPlan(f"floorplans/{IDS[2]}/plan-2.png", "https://media/p3")])
+    await cli.floorplan_graphs(db, None, False, None, True)
+    assert "1 floorplan(s) to read: about $0.01 at list prices, $0.0058 a plan as the 3 read so far cost" \
+        in capsys.readouterr().out
     # A listing's plans are read again on asking.
     await cli.floorplan_graphs(db, [IDS[1]], False, None, True)
     assert claude[-1] == f"floorplans/{IDS[1]}/plan.png" and "Dry run: nothing stored." in capsys.readouterr().out

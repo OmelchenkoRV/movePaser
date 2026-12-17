@@ -103,7 +103,10 @@ floorplan-graphs  read which rooms of each stored floorplan open into
           bedrooms reached only through another bedroom (a "2+1", which
           house_condition then reads as the layout two_plus_one), and
           ends with how many plans each model read and what the run cost
-          at list prices. --dry-run stores nothing.
+          at list prices. --dry-run sends nothing to Claude: it counts the
+          plans to read and what reading them would cost, at what the
+          plans read so far cost each; with --limit or --listing it reads
+          them and stores nothing.
 embed     embed stored photos for tier 2 (FR-7.8), those the embedding
           task has not: the photos stored before it, or any it left out.
           The photos tier 1 hashed, less white-canvas images, of every
@@ -664,26 +667,45 @@ async def floorplan_rooms(pool, everything: bool, limit: Optional[int], dry_run:
 
 # floorplan-graphs: a progress line every this many plans.
 GRAPHS_PROGRESS = 25
+# floorplan-graphs --dry-run: a plan's cost in US dollars before any is read
+# (Haiku, and Sonnet again for about one in ten, December 2026).
+GRAPH_COST = 0.003
+
+
+def _graphs_estimate(left: int, read: int, tokens: Dict[str, tuple]) -> int:
+    """floorplan-graphs --dry-run: the plans to read and what that would
+    cost, at what each plan read so far cost."""
+    from utils.floorplan_graph import PRICES
+    spent = sum(sent * PRICES[model][0] / 1e6 + got * PRICES[model][1] / 1e6
+                for model, (sent, got) in tokens.items() if model in PRICES)
+    each = spent / read if read and spent else GRAPH_COST
+    print(f"{left:,} floorplan(s) to read: about ${left * each:.2f} at list prices, "
+          f"${each:.4f} a plan" + (f" as the {read:,} read so far cost" if read and spent else "")
+          + ". Nothing sent to Claude; without --dry-run it reads them, or --dry-run --limit N reads N "
+            "and stores nothing.")
+    return 0
 
 
 async def floorplan_graphs(pool, listing_ids: Optional[List[str]], everything: bool, limit: Optional[int],
                            dry_run: bool) -> int:
     """FR-7.23: read the room graphs of the stored plans that have none,
     or of these listings' plans, or of every plan."""
-    from db.repositories.floorplans import graphs_to_read, set_graph
+    from db.repositories.floorplans import graph_costs, graphs_to_read, set_graph
     from utils.floorplan_graph import FALLBACK, PRICES, GraphClient, NotNow
+    async with pool.acquire() as conn:
+        todo = await graphs_to_read(conn, everything, limit, listing_ids)
+        if dry_run and limit is None and listing_ids is None:
+            return _graphs_estimate(len(todo), *await graph_costs(conn))
     client = GraphClient.from_env()
     if client is None:
         raise UsageError("ANTHROPIC_API_KEY is not set: create a key in the Claude Console and add it to .env.prod")
-    async with pool.acquire() as conn:
-        todo = await graphs_to_read(conn, everything, limit, listing_ids)
     if not todo:
         print(f"No floorplan is stored for {', '.join(listing_ids)}: manage_photos.py floorplans --listing "
               f"fetches a listing's plans." if listing_ids else "Every stored floorplan has its room graph read.")
         return 0
     minio, bucket = _minio()
     counts, tokens = Counter(), Counter()
-    found: List[str] = []
+    found: Dict[str, None] = {}                   # one line each, in order: a listing's copies of a plan agree
     try:
         for n, (listing_id, key) in enumerate(todo, start=1):
             try:
@@ -706,8 +728,8 @@ async def floorplan_graphs(pool, listing_ids: Optional[List[str]], everything: b
                 tokens[(model, "in")] += sent
                 tokens[(model, "out")] += got
             for w in graph["walk_through"]:
-                found.append(f"  {listing_id}: {w['bedroom']} through {', '.join(w['through'])}"
-                             f" ({graph['model']}, {graph['confidence']})")
+                found[f"  {listing_id}: {w['bedroom']} through {', '.join(w['through'])}"
+                      f" ({graph['model']}, {graph['confidence']})"] = None
             if not dry_run:
                 async with pool.acquire() as conn:
                     await set_graph(conn, listing_id, key, graph)
