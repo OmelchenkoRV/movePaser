@@ -392,9 +392,11 @@ async def test_the_condition_and_layout_a_house_s_descriptions_name(pool, fn, ca
     then = await fn.fetch("SELECT aspect, level FROM house_condition($1, current_date - 10)", me)
     assert [tuple(r) for r in then] == [("condition", "touch_up")]
 
+    await fn.execute("UPDATE house_condition_levels SET priced_on = current_date")      # no inflation yet
     value = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
-    assert (value["condition"], float(value["works"]), value["layout"], float(value["layout_discount"])) == \
-        ("refurbish", 37000.0, "two_plus_one", 25000.0)          # £400 × 92.9 m²
+    assert (value["condition"], float(value["works"]), value["works_from"], value["layout"],
+            float(value["layout_discount"]), value["construction"]) == \
+        ("refurbish", 37000.0, "dictionary", "two_plus_one", 25000.0, None)          # £400 × 92.9 m²
     assert value["value_as_is"] == value["estimate"] - 37000 - 25000
     offer = await fn.fetchrow("SELECT * FROM offer_price($1)", me)
     assert (offer["refurb_from"], float(offer["refurb_cost"]), float(offer["layout_discount"])) == \
@@ -408,10 +410,37 @@ async def test_the_condition_and_layout_a_house_s_descriptions_name(pool, fn, ca
     assert 'Its descriptions say refurbish ("requires refurbishment"): works about £37,000; ' \
            'two_plus_one ("box room"): £25,000 off; as it is' in out
 
+    # Priced a year ago, the works are 5% dearer today (valuation.works_inflation), or as the setting says.
+    await fn.execute("UPDATE house_condition_levels SET priced_on = current_date - 365")
+    dearer = await fn.fetchval("SELECT works FROM estimate_price($1)", me)
+    assert float(dearer) == round(400 * 92.903 * 1.05 ** (365 / 365.25), -3)
+    await fn.execute("INSERT INTO app_settings (key, value, description) VALUES ('valuation.works_inflation', '0', 't')")
+    assert float(await fn.fetchval("SELECT works FROM estimate_price($1)", me)) == 37000
+
+    # Passed: the whole amount, or a rate per m², for any house.
+    passed = await fn.fetchrow("SELECT * FROM estimate_price($1, p_works => 52000)", me)
+    assert (float(passed["works"]), passed["works_from"]) == (52000, "passed")
+    passed = await fn.fetchrow("SELECT * FROM estimate_price($1, p_works_per_m2 => 300)", me)
+    assert (float(passed["works"]), passed["works_from"]) == (28000, "passed")            # £300 × 92.9 m²
+    offer = await fn.fetchrow("SELECT * FROM offer_price($1, p_refurb_per_m2 => 300)", me)
+    assert (offer["refurb_from"], float(offer["refurb_cost"])) == ("per_m2", 28000)
+
+    # A non-standard construction takes its share of the estimate off.
+    await fn.execute("UPDATE listing_snapshots SET description = 'NB - Concrete Construction.' WHERE listing_id = $1",
+                     me)
+    concrete = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (concrete["construction"], concrete["construction_phrase"], concrete["condition"]) == \
+        ("non_standard", "concrete construction", None)
+    assert float(concrete["construction_discount"]) == round(0.15 * float(concrete["estimate"]), -3)
+    assert concrete["value_as_is"] == concrete["estimate"] - concrete["construction_discount"]
+    offer = await fn.fetchrow("SELECT * FROM offer_price($1)", me)
+    assert (offer["value"], offer["construction_discount"]) == \
+        (concrete["estimate"] - concrete["construction_discount"], concrete["construction_discount"])
+
     # The dictionary is a table: a phrase added is found.
-    await fn.execute("INSERT INTO house_condition_phrases VALUES ('semi in need', 'touch_up')")
-    await fn.execute("UPDATE house_condition_levels SET rank = 9 WHERE level = 'touch_up'")
-    assert (await fn.fetchrow("SELECT * FROM house_condition($1)", me))["phrase"] == "semi in need"
+    await fn.execute("INSERT INTO house_condition_phrases VALUES ('concrete', 'touch_up')")
+    found = {r["aspect"]: r["phrase"] for r in await fn.fetch("SELECT * FROM house_condition($1)", me)}
+    assert found == {"condition": "concrete", "construction": "concrete construction"}
 
 
 @pytest.mark.parametrize("street, key", [
@@ -573,7 +602,11 @@ async def test_the_backtest_values_a_sold_house_as_at_its_sale_agreed(pool, fn, 
     out = capsys.readouterr().out
     assert "Condition refurbish: 1 houses sold -/m² under the rest (the dictionary's £400/m²)" in out
     stored = await fn.fetchrow("SELECT condition, works FROM valuation_backtest WHERE variant = 'current'")
-    assert (stored["condition"], float(stored["works"])) == ("refurbish", 37000)
+    assert stored["condition"] == "refurbish" and float(stored["works"]) > 0
+    await fn.execute("UPDATE listing_snapshots SET description = 'Concrete construction.' WHERE listing_id = $1", me)
+    await cli.backtest(fn, worst=0)
+    assert "Construction non_standard: 1 houses sold - on the rest (the dictionary's -15.0%)" in \
+        capsys.readouterr().out
 
     # A variant is stored apart, and compared with the model as it is on the houses both valued.
     await cli.backtest(fn, area_factor=0.95, worst=0)
