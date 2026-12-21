@@ -13,7 +13,9 @@ Usage:
     python manage_sold_prices.py type LISTING_ID D|S|T|F|O|none
     python manage_sold_prices.py type --file FILE
     python manage_sold_prices.py condition LISTING_ID [LEVEL|none|auto] [--aspect ASPECT] [--note TEXT]
-    python manage_sold_prices.py backtest [--area-factor 0.95] [--own-epc] [--no-typical-area] [--no-certificate-area]
+    python manage_sold_prices.py certificate LISTING_ID [NUMBER|none|auto]
+    python manage_sold_prices.py backtest [--area-factor 0.95] [--own-epc] [--no-own-certificate] [--no-typical-area]
+                                          [--no-certificate-area]
                                           [--area-cap 1.3 | --no-area-cap] [--trend]
                                           [--estate [--estate-km 0.3] [--estate-k 3]] [--street-cap 1.1]
                                           [--worst 10] [--calibrate]
@@ -47,8 +49,12 @@ areas        give the sales that value a house (category A sales of a
              flat) read for its floor area, built form and habitable
              rooms, which size such a house (typical_area); where its own
              postcode holds fewer than three like it, the other postcodes
-             of its sector its street's sales are in too. --no-listings
-             skips them.
+             of its sector its street's sales are in too. Then each house
+             of a listing with a house number or a UPRN and a full
+             postcode is matched to its own certificate (FR-12.17): of its
+             postcode's (searched when not in the last 90 days), the
+             latest of its address with a floor area, which estimate_price
+             values it at. --no-listings skips both.
              Stopped, it goes on where it stopped.
 hpi          the UK House Price Index for the sales' local authorities,
              from the latest monthly full file (about 35 MB, read as it
@@ -69,6 +75,12 @@ type         set the Land Registry type of a listing's house by hand, for
              a comma and the type, a letter or words ("T (End of
              Terrace)", "Link Detached"); a type that is none of these
              ("removed by agent", "Bungalow", "Park Home") is other.
+certificate  a house's own Energy Performance Certificate (FR-12.17), which
+             estimate_price values it at: with a certificate number, set
+             by hand (its postcode searched in the register when the
+             certificate is not stored, and read in full for its floor
+             area); none, it has none; auto, matched by its address at
+             the next areas run.
 condition    a house's condition, layout, construction and use: what its
              descriptions and plans say (house_condition) and what was set
              by hand. With a level (touch_up, modernise, refurbish,
@@ -90,9 +102,10 @@ backtest     how far the valuation is from what houses really sold for
              the share within 10% and 20%, the asking prices' own error,
              and the sold houses' certificate area over the floorplan
              area valued; --area-factor values with the area converted,
-             --own-epc at the house's own certificate's area (what a true
-             area is worth: live, a listing names no house to find its
-             certificate by), --no-typical-area leaving a house with no
+             --own-epc at the certificate area of the sale it is linked to
+             (what a true area is worth), --no-own-certificate at its
+             plan's or agent's area though its own certificate is known
+             (FR-12.17), --no-typical-area leaving a house with no
              area unvalued, as before the usual area of houses like it
              near it valued it, --no-certificate-area taking that usual
              area from listings near it only, not from its postcode's
@@ -165,7 +178,7 @@ from db.repositories.app_settings import AppSettingsRepository, load_app_setting
 from db.repositories.backtest import (
     AREA_CAP, CALIBRATION_MIN_HOUSES, ESTATE_K, ESTATE_KM, LARGE, STREET_MIN, BacktestRepository,
 )
-from db.repositories.epc import EpcRepository, NotNow
+from db.repositories.epc import FULL_POSTCODE, EpcRepository, NotNow
 from db.repositories.sold_prices import Applied, SoldPriceRepository
 from manage_watchlist import UsageError
 from utils.epc import Details, certificates_from_file
@@ -400,6 +413,20 @@ async def _listing_forms(epc: EpcRepository, client, limit: Optional[int], failu
     return looked, read
 
 
+async def _house_certificates(epc: EpcRepository, client, limit: Optional[int],
+                              failures: _Failures) -> Tuple[int, int, int]:
+    """Give each house of a listing with a house number or a UPRN and a full
+    postcode its own certificate (FR-12.17), its postcode searched when not
+    in the last SEARCH_DAYS. Returns (houses, houses with one, certificates
+    read)."""
+    houses = await epc.houses_to_match(limit)
+    for postcode in sorted({h["postcode"] for h in houses}):
+        if not await epc.searched_within(postcode, SEARCH_DAYS):
+            await _fetch(epc, client, [postcode], failures)
+    own, read = await epc.match_houses(houses, _area_reader(client, failures, "the houses' own area"))
+    return len(houses), own, read
+
+
 async def areas(repo: SoldPriceRepository, epc: EpcRepository, named: Optional[List[str]],
                 limit: Optional[int], files: Optional[List[str]], since: Optional[date] = None,
                 listings: bool = True) -> int:
@@ -417,6 +444,11 @@ async def areas(repo: SoldPriceRepository, epc: EpcRepository, named: Optional[L
             stored += await epc.store(batch)
             print(f"{path.rsplit('/', 1)[-1]}: {stored:,} certificates kept")
         looked_at, matched, _ = await epc.match(since)
+        if listings:
+            houses = await epc.houses_to_match(limit)
+            own, _ = await epc.match_houses(houses)
+            print(f"Houses with a house number and a full postcode: {len(houses):,}, {own:,} with their own "
+                  f"certificate")
     else:
         districts = await _districts(repo, named)
         postcodes = await epc.postcodes_to_fetch(districts, since, limit)
@@ -430,6 +462,9 @@ async def areas(repo: SoldPriceRepository, epc: EpcRepository, named: Optional[L
                 postcodes, forms = await _listing_forms(epc, client, limit, failures)
                 print(f"Listings without an area: {postcodes:,} postcodes, {forms:,} certificates read for "
                       f"their form")
+                houses, own, read = await _house_certificates(epc, client, limit, failures)
+                print(f"Houses with a house number and a full postcode: {houses:,}, {own:,} with their own "
+                      f"certificate ({read:,} read for it)")
         if failures.total:
             print(f"  {failures.total:,} requests failed (the next run tries them again)")
     share = f" ({100 * matched / looked_at:.0f}%)" if looked_at else ""
@@ -551,7 +586,8 @@ def _pounds(value) -> str:
 
 
 # show: where the area valued came from, where the word alone is unclear.
-_AREA_FROM = {"typical": "the usual area of houses like it, none listed",
+_AREA_FROM = {"own certificate": "its own certificate",
+              "typical": "the usual area of houses like it, none listed",
               "certificates": "the usual area of houses like it by its postcode's certificates, none listed",
               "capped": "capped: the listed area is far above the usual one"}
 
@@ -594,6 +630,8 @@ def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence
         named += [f"{estimate['house_use']} (\"{estimate['use_phrase']}\"): "
                   f"{_pounds(estimate['use_discount'])} off"] if estimate.get("house_use") else []
         head += f"\n  Its descriptions say {'; '.join(named)}; as it is {_pounds(estimate['value_as_is'])}"
+    if estimate.get("certificate_m2") is not None and estimate.get("area_from") != "own certificate":
+        head += f"\n  Its own certificate gives {float(estimate['certificate_m2']):.1f} m²"
     if estimate.get("street_sales"):
         high, est = estimate["street_high"], estimate["estimate"]
         head += (f"\n  On its street: {estimate['street_sales']} sold in 5 years, median "
@@ -623,8 +661,8 @@ async def show(db, listing_id: str, radius: Optional[float] = None, tolerance: O
         estimate = await db.fetchrow("SELECT * FROM estimate_price($1, $2, $3, $4, $5, $6, p_area_m2 => $7::numeric)",
                                      *args, area_m2)
         # An area given, or one the listing does not give (the usual one) or caps, is the one searched by.
-        area = estimate["area_m2"] if estimate and estimate["area_from"] in ("given", "typical", "certificates",
-                                                                              "capped") else None
+        area = estimate["area_m2"] if estimate and estimate["area_from"] in (
+            "given", "own certificate", "typical", "certificates", "capped") else None
         comps = await db.fetch("SELECT * FROM sold_comps($1, $2, $3, $4, $5, $6, p_area_m2 => $7::numeric)",
                                *args, area)
     except asyncpg.UndefinedFunctionError:
@@ -722,6 +760,62 @@ async def house_type(repo: SoldPriceRepository, listing_id: Optional[str], kind:
     return 0
 
 
+def _certificate_line(found: Dict) -> str:
+    return (f"certificate {found['certificate_id']}, {float(found['floor_m2']):.1f} m², lodged "
+            f"{found['lodged_on']:%d %b %Y}" if found.get("floor_m2") is not None and found.get("lodged_on")
+            else f"certificate {found['certificate_id']}")
+
+
+async def house_certificate_cmd(epc: EpcRepository, listing_id: str, value: Optional[str]) -> int:
+    """A listing's house's own certificate (FR-12.17); set by hand with a
+    number, none, or auto to leave it to the next areas run."""
+    house = await epc.house_certificate(listing_id)
+    if house is None:
+        raise UsageError(f"No listing {listing_id} is stored")
+    if value is None:
+        how = "set by hand" if house["epc_by_hand"] else "matched by its address"
+        print(f"{listing_id}: house {house['dwelling_id']}: "
+              + (f"{_certificate_line(house)} ({how}), {house['address']}" if house["certificate_id"]
+                 else "no certificate of its own, set by hand" if house["epc_by_hand"]
+                 else "no certificate of its own found; areas matches one by its house number and postcode"))
+        return 0
+    word = value.strip().lower()
+    if word in ("none", "auto"):
+        await epc.set_house_certificate(house["dwelling_id"], None, word == "none")
+        print(f"{listing_id}: house {house['dwelling_id']} "
+              + ("has no certificate of its own" if word == "none"
+                 else "is matched to its certificate by its address at the next areas run"))
+        return 0
+    number = value.strip()
+    found = await epc.certificate(number)
+    if found is None or (found["floor_m2"] is None and not found["read"]):
+        postcode = house["postcode"] if found is None else found["postcode"]
+        if not postcode or not re.match(FULL_POSTCODE, postcode):
+            raise UsageError(f"Certificate {number} is not stored, and house {house['dwelling_id']} has no full "
+                             f"postcode to search the register by")
+        failures = _Failures()
+        async with epc_client() as client:
+            if found is None:
+                await _fetch(epc, client, [postcode], failures)
+                found = await epc.certificate(number)
+                if found is None:
+                    raise UsageError(f"Certificate {number} is not among the certificates of {postcode}")
+            if found["floor_m2"] is None and not found["read"]:
+                try:
+                    async with epc.pool.acquire() as conn:
+                        await epc.read_area(conn, number, _area_reader(client, failures))
+                except NotNow:
+                    raise UsageError(f"Certificate {number} could not be read: try again")
+                found = await epc.certificate(number)
+    if found["floor_m2"] is None:
+        raise UsageError(f"Certificate {number} gives no floor area")
+    await epc.set_house_certificate(house["dwelling_id"], number, True)
+    print(f"{listing_id}: house {house['dwelling_id']} is valued at its {_certificate_line(found)}, "
+          f"{found['address']}"
+          + (f" (was {house['certificate_id']})" if house["certificate_id"] not in (None, number) else ""))
+    return 0
+
+
 def _pct(value) -> str:
     return "-" if value is None else f"{100 * float(value):+.1f}%"
 
@@ -729,11 +823,12 @@ def _pct(value) -> str:
 def _variant(area_factor: float, own_epc: bool, typical_area: bool, area_cap: Optional[float],
              trend: bool = False, estate: bool = False, estate_km: float = ESTATE_KM,
              estate_k: float = ESTATE_K, certificate_area: bool = True,
-             street_cap: Optional[float] = None) -> str:
+             street_cap: Optional[float] = None, own_certificate: bool = True) -> str:
     cap = [] if area_cap == AREA_CAP else ["no cap"] if not area_cap else [f"cap {area_cap:g}"]
     near = (["estate" + (f" {estate_km:g} km" if estate_km != ESTATE_KM else "")
              + (f" k {estate_k:g}" if estate_k != ESTATE_K else "")] if estate else [])
     parts = ([f"area {area_factor:g}"] if area_factor != 1 else []) + (["own epc"] if own_epc else []) \
+        + ([] if own_certificate else ["no own certificate"]) \
         + ([] if typical_area else ["no typical area"]) + ([] if certificate_area else ["no certificate area"]) \
         + cap + (["trend"] if trend else []) + near + ([f"street cap {street_cap:g}"] if street_cap else [])
     return ", ".join(parts) or "current"
@@ -769,12 +864,13 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
                    own_epc: bool = False, typical_area: bool = True, area_cap: Optional[float] = AREA_CAP,
                    trend: bool = False, calibrate: bool = False, estate: bool = False,
                    estate_km: float = ESTATE_KM, estate_k: float = ESTATE_K,
-                   certificate_area: bool = True, street_cap: Optional[float] = None) -> int:
+                   certificate_area: bool = True, street_cap: Optional[float] = None,
+                   own_certificate: bool = True) -> int:
     """Value each sold house as at the day its sale was agreed and compare
     the estimate with the price it sold for."""
     repo = BacktestRepository(db)
     variant = _variant(area_factor, own_epc, typical_area, area_cap, trend, estate, estate_km, estate_k,
-                       certificate_area, street_cap)
+                       certificate_area, street_cap, own_certificate)
     if calibrate and variant != "current":
         raise UsageError("--calibrate stores the model as it is: run it without the variant's options")
     try:
@@ -791,7 +887,7 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
     for n, pair in enumerate(pairs, start=1):
         value = await repo.value(pair["listing_id"], pair["agreed_on"], area_factor,
                                  pair["epc_m2"] if own_epc else None, typical_area, area_cap, trend,
-                                 estate, estate_km, estate_k, certificate_area, cap)
+                                 estate, estate_km, estate_k, certificate_area, cap, own_certificate)
         rows.append({**pair, **(value or {})})
         if n % BACKTEST_PROGRESS == 0:
             print(f"  {n:,} of {len(pairs):,} valued")
@@ -961,11 +1057,16 @@ def build_parser() -> argparse.ArgumentParser:
     hc.add_argument("--aspect", choices=("condition", "layout", "construction", "use"),
                     help="the aspect none or auto is for")
     hc.add_argument("--note", help="why, kept with what is set")
+    ce = sub.add_parser("certificate", help="a house's own certificate, which it is valued at; set it by hand")
+    ce.add_argument("listing_id")
+    ce.add_argument("value", nargs="?", metavar="NUMBER|none|auto")
     bt = sub.add_parser("backtest", help="the valuation's error against what houses really sold for")
     bt.add_argument("--area-factor", type=float, default=1.0, metavar="0.95",
                     help="value with the house's area × this, as a certificate measures it")
     bt.add_argument("--own-epc", action="store_true",
                     help="value at the house's own certificate's area (what a true area is worth)")
+    bt.add_argument("--no-own-certificate", dest="own_certificate", action="store_false",
+                    help="value at the plan's or agent's area though the house's own certificate is known")
     bt.add_argument("--no-typical-area", dest="typical_area", action="store_false",
                     help="leave a house with no area unvalued, not valued at the usual one for houses like it")
     bt.add_argument("--no-certificate-area", dest="certificate_area", action="store_false",
@@ -1015,9 +1116,11 @@ async def run(args) -> int:
         if args.command == "backtest":
             return await backtest(pool, args.area_factor, args.worst, args.limit, args.own_epc, args.typical_area,
                                   args.area_cap, args.trend, args.calibrate, args.estate, args.estate_km,
-                                  args.estate_k, args.certificate_area, args.street_cap)
+                                  args.estate_k, args.certificate_area, args.street_cap, args.own_certificate)
         if args.command == "condition":
             return await house_condition_cmd(pool, args.listing_id, args.level, args.aspect, args.note)
+        if args.command == "certificate":
+            return await house_certificate_cmd(EpcRepository(pool), args.listing_id, args.value)
         if args.command == "type":
             if not args.file and not args.listing_id:
                 raise UsageError("Name a listing and its type, or --file")

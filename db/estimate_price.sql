@@ -8,6 +8,7 @@
 --   SELECT * FROM estimate_price('93547062', 2.0, 0.25);                   -- a search of your own
 --   SELECT * FROM estimate_price('93547062', p_living => false);           -- by total area instead
 --   SELECT * FROM estimate_price('93547062', p_street_cap => 1.1);         -- at most 1.1 × its street's highest
+--   SELECT * FROM estimate_price('93547062', p_own_certificate => false);  -- at its plan's area, not its EPC's
 --   SELECT * FROM offer_price('93547062', p_refurb_cost => 27000);          -- the most to offer (below)
 --   SELECT * FROM refurb_estimate('93547062');                             -- the works its viewings found
 --
@@ -16,7 +17,12 @@
 -- total less the garage and porch (Alembic 043), as an EPC or a surveyor
 -- measures; p_living => false takes the total. Where the plans settle no
 -- area, the agent's size counts instead (area_from says which); a house
--- with neither is left out.
+-- with neither is left out. A house whose own certificate is known
+-- (dwellings.epc_certificate_id, FR-12.17) is valued at its floor area
+-- instead (area_from 'own certificate'), in the sales' own measure, so
+-- p_area_factor and p_area_cap leave it as it is; certificate_m2 gives
+-- it, lodged by the day valued, even when another area is valued.
+-- p_own_certificate => false values from the plans as before.
 --
 -- estimate_price values a house from what similar houses near it sold for
 -- (sold_comps, FR-12.4, FR-12.5) when it finds at least p_min_comps, and
@@ -154,6 +160,9 @@ DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision,
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
                                        numeric, boolean, numeric, boolean, numeric, boolean, double precision,
                                        numeric, numeric, numeric, boolean, numeric);
+DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
+                                       numeric, boolean, numeric, boolean, numeric, boolean, double precision,
+                                       numeric, numeric, numeric, boolean, numeric, boolean);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
                                    numeric);
@@ -763,7 +772,8 @@ CREATE FUNCTION estimate_price(
     p_works      numeric          DEFAULT NULL,  -- the works' whole amount, instead of the dictionary's
     p_works_per_m2 numeric        DEFAULT NULL,  -- or their cost per m² of the area valued
     p_certificate_area boolean    DEFAULT true,  -- typical_area from the postcode's certificates first
-    p_street_cap numeric          DEFAULT NULL   -- an estimate from sales at most this × its street's highest sale
+    p_street_cap numeric          DEFAULT NULL,  -- an estimate from sales at most this × its street's highest sale
+    p_own_certificate boolean     DEFAULT true   -- value at its own certificate's area, when known (FR-12.17)
 ) RETURNS TABLE (
     listing_id          text,
     asking_price        bigint,
@@ -777,8 +787,9 @@ CREATE FUNCTION estimate_price(
     asking_comps        integer,   -- the listings for sale found, likewise; NULL: not searched, sales sufficed
     median_price_per_m2 numeric,   -- weighted by sold_comps' weight on basis sold
     area_m2             numeric,   -- the area valued (× p_area_factor on basis sold, but a given one)
-    area_from           text,      -- plan; agent: the agent's size, the plans settling none; given; capped;
-                                   -- certificates or typical: typical_area's, from certificates or listings
+    area_from           text,      -- own certificate; plan; agent: the agent's size, the plans settling none;
+                                   -- given; capped; certificates or typical: typical_area's, from certificates
+                                   -- or listings
     total_m2            numeric,   -- the size its plans give it, or NULL
     living_m2           numeric,   -- the living area its plans give it, or NULL
     sale_type           text,      -- the Land Registry type of the sales searched; NULL: none searched
@@ -808,7 +819,8 @@ CREATE FUNCTION estimate_price(
     street_sales        integer,   -- houses sold on its own street in 5 years (FR-12.16), any type and size
     street_median       numeric,   -- their median price, at today's prices
     street_high         numeric,   -- their highest
-    street_factor       numeric    -- with p_street_cap: what the cap multiplied the estimate by; 1 otherwise
+    street_factor       numeric,   -- with p_street_cap: what the cap multiplied the estimate by; 1 otherwise
+    certificate_m2      numeric    -- its own certificate's floor area, lodged by the day valued (FR-12.17)
 ) LANGUAGE sql STABLE AS $$
 WITH listed AS (
     SELECT s.price,
@@ -836,18 +848,28 @@ WITH listed AS (
            CASE WHEN l.m2 > p_area_cap * ty.m2 THEN round(p_area_cap * ty.m2, 1) END AS cap_m2
     FROM listed l
     LEFT JOIN typical ty ON true
+), own AS (                     -- its own certificate (FR-12.17), lodged by the day valued
+    SELECT ec.floor_m2 AS m2
+    FROM listings li
+    JOIN dwellings d ON d.id = li.dwelling_id
+    JOIN epc_certificates ec ON ec.certificate_id = d.epc_certificate_id
+    WHERE li.listing_id = p_listing_id AND ec.floor_m2 > 0
+      AND (p_as_of IS NULL OR ec.lodged_on <= p_as_of)
 ), me AS (                      -- the area valued: in plans' measure, and as the sales are searched
-    SELECT c.price, c.total_m2, c.living_m2, c.kind, c.kind_from, c.typical_m2, c.typical_from,
+    SELECT c.price, c.total_m2, c.living_m2, c.kind, c.kind_from, c.typical_m2, c.typical_from, o.m2 AS own_m2,
            CASE WHEN p_area_m2 IS NOT NULL THEN 'given'
+                WHEN o.m2 IS NOT NULL AND p_own_certificate THEN 'own certificate'
                 WHEN c.cap_m2 IS NOT NULL THEN 'capped'
                 WHEN c.m2 IS NOT NULL THEN c.area_from
                 WHEN c.typical_from = 'listings' THEN 'typical'
                 WHEN c.typical_m2 IS NOT NULL THEN 'certificates' END AS area_from,
-           coalesce(p_area_m2, c.cap_m2, c.m2, c.typical_m2) AS m2,
-           coalesce(p_area_m2, c.cap_m2, c.m2, c.typical_low) AS m2_low,
-           coalesce(p_area_m2, c.cap_m2, c.m2, c.typical_high) AS m2_high,
-           CASE WHEN p_area_m2 IS NOT NULL THEN 1 ELSE coalesce(p_area_factor, 1) END AS factor
+           coalesce(p_area_m2, CASE WHEN p_own_certificate THEN o.m2 END, c.cap_m2, c.m2, c.typical_m2) AS m2,
+           coalesce(p_area_m2, CASE WHEN p_own_certificate THEN o.m2 END, c.cap_m2, c.m2, c.typical_low) AS m2_low,
+           coalesce(p_area_m2, CASE WHEN p_own_certificate THEN o.m2 END, c.cap_m2, c.m2, c.typical_high) AS m2_high,
+           CASE WHEN p_area_m2 IS NOT NULL OR (o.m2 IS NOT NULL AND p_own_certificate) THEN 1
+                ELSE coalesce(p_area_factor, 1) END AS factor
     FROM capped c
+    LEFT JOIN own o ON true
 ), sold_rows AS (               -- each sale's share of the weight, cheapest per m² first
     SELECT sc.*,
            sum(sc.weight) OVER (ORDER BY sc.price_per_m2, sc.transaction_id) AS cum,
@@ -965,7 +987,7 @@ WITH listed AS (
                        AND (s.value #>> '{}')::numeric > 0.8 AND (s.value #>> '{}')::numeric <= 1.2), 1) AS shift
 ), ok AS (
     SELECT me.price, me.total_m2, me.living_m2, me.area_from, me.kind, me.kind_from, me.typical_m2,
-           me.typical_from,
+           me.typical_from, me.own_m2,
            me.m2 * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2,
            me.m2_low * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2_low,
            me.m2_high * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2_high,
@@ -1043,7 +1065,8 @@ SELECT p_listing_id,
        ok.street_n,
        round(ok.street_median::numeric, -3),
        round(ok.street_high::numeric, -3),
-       round(ok.street_f::numeric, 3)
+       round(ok.street_f::numeric, 3),
+       round(ok.own_m2::numeric, 1)
 FROM fitted ok
 CROSS JOIN sale_fit sf
 CROSS JOIN hc
@@ -1157,9 +1180,10 @@ $$;
 --   SELECT * FROM offer_price('93547062');                          -- the works its viewings found
 --   SELECT * FROM offer_price('93547062', p_refurb_high => true);   -- their high end
 --   SELECT * FROM offer_price('93547062', p_refurb_cost => 27000);
---   SELECT * FROM offer_price('96025164', p_refurb_cost => 52000, p_higher_rates => true);
+--   SELECT * FROM offer_price('93547062', p_refurb_cost => 52000, p_higher_rates => true);
 --   SELECT * FROM offer_price('96271953', p_needs_refurb => false, p_value => 360000);
---   SELECT * FROM offer_price('96501915', p_refurb_per_m2 => 400);   -- the works at £400 a m²
+--   SELECT * FROM offer_price('93547062', p_refurb_per_m2 => 400);   -- the works at £400 a m²
+--   SELECT * FROM offer_price('93547062', p_area_m2 => 90);          -- valued at 90 m²
 -- ---------------------------------------------------------------------------
 
 DROP FUNCTION IF EXISTS offer_price(text, boolean, numeric, numeric, numeric, numeric, boolean, boolean, numeric,
@@ -1173,6 +1197,9 @@ DROP FUNCTION IF EXISTS offer_price(text, boolean, numeric, boolean, numeric, nu
 DROP FUNCTION IF EXISTS offer_price(text, boolean, numeric, boolean, numeric, numeric, numeric, boolean, boolean,
                                     numeric, numeric, numeric, numeric, double precision, double precision, integer,
                                     boolean, text, numeric);
+DROP FUNCTION IF EXISTS offer_price(text, boolean, numeric, boolean, numeric, numeric, numeric, boolean, boolean,
+                                    numeric, numeric, numeric, numeric, double precision, double precision, integer,
+                                    boolean, text, numeric, numeric);
 
 CREATE FUNCTION offer_price(
     p_listing_id       text,
@@ -1193,7 +1220,8 @@ CREATE FUNCTION offer_price(
     p_min_comps        integer          DEFAULT 3,
     p_living           boolean          DEFAULT true,
     p_type             text             DEFAULT NULL,    -- D, S, T or F for the sales (estimate_price)
-    p_refurb_per_m2    numeric          DEFAULT NULL     -- the works per m² of the area valued, e.g. 400
+    p_refurb_per_m2    numeric          DEFAULT NULL,    -- the works per m² of the area valued, e.g. 400
+    p_area_m2          numeric          DEFAULT NULL     -- value at this area (estimate_price's p_area_m2)
 ) RETURNS TABLE (
     listing_id      text,
     asking_price    bigint,
@@ -1221,7 +1249,7 @@ CREATE FUNCTION offer_price(
 ) LANGUAGE sql STABLE AS $$
 WITH e AS (
     SELECT * FROM estimate_price(p_listing_id, p_radius_km, p_size_tol, p_min_comps, p_living, p_type,
-                                 p_works_per_m2 => p_refurb_per_m2)
+                                 p_area_m2 => p_area_m2, p_works_per_m2 => p_refurb_per_m2)
 ), r AS (
     SELECT * FROM refurb_estimate(p_listing_id)
 ), v AS (

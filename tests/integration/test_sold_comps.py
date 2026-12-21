@@ -798,6 +798,17 @@ async def test_the_backtest_values_a_sold_house_as_at_its_sale_agreed(pool, fn, 
     stored = await fn.fetchrow("SELECT * FROM valuation_backtest WHERE variant = 'area 0.95, own epc'")
     assert (float(stored["area_m2"]), stored["area_from"], stored["area_factor"]) == (88.0, "given", 1)
 
+    # Its own certificate, lodged before the sale was agreed, sizes it; --no-own-certificate leaves it to the plan.
+    await _own_certificate(fn, me, m2=86)
+    await cli.backtest(fn, worst=1)
+    out = capsys.readouterr().out
+    assert "own certificate 1 (error" in out and "86.0 m² valued (own certificate)" in out
+    stored = await fn.fetchrow("SELECT * FROM valuation_backtest WHERE variant = 'current'")
+    assert (float(stored["area_m2"]), stored["area_factor"]) == (86.0, 1)
+    await cli.backtest(fn, own_certificate=False, worst=1)
+    out = capsys.readouterr().out
+    assert "Backtest no own certificate:" in out and "valued (plan)" in out
+
     # A second sale that fits leaves the house out: only certain pairs count.
     await _sale(fn, 405000, 90, street="ITEST CIRCUIT ROAD", paon="20", km=0.1, months=1)
     assert me not in {p["listing_id"] for p in await repo.pairs()}
@@ -1065,3 +1076,135 @@ async def test_the_backtest_values_houses_without_an_area_at_the_usual_one(pool,
     await cli.backtest(fn, area_cap=None, worst=1)
     out = capsys.readouterr().out
     assert "Backtest no cap:" in out and "130.1 m² valued (plan)" in out
+
+
+async def _own_certificate(conn, listing_id, number="itest-own-1", m2=88, lodged=date(2025, 6, 1)):
+    """The house's own certificate, read in full, linked as areas links it."""
+    await conn.execute(
+        """INSERT INTO epc_certificates (certificate_id, postcode, address1, floor_m2, lodged_on, details_at)
+           VALUES ($1, 'ZZ9 9AA', '12 Itest Circuit Road', $2, $3, now())""", number, m2, lodged)
+    await conn.execute("""UPDATE dwellings SET epc_certificate_id = $2
+                          WHERE id = (SELECT dwelling_id FROM listings WHERE listing_id = $1)""", listing_id, number)
+
+
+async def test_fr1217_a_house_is_valued_at_its_own_certificate_s_area(pool, fn, capsys):  # noqa: F811
+    me = await _semi(pool, fn)                  # 92.9 m² by its plan
+    plan = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (plan["area_from"], plan["certificate_m2"]) == ("plan", None)
+
+    await _own_certificate(fn, me)
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (found["area_from"], float(found["area_m2"]), float(found["certificate_m2"])) == \
+        ("own certificate", 88.0, 88.0)
+    comps = await fn.fetch("SELECT * FROM sold_comps($1, p_area_m2 => 88)", me)
+    assert float(found["estimate"]) == round(float(_weighted(comps, "0.5")) * 88 * 1, -3)
+    # In the sales' own measure: no factor converts it.
+    assert (await fn.fetchval("SELECT area_m2 FROM estimate_price($1, p_area_factor => 0.95)", me)) == 88
+    # An area given wins; asked, or as at a day before it was lodged, the plan's.
+    assert await fn.fetchval("SELECT area_m2 FROM estimate_price($1, p_area_m2 => 95)", me) == 95
+    off = await fn.fetchrow("SELECT * FROM estimate_price($1, p_own_certificate => false)", me)
+    assert (off["area_from"], off["estimate"], float(off["certificate_m2"])) == ("plan", plan["estimate"], 88.0)
+    past = await fn.fetchrow("SELECT * FROM estimate_price($1, p_as_of => '2025-05-01')", me)
+    assert (past["area_from"], past["certificate_m2"]) == ("plan", None)
+
+    # offer_price values at an area given too.
+    offer = await fn.fetchrow("SELECT * FROM offer_price($1, p_needs_refurb => false, p_area_m2 => 95)", me)
+    assert offer["estimate"] == await fn.fetchval("SELECT estimate FROM estimate_price($1, p_area_m2 => 95)", me)
+    assert offer["estimate"] != found["estimate"]
+
+    await cli.show(fn, me)
+    out = capsys.readouterr().out
+    assert "of 88.0 m² (its own certificate)" in out and "Its own certificate gives" not in out
+    await cli.show(fn, me, area_m2=95)
+    assert "Its own certificate gives 88.0 m²" in capsys.readouterr().out
+
+
+async def test_fr1217_a_merge_keeps_the_certificate_set_by_hand(pool, fn):  # noqa: F811
+    from db.repositories.dwellings import _merge_dwellings
+    older, newer = IDS[:2]
+    for listing in (older, newer):
+        await _scraped(pool, listing, "ITEST-M-ROMANS", building="Itest Circuit Road")
+    await _own_certificate(fn, older, "itest-own-1")
+    await _own_certificate(fn, newer, "itest-own-2")
+    ids = [await fn.fetchval("SELECT dwelling_id FROM listings WHERE listing_id = $1", x) for x in (older, newer)]
+    await fn.execute("UPDATE dwellings SET epc_by_hand = true WHERE id = $1", ids[1])
+    await _merge_dwellings(fn, *ids)
+    kept = await fn.fetchrow("SELECT epc_certificate_id, epc_by_hand FROM dwellings WHERE id = $1", ids[0])
+    assert (kept["epc_certificate_id"], kept["epc_by_hand"]) == ("itest-own-2", True)
+
+
+OWN = {      # a postcode's certificates as a search gives them, and what reading each in full finds
+    "itest-own-old": ("12 Itest Circuit Road", date(2012, 1, 1), 95),
+    "itest-own-new": ("12, Itest Circuit Road", date(2024, 1, 1), 88),     # the same house since: its own
+    "itest-own-flat": ("Flat 1, 12 Itest Circuit Road", date(2025, 1, 1), 40),
+    "itest-own-14": ("14 Itest Circuit Road", date(2025, 1, 1), 90),
+}
+
+
+class _OwnClient:
+    def __init__(self, asked):
+        self.asked = asked
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def certificates(self, postcode):
+        self.asked.append(postcode)
+        return [Certificate(n, postcode, address, None, None, None, None, lodged)
+                for n, (address, lodged, _) in OWN.items()] if postcode == "ZY8 9BA" else []
+
+    async def details(self, certificate_id):
+        self.asked.append(certificate_id)
+        return details_of({"total_floor_area": OWN[certificate_id][2], "built_form": "Semi-Detached",
+                           "property_type": "House"})
+
+
+async def test_fr1217_a_house_with_a_number_is_matched_to_its_own_certificate(pool, capsys, monkeypatch):  # noqa: F811
+    me, unnumbered = IDS[:2]
+    await _scraped(pool, me, "ITEST-M-ROMANS", building="Itest Circuit Road")
+    await _scraped(pool, unnumbered, "ITEST-M-DAVIS", building="Itest Other Road")
+    for listing, paon, postcode in [(me, "12", "ZY8 9BA"), (unnumbered, None, "ZY8 9BB")]:
+        await pool.execute("""UPDATE dwellings SET paon = $2, street = 'Itest Circuit Road', postcode = $3
+                              WHERE id = (SELECT dwelling_id FROM listings WHERE listing_id = $1)""",
+                           listing, paon, postcode)
+    asked = []
+    epc = EpcRepository(pool)
+    try:
+        # Its postcode searched, its latest certificate read in full: not the older one, a flat's or the next door's.
+        assert await cli._house_certificates(epc, _OwnClient(asked), None, cli._Failures()) == (1, 1, 1)
+        assert asked == ["ZY8 9BA", "itest-own-new"]
+        house = await epc.house_certificate(me)
+        assert (house["certificate_id"], float(house["floor_m2"]), house["epc_by_hand"]) == \
+            ("itest-own-new", 88.0, False)
+        assert (await epc.house_certificate(unnumbered))["certificate_id"] is None
+        # Searched and read, nothing is asked again.
+        assert await cli._house_certificates(epc, _OwnClient(asked), None, cli._Failures()) == (1, 1, 0)
+        assert len(asked) == 2
+
+        # Set by hand, a match leaves it alone; none says it has none; auto leaves it to the next match.
+        monkeypatch.setattr(cli, "epc_client", lambda: _OwnClient(asked))
+        assert await cli.house_certificate_cmd(epc, me, "itest-own-old") == 0
+        assert "is valued at its certificate itest-own-old, 95.0 m², lodged 01 Jan 2012, 12 Itest Circuit Road " \
+               "(was itest-own-new)" in capsys.readouterr().out
+        assert asked[-1] == "itest-own-old"     # stored already: read, not searched
+        assert await cli._house_certificates(epc, _OwnClient(asked), None, cli._Failures()) == (0, 0, 0)
+        await cli.house_certificate_cmd(epc, me, None)
+        assert "itest-own-old, 95.0 m², lodged 01 Jan 2012 (set by hand)" in capsys.readouterr().out
+        await cli.house_certificate_cmd(epc, me, "none")
+        assert (await epc.house_certificate(me))["certificate_id"] is None
+        await cli.house_certificate_cmd(epc, me, "auto")
+        assert await cli._house_certificates(epc, _OwnClient(asked), None, cli._Failures()) == (1, 1, 0)
+        assert (await epc.house_certificate(me))["certificate_id"] == "itest-own-new"
+
+        # A number its postcode does not hold, or a listing not stored, is refused.
+        with pytest.raises(cli.UsageError, match="itest-nowhere is not among the certificates of ZY8 9BA"):
+            await cli.house_certificate_cmd(epc, me, "itest-nowhere")
+        with pytest.raises(cli.UsageError, match="No listing 99999999 is stored"):
+            await cli.house_certificate_cmd(epc, "99999999", "itest-own-new")
+    finally:
+        await pool.execute("UPDATE dwellings SET epc_certificate_id = NULL WHERE epc_certificate_id LIKE 'itest-own-%'")
+        await pool.execute("DELETE FROM epc_certificates WHERE certificate_id LIKE 'itest-own-%'")
+        await pool.execute("DELETE FROM epc_postcodes WHERE postcode LIKE 'ZY8 %'")

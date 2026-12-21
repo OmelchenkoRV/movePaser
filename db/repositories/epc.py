@@ -22,6 +22,13 @@ a detached, semi-detached or terraced house (VALUED_TYPES) since a date.
   flat) in a postcode not read for its form yet;
   store_details: what such a read found (Alembic 059). typical_area in
   db/estimate_price.sql sizes such a house from them.
+- houses_to_match and match_houses: give each house of a listing with a
+  house number or a UPRN and a full postcode its own certificate
+  (FR-12.17, Alembic 064): of its postcode's, those of its UPRN, else of
+  its address, the latest lodged with a floor area, read in full once.
+  set_house_certificate sets one by hand, which a match leaves alone;
+  house_certificate gives a listing's house's. estimate_price values the
+  house at its area.
 """
 from collections import defaultdict
 from datetime import date
@@ -60,6 +67,7 @@ class NotNow(Exception):
     """fetch_area could not read a certificate this time: try the next, and
     this one again on another run."""
 MATCH_CHUNK = 2000      # postcodes matched at a time
+FULL_POSTCODE = r"^[A-Z]{1,2}[0-9][A-Z0-9]? [0-9][A-Z]{2}$"
 
 FetchArea = Callable[[str], Awaitable[Union[None, float, Details]]]
 
@@ -114,6 +122,34 @@ SELECT u.postcode, u.street, u.live,
 FROM unsized u
 """
 CERTIFICATES_NEEDED = 3     # certificate_area's p_min
+
+# FR-12.17: the houses of listings but rentals with a house number or a
+# UPRN and a full postcode, whose certificate was not set by hand, the
+# live first.
+_HOUSES_SQL = f"""
+SELECT d.id, d.paon, d.saon, d.street, upper(trim(d.postcode)) AS postcode, nullif(trim(d.uprn), '') AS uprn,
+       d.epc_certificate_id, bool_or(coalesce(upper(st.name) <> 'OFF THE MARKET', true)) AS live
+FROM listings l
+JOIN dwellings d            ON d.id = l.dwelling_id
+JOIN v_listing_latest v     ON v.listing_id = l.listing_id
+LEFT JOIN offer_types ot    ON ot.id = v.offer_type_id
+LEFT JOIN statuses st       ON st.id = v.status_id
+WHERE coalesce(ot.name, '') <> 'For rent' AND NOT d.epc_by_hand
+  AND (nullif(trim(d.paon), '') IS NOT NULL OR nullif(trim(d.uprn), '') IS NOT NULL)
+  AND upper(trim(d.postcode)) ~ '{FULL_POSTCODE}'
+GROUP BY d.id
+ORDER BY 8 DESC, d.id
+LIMIT $1
+"""
+
+_HOUSE_CERTIFICATE_SQL = """
+SELECT d.id AS dwelling_id, upper(trim(d.postcode)) AS postcode, d.epc_by_hand, c.certificate_id, c.floor_m2,
+       c.lodged_on, concat_ws(', ', c.address1, c.address2, c.address3, c.address4) AS address
+FROM listings l
+JOIN dwellings d ON d.id = l.dwelling_id
+LEFT JOIN epc_certificates c ON c.certificate_id = d.epc_certificate_id
+WHERE l.listing_id = $1
+"""
 
 
 class EpcRepository:
@@ -280,3 +316,103 @@ class EpcRepository:
             looked += len(sales)
             matched += len(found)
         return looked, matched, read
+
+    async def read_area(self, conn, certificate_id: str, fetch_area: FetchArea) -> Optional[float]:
+        """Read a certificate in full through fetch_area and store what it
+        found (its form too, from a client that reads it); NotNow when it
+        cannot be read this time."""
+        got = await fetch_area(certificate_id)
+        if isinstance(got, Details):
+            await self.store_details(certificate_id, got, conn)
+            return got.floor_m2
+        await self._store_area(conn, certificate_id, got)
+        return got
+
+    async def houses_to_match(self, limit: Optional[int] = None) -> List[Dict]:
+        """The houses to give their own certificate (_HOUSES_SQL)."""
+        return [dict(r) for r in await self.pool.fetch(_HOUSES_SQL, limit)]
+
+    async def match_houses(self, houses: Sequence[Dict], fetch_area: Optional[FetchArea] = None) -> Tuple[int, int]:
+        """Give each house its own certificate: of its postcode's, those of
+        its UPRN, else those of its address (is_certificate_of), the latest
+        lodged with a floor area, one not known yet read in full once. A
+        house none names has none. Returns (houses with one, certificates
+        read)."""
+        matched = read = 0
+        by_postcode: Dict[str, List[Dict]] = defaultdict(list)
+        for h in houses:
+            by_postcode[h["postcode"]].append(h)
+        postcodes = sorted(by_postcode)
+        for start in range(0, len(postcodes), MATCH_CHUNK):
+            chunk = postcodes[start:start + MATCH_CHUNK]
+            async with self.pool.acquire() as conn:
+                certificates: Dict[str, List[Certificate]] = defaultdict(list)
+                known: Dict[str, Tuple[Optional[float], bool]] = {}
+                for r in await conn.fetch(
+                        f"""SELECT {', '.join(_CERT_COLUMNS)}, details_at IS NOT NULL OR form_read_at IS NOT NULL
+                                   AS read
+                            FROM epc_certificates WHERE postcode = ANY($1::text[])""", chunk):
+                    row = dict(r)
+                    was_read = row.pop("read")
+                    area = float(row["floor_m2"]) if row["floor_m2"] is not None else None
+                    certificates[r["postcode"]].append(Certificate(**{**row, "floor_m2": area}))
+                    known[r["certificate_id"]] = (area, was_read or area is not None)
+                changed: List[Tuple[int, Optional[str]]] = []
+                for postcode in chunk:
+                    for house in by_postcode[postcode]:
+                        found = await self._own(conn, house, certificates.get(postcode, []), known, fetch_area)
+                        read += found[1]
+                        matched += found[0] is not None
+                        if found[0] != house["epc_certificate_id"]:
+                            changed.append((house["id"], found[0]))
+                if changed:
+                    await conn.execute(
+                        """UPDATE dwellings d SET epc_certificate_id = c.certificate_id, updated_at = now()
+                           FROM unnest($1::bigint[], $2::text[]) AS c (id, certificate_id)
+                           WHERE d.id = c.id AND NOT d.epc_by_hand""",
+                        [c[0] for c in changed], [c[1] for c in changed])
+        return matched, read
+
+    async def _own(self, conn, house: Dict, certificates: Sequence[Certificate],
+                   known: Dict[str, Tuple[Optional[float], bool]],
+                   fetch_area: Optional[FetchArea]) -> Tuple[Optional[str], int]:
+        """A house's own certificate among its postcode's, and how many
+        certificates were read in full to find it."""
+        mine = [c for c in certificates if house["uprn"] and c.uprn == house["uprn"]] or \
+            [c for c in certificates if house["paon"] and is_certificate_of(c, house["paon"], house["saon"],
+                                                                             house["street"])]
+        read = 0
+        for c in sorted((c for c in mine if c.lodged_on), key=lambda c: (c.lodged_on, c.certificate_id),
+                        reverse=True):
+            area, was_read = known[c.certificate_id]
+            if area is None and not was_read and fetch_area is not None:
+                try:
+                    area = await self.read_area(conn, c.certificate_id, fetch_area)
+                except NotNow:
+                    continue
+                known[c.certificate_id] = (area, True)
+                read += 1
+            if area:
+                return c.certificate_id, read
+        return None, read
+
+    async def house_certificate(self, listing_id: str) -> Optional[Dict]:
+        """A listing's house, its postcode, and its own certificate if it has
+        one; None for a listing not stored."""
+        row = await self.pool.fetchrow(_HOUSE_CERTIFICATE_SQL, listing_id)
+        return dict(row) if row else None
+
+    async def certificate(self, certificate_id: str) -> Optional[Dict]:
+        row = await self.pool.fetchrow(
+            """SELECT certificate_id, postcode, floor_m2, lodged_on,
+                      details_at IS NOT NULL OR form_read_at IS NOT NULL AS read,
+                      concat_ws(', ', address1, address2, address3, address4) AS address
+               FROM epc_certificates WHERE certificate_id = $1""", certificate_id)
+        return dict(row) if row else None
+
+    async def set_house_certificate(self, dwelling_id: int, certificate_id: Optional[str], by_hand: bool) -> None:
+        """Set a house's certificate by hand (None: it has none), or with
+        by_hand false leave it to the next match."""
+        await self.pool.execute(
+            """UPDATE dwellings SET epc_certificate_id = $2, epc_by_hand = $3, updated_at = now()
+               WHERE id = $1""", dwelling_id, certificate_id, by_hand)
