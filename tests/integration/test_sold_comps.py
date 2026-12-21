@@ -500,6 +500,72 @@ async def test_fr127_the_house_s_own_street_and_postcode_come_first_and_weigh_mo
     assert found["median_price_per_m2"] > unweighted
 
 
+async def _its_street(fn):  # noqa: F811
+    """Sales on the house's own street, Itest Circuit Road: houses of any
+    type and size that count, and those that must not."""
+    await _sale(fn, 300000, 70, kind="T", street="ITEST CIRCUIT ROAD", paon="31", km=0.1, months=12)
+    await _sale(fn, 290000, None, kind="T", street="ITEST CIRCUIT RD", paon="33", km=0.2, months=30)  # no area
+    await _sale(fn, 320000, 120, street="ITEST CIRCUIT ROAD", paon="35", km=0.3, months=50)
+    await _sale(fn, 200000, 50, kind="F", street="ITEST CIRCUIT ROAD", paon="37", km=0.1)          # a flat
+    await _sale(fn, 150000, 70, kind="T", category="B", street="ITEST CIRCUIT ROAD", paon="39", km=0.1)
+    await _sale(fn, 250000, 70, kind="T", street="ITEST CIRCUIT ROAD", paon="41", km=0.1, months=66)  # too old
+    await _sale(fn, 500000, 90, street="ITEST CIRCUIT ROAD", paon="43", km=1.5)   # a street of that name elsewhere
+
+
+async def test_fr1216_what_houses_on_its_own_street_sold_for(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)                  # on Itest Circuit Road; four semis sold on Itest Road
+    plain = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (plain["street_sales"], plain["street_high"], float(plain["street_factor"])) == (0, None, 1)
+
+    await _its_street(fn)
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (found["street_sales"], found["street_median"], found["street_high"]) == (3, 300000, 320000)
+    assert float(found["street_factor"]) == 1 and found["estimate"] == plain["estimate"]   # reported, not applied
+    assert found["estimate"] > 320000
+
+    # Capped at 1.1 × the street's highest sale: the range, the expected price and the value with it.
+    capped = await fn.fetchrow("SELECT * FROM estimate_price($1, p_street_cap => 1.1)", me)
+    factor = 352000 / float(found["estimate"])
+    assert float(capped["estimate"]) == 352000
+    assert float(capped["street_factor"]) == pytest.approx(factor, abs=0.002)
+    assert float(capped["estimate_low"]) == pytest.approx(float(found["estimate_low"]) * factor, abs=1000)
+    assert float(capped["estimate_high"]) == pytest.approx(float(found["estimate_high"]) * factor, abs=1000)
+    assert capped["value_as_is"] == capped["estimate"]
+
+    # The backtest values uncalibrated: it caps the estimate the stored calibration would give.
+    await fn.execute("""INSERT INTO app_settings (key, value, description) VALUES ('valuation.calibration', '0.9', '')
+                        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value""")
+    calibrated = await fn.fetchrow("SELECT * FROM estimate_price($1, p_street_cap => 1.1)", me)
+    assert float(calibrated["estimate"]) == 352000 and calibrated["calibration"] == Decimal("0.9")
+    bare = await BacktestRepository(fn).value(me, date.today(), street_cap=1.1 / 0.9)
+    assert round(float(bare["estimate"]) * 0.9, -3) == 352000
+    await fn.execute("DELETE FROM app_settings WHERE key = 'valuation.calibration'")
+
+    # An estimate under the cap stands, and so does one with fewer than three sold on its street.
+    loose = await fn.fetchrow("SELECT * FROM estimate_price($1, p_street_cap => 2)", me)
+    assert (loose["estimate"], float(loose["street_factor"])) == (found["estimate"], 1)
+    await fn.execute("DELETE FROM sold_prices WHERE paon = '35' AND street = 'ITEST CIRCUIT ROAD'")
+    few = await fn.fetchrow("SELECT * FROM estimate_price($1, p_street_cap => 1.1)", me)
+    assert (few["street_sales"], few["estimate"], float(few["street_factor"])) == (2, found["estimate"], 1)
+
+    # As at a past day, the sales in the 5 years before it: the one 66 months old too.
+    past = await fn.fetchrow("SELECT * FROM estimate_price($1, p_as_of => current_date - 400)", me)
+    assert (past["street_sales"], past["street_high"]) == (2, 290000)
+
+
+async def test_fr1216_show_prints_its_street_s_sales_and_an_area_given(pool, fn, capsys):  # noqa: F811
+    me = await _semi(pool, fn)
+    await _its_street(fn)
+    await cli.show(fn, me)
+    out = capsys.readouterr().out.splitlines()
+    assert out[1].startswith("  On its street: 3 sold in 5 years, median £300,000, highest £320,000 at today's "
+                             "prices; the estimate is ") and out[1].endswith("% above the highest")
+
+    await cli.show(fn, me, area_m2=95)
+    out = capsys.readouterr().out
+    assert "of 95.0 m² (given)" in out
+
+
 async def test_fr128_show_prints_a_house_s_estimate_and_sold_comparables(pool, fn, capsys):  # noqa: F811
     me = await _semi(pool, fn)
     assert await cli.show(fn, me) == 0
@@ -701,6 +767,11 @@ async def test_the_backtest_values_a_sold_house_as_at_its_sale_agreed(pool, fn, 
 
     await cli.backtest(fn, estate=True, estate_km=0.5, worst=0)
     assert "Backtest estate 0.5 km:" in capsys.readouterr().out
+    await cli.backtest(fn, street_cap=1.1, worst=0)
+    out = capsys.readouterr().out
+    assert "Backtest street cap 1.1:" in out and "Fewer than 3 sales on its street: 1 houses" in out
+    stored = await fn.fetchrow("SELECT * FROM valuation_backtest WHERE variant = 'street cap 1.1'")
+    assert (stored["street_sales"], float(stored["street_factor"])) == (0, 1)
 
     # A condition its description named as the sale was agreed is reported against the rest.
     await fn.execute("UPDATE listing_snapshots SET description = 'Requires refurbishment.' WHERE listing_id = $1", me)
@@ -718,7 +789,7 @@ async def test_the_backtest_values_a_sold_house_as_at_its_sale_agreed(pool, fn, 
     await cli.backtest(fn, area_factor=0.95, worst=0)
     out = capsys.readouterr().out
     assert "Backtest area 0.95:" in out and "On the 1 houses the model as it is valued too" in out
-    assert await fn.fetchval("SELECT count(DISTINCT variant) FROM valuation_backtest WHERE listing_id = $1", me) == 3
+    assert await fn.fetchval("SELECT count(DISTINCT variant) FROM valuation_backtest WHERE listing_id = $1", me) == 4
 
     # Valued at its own certificate's area, as given: no factor converts it.
     await cli.backtest(fn, area_factor=0.95, own_epc=True, worst=1)

@@ -9,13 +9,14 @@ Usage:
     python manage_sold_prices.py coordinates
     python manage_sold_prices.py areas [--district RG30 ...] [--limit N] [--since YYYY-MM-DD] [--file FILE ...] [--no-listings]
     python manage_sold_prices.py hpi [--month YYYY-MM] [--file FILE]
-    python manage_sold_prices.py show LISTING_ID [--radius KM] [--tolerance 0.25] [--type D|S|T|F]
+    python manage_sold_prices.py show LISTING_ID [--radius KM] [--tolerance 0.25] [--type D|S|T|F] [--area M2]
     python manage_sold_prices.py type LISTING_ID D|S|T|F|O|none
     python manage_sold_prices.py type --file FILE
     python manage_sold_prices.py condition LISTING_ID [LEVEL|none|auto] [--aspect ASPECT] [--note TEXT]
     python manage_sold_prices.py backtest [--area-factor 0.95] [--own-epc] [--no-typical-area] [--no-certificate-area]
                                           [--area-cap 1.3 | --no-area-cap] [--trend]
-                                          [--estate [--estate-km 0.3] [--estate-k 3]] [--worst 10] [--calibrate]
+                                          [--estate [--estate-km 0.3] [--estate-k 3]] [--street-cap 1.1]
+                                          [--worst 10] [--calibrate]
     python manage_sold_prices.py summary
 
 load         the yearly files, 2022 to this year unless years are named,
@@ -101,7 +102,9 @@ backtest     how far the valuation is from what houses really sold for
              day at its last 6 months' pace, --estate moving each estimate
              toward the sales next to the house (on its street or in its
              postcode, or within --estate-km; --estate-k of them move it
-             half way, FR-12.13), each a variant of its own,
+             half way, FR-12.13), --street-cap valuing a house at most that
+             multiple of the highest sale on its street (FR-12.16), each a
+             variant of its own,
              reported by where its areas came from, by the quarter the
              sales were agreed, against the model as it is on the houses
              both valued, and for listed areas over 1.2 times the usual
@@ -158,9 +161,9 @@ import asyncpg
 
 from db.config import DB_CONFIG
 from db.app_settings import SALE_SHIFT_RANGE, SALE_WEIGHT_RANGE
-from db.repositories.app_settings import AppSettingsRepository
+from db.repositories.app_settings import AppSettingsRepository, load_app_settings
 from db.repositories.backtest import (
-    AREA_CAP, CALIBRATION_MIN_HOUSES, ESTATE_K, ESTATE_KM, LARGE, BacktestRepository,
+    AREA_CAP, CALIBRATION_MIN_HOUSES, ESTATE_K, ESTATE_KM, LARGE, STREET_MIN, BacktestRepository,
 )
 from db.repositories.epc import EpcRepository, NotNow
 from db.repositories.sold_prices import Applied, SoldPriceRepository
@@ -591,6 +594,12 @@ def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence
         named += [f"{estimate['house_use']} (\"{estimate['use_phrase']}\"): "
                   f"{_pounds(estimate['use_discount'])} off"] if estimate.get("house_use") else []
         head += f"\n  Its descriptions say {'; '.join(named)}; as it is {_pounds(estimate['value_as_is'])}"
+    if estimate.get("street_sales"):
+        high, est = estimate["street_high"], estimate["estimate"]
+        head += (f"\n  On its street: {estimate['street_sales']} sold in 5 years, median "
+                 f"{_pounds(estimate['street_median'])}, highest {_pounds(high)} at today's prices"
+                 + (f"; the estimate is {100 * (est / high - 1):.0f}% above the highest"
+                    if est is not None and high and est > high else ""))
     lines = [head]
     if comps:
         lines.append(f"{'Sold':<10} {'Price':>9} {'Today':>9} {'Index':>6} {'m²':>6} {'£/m²':>6} {'km':>5} "
@@ -605,14 +614,16 @@ def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence
 
 
 async def show(db, listing_id: str, radius: Optional[float] = None, tolerance: Optional[float] = None,
-               kind: Optional[str] = None) -> int:
-    """Print a house's estimate and its sold comparables (FR-12.8). db is a
-    pool or a connection holding db/estimate_price.sql's functions."""
+               kind: Optional[str] = None, area_m2: Optional[float] = None) -> int:
+    """Print a house's estimate and its sold comparables (FR-12.8), at
+    area_m2 if given (its own certificate's, say). db is a pool or a
+    connection holding db/estimate_price.sql's functions."""
     args = (listing_id, radius, tolerance, 3, True, kind)
     try:
-        estimate = await db.fetchrow("SELECT * FROM estimate_price($1, $2, $3, $4, $5, $6)", *args)
-        # An area the listing does not give (the usual one) or caps is the one the sales were searched by.
-        area = estimate["area_m2"] if estimate and estimate["area_from"] in ("typical", "certificates",
+        estimate = await db.fetchrow("SELECT * FROM estimate_price($1, $2, $3, $4, $5, $6, p_area_m2 => $7::numeric)",
+                                     *args, area_m2)
+        # An area given, or one the listing does not give (the usual one) or caps, is the one searched by.
+        area = estimate["area_m2"] if estimate and estimate["area_from"] in ("given", "typical", "certificates",
                                                                               "capped") else None
         comps = await db.fetch("SELECT * FROM sold_comps($1, $2, $3, $4, $5, $6, p_area_m2 => $7::numeric)",
                                *args, area)
@@ -717,13 +728,14 @@ def _pct(value) -> str:
 
 def _variant(area_factor: float, own_epc: bool, typical_area: bool, area_cap: Optional[float],
              trend: bool = False, estate: bool = False, estate_km: float = ESTATE_KM,
-             estate_k: float = ESTATE_K, certificate_area: bool = True) -> str:
+             estate_k: float = ESTATE_K, certificate_area: bool = True,
+             street_cap: Optional[float] = None) -> str:
     cap = [] if area_cap == AREA_CAP else ["no cap"] if not area_cap else [f"cap {area_cap:g}"]
     near = (["estate" + (f" {estate_km:g} km" if estate_km != ESTATE_KM else "")
              + (f" k {estate_k:g}" if estate_k != ESTATE_K else "")] if estate else [])
     parts = ([f"area {area_factor:g}"] if area_factor != 1 else []) + (["own epc"] if own_epc else []) \
         + ([] if typical_area else ["no typical area"]) + ([] if certificate_area else ["no certificate area"]) \
-        + cap + (["trend"] if trend else []) + near
+        + cap + (["trend"] if trend else []) + near + ([f"street cap {street_cap:g}"] if street_cap else [])
     return ", ".join(parts) or "current"
 
 
@@ -757,12 +769,12 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
                    own_epc: bool = False, typical_area: bool = True, area_cap: Optional[float] = AREA_CAP,
                    trend: bool = False, calibrate: bool = False, estate: bool = False,
                    estate_km: float = ESTATE_KM, estate_k: float = ESTATE_K,
-                   certificate_area: bool = True) -> int:
+                   certificate_area: bool = True, street_cap: Optional[float] = None) -> int:
     """Value each sold house as at the day its sale was agreed and compare
     the estimate with the price it sold for."""
     repo = BacktestRepository(db)
     variant = _variant(area_factor, own_epc, typical_area, area_cap, trend, estate, estate_km, estate_k,
-                       certificate_area)
+                       certificate_area, street_cap)
     if calibrate and variant != "current":
         raise UsageError("--calibrate stores the model as it is: run it without the variant's options")
     try:
@@ -772,11 +784,14 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
                          "sudo -u postgres psql -d \"$DB\" -f db/estimate_price.sql")
     if limit:
         pairs = pairs[:limit]
+    # The backtest stores estimates uncalibrated: the cap is put on the
+    # estimate the stored calibration would give, as estimate_price puts it.
+    cap = street_cap / (await load_app_settings(db)).valuation_calibration if street_cap else None
     rows = []
     for n, pair in enumerate(pairs, start=1):
         value = await repo.value(pair["listing_id"], pair["agreed_on"], area_factor,
                                  pair["epc_m2"] if own_epc else None, typical_area, area_cap, trend,
-                                 estate, estate_km, estate_k, certificate_area)
+                                 estate, estate_km, estate_k, certificate_area, cap)
         rows.append({**pair, **(value or {})})
         if n % BACKTEST_PROGRESS == 0:
             print(f"  {n:,} of {len(pairs):,} valued")
@@ -867,6 +882,15 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
                 shift = await settings.set("valuation.sale_shift", round(float(fit["shift"]), 3))
                 print(f"  Stored valuation.sale_weight = {weight['value']}, valuation.sale_shift = "
                       f"{shift['value']}: estimate_price's expected_price uses them from now")
+    if cal:
+        labels = {"above": "Valued above the highest sale on its street",
+                  "within": "Valued within its street's sales",
+                  "few": f"Fewer than {STREET_MIN} sales on its street"}
+        for g in await repo.by_street(variant, float(cal["factor"])):
+            print(f"  {labels[g['street']]}: {g['houses']:,} houses, error {100 * g['error']:.1f}%, "
+                  f"bias {_pct(g['bias'])}"
+                  + (f"; the estimate {_pct(g['over_high'])} on the street's highest, sold "
+                     f"{_pct(g['sold_over_high'])} on it" if g["street"] == "above" else ""))
     for g in await repo.large(variant):
         print(f"  Listed area {'over' if g['large'] else 'up to'} {LARGE:g}× the usual for houses like it: "
               f"{g['houses']:,} houses, error {100 * g['error']:.1f}%, bias {_pct(g['bias'])}")
@@ -925,6 +949,8 @@ def build_parser() -> argparse.ArgumentParser:
     sh.add_argument("--tolerance", type=float, metavar="0.25", help="the share the area may differ by")
     sh.add_argument("--type", choices=sorted(_TYPES), type=str.upper,
                     help="the sales' type, if the listing names none; O: not from house sales")
+    sh.add_argument("--area", type=float, metavar="M2",
+                    help="value at this area, as a certificate measures it (its own certificate's, say)")
     ty = sub.add_parser("type", help="set the Land Registry type of a listing's house by hand")
     ty.add_argument("listing_id", nargs="?")
     ty.add_argument("kind", nargs="?", metavar="D|S|T|F|O|none")
@@ -958,6 +984,9 @@ def build_parser() -> argparse.ArgumentParser:
                          f"(default {ESTATE_KM:g})")
     bt.add_argument("--estate-k", type=float, default=ESTATE_K, metavar="3",
                     help=f"this many sales next to it move the estimate half way (default {ESTATE_K:g})")
+    bt.add_argument("--street-cap", type=float, metavar="1.1",
+                    help=f"value a house at most this × the highest sale on its street, with at least "
+                         f"{STREET_MIN} sold there")
     bt.add_argument("--calibrate", action="store_true",
                     help="store the calibration as valuation.calibration, for estimate_price to apply")
     bt.add_argument("--worst", type=int, default=5, help="list this many furthest out (default 5)")
@@ -982,11 +1011,11 @@ async def run(args) -> int:
         if args.command == "hpi":
             return await hpi(repo, args.file, args.month)
         if args.command == "show":
-            return await show(pool, args.listing_id, args.radius, args.tolerance, args.type)
+            return await show(pool, args.listing_id, args.radius, args.tolerance, args.type, args.area)
         if args.command == "backtest":
             return await backtest(pool, args.area_factor, args.worst, args.limit, args.own_epc, args.typical_area,
                                   args.area_cap, args.trend, args.calibrate, args.estate, args.estate_km,
-                                  args.estate_k, args.certificate_area)
+                                  args.estate_k, args.certificate_area, args.street_cap)
         if args.command == "condition":
             return await house_condition_cmd(pool, args.listing_id, args.level, args.aspect, args.note)
         if args.command == "type":

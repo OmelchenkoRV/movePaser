@@ -17,8 +17,9 @@ far estimate_price's values are from what houses really sold for.
   unvalued rather than value it at the usual one for houses like it
   (p_typical_area false), value a listed area far above the usual one as
   listed or capped elsewhere (p_area_cap), or carry the House Price Index
-  on to the day at its recent pace (p_trend), or move it toward the level
-  of the sales next to the house (p_estate). The index is read as
+  on to the day at its recent pace (p_trend), move it toward the level
+  of the sales next to the house (p_estate), or cap it at a multiple of
+  its street's highest sale (p_street_cap, FR-12.16). The index is read as
   published by that day: its months to 2 months before. Estimates are
   stored uncalibrated (p_calibration 1).
 - calibration (FR-12.12): the median of what the houses sold for over
@@ -112,11 +113,13 @@ ORDER BY agreed_on, dwelling_id
 
 VALUE_SQL = """
 SELECT basis, estimate, estimate_low, estimate_high, sold_comps, area_m2, area_from, typical_m2,
-       condition, works, layout, layout_discount, construction, construction_discount, house_use, use_discount
+       condition, works, layout, layout_discount, construction, construction_discount, house_use, use_discount,
+       street_sales, street_median, street_high, street_factor
 FROM estimate_price($1, p_as_of => $2::date, p_area_factor => $3::numeric, p_area_m2 => $4::numeric,
                     p_typical_area => $5::boolean, p_area_cap => $6::numeric, p_trend => $7::boolean,
                     p_calibration => 1, p_estate => $8::boolean, p_estate_km => $9::float8,
-                    p_estate_k => $10::numeric, p_certificate_area => $11::boolean)
+                    p_estate_k => $10::numeric, p_certificate_area => $11::boolean,
+                    p_street_cap => $12::numeric)
 """
 
 REPORT_SQL = """
@@ -170,6 +173,25 @@ SELECT area_from = 'capped' OR area_m2 / area_factor > {LARGE} * typical_m2 AS l
 FROM valuation_backtest
 WHERE variant = $1 AND {SOLD} AND area_from IN ('plan', 'agent', 'capped') AND typical_m2 IS NOT NULL
 GROUP BY 1 ORDER BY 1 DESC
+"""
+
+# FR-12.16: the houses valued above their street's highest sale (with at
+# least STREET_MIN sold there), the rest with a street, and those without:
+# how far the calibrated estimate was off the price each sold for, and how
+# far the estimate was over the street's highest.
+STREET_MIN = 3              # estimate_price's sales on the street the cap needs
+STREET_SQL = f"""
+SELECT CASE WHEN coalesce(street_sales, 0) < {STREET_MIN} THEN 'few'
+            WHEN estimate * $2 > street_high THEN 'above' ELSE 'within' END AS street,
+       count(*) AS houses,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY abs(estimate * $2 / sold_price - 1)) AS error,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY estimate * $2 / sold_price - 1) AS bias,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY estimate * $2 / street_high - 1)
+           FILTER (WHERE street_high > 0) AS over_high,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY sold_price / street_high - 1)
+           FILTER (WHERE street_high > 0) AS sold_over_high
+FROM valuation_backtest WHERE variant = $1 AND {SOLD}
+GROUP BY 1 ORDER BY 1
 """
 
 # The factor (median sale price over estimate) on all the houses, and on
@@ -311,9 +333,10 @@ class BacktestRepository:
     async def value(self, listing_id: str, as_of: date, area_factor: float = 1.0, area_m2: Optional[float] = None,
                     typical_area: bool = True, area_cap: Optional[float] = AREA_CAP,
                     trend: bool = False, estate: bool = False, estate_km: float = ESTATE_KM,
-                    estate_k: float = ESTATE_K, certificate_area: bool = True) -> Optional[Dict]:
+                    estate_k: float = ESTATE_K, certificate_area: bool = True,
+                    street_cap: Optional[float] = None) -> Optional[Dict]:
         row = await self.db.fetchrow(VALUE_SQL, listing_id, as_of, area_factor, area_m2, typical_area, area_cap, trend,
-                                     estate, estate_km, estate_k, certificate_area)
+                                     estate, estate_km, estate_k, certificate_area, street_cap)
         return dict(row) if row else None
 
     async def store(self, variant: str, area_factor: float, rows: Sequence[Dict]) -> int:
@@ -324,16 +347,18 @@ class BacktestRepository:
                        (variant, dwelling_id, listing_id, transaction_id, agreed_on, asking_price, sold_price,
                         sold_on, basis, estimate, estimate_low, estimate_high, sold_comps, area_m2, area_from,
                         area_factor, epc_m2, typical_m2, condition, works, layout, layout_discount,
-                        construction, construction_discount, house_use, use_discount)
+                        construction, construction_discount, house_use, use_discount,
+                        street_sales, street_median, street_high, street_factor)
                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                           $19, $20, $21, $22, $23, $24, $25, $26)""",
+                           $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)""",
                 [(variant, r["dwelling_id"], r["listing_id"], r["transaction_id"], r["agreed_on"], r["asking"],
                   r["sold_price"], r["sold_on"], r.get("basis"), r.get("estimate"), r.get("estimate_low"),
                   r.get("estimate_high"), r.get("sold_comps"), r.get("area_m2"), r.get("area_from"),
                   1 if r.get("area_from") == "given" else area_factor, r["epc_m2"], r.get("typical_m2"),
                   r.get("condition"), r.get("works"), r.get("layout"), r.get("layout_discount"),
                   r.get("construction"), r.get("construction_discount"), r.get("house_use"),
-                  r.get("use_discount"))
+                  r.get("use_discount"), r.get("street_sales"), r.get("street_median"), r.get("street_high"),
+                  r.get("street_factor"))
                  for r in rows])
         return len(rows)
 
@@ -376,6 +401,12 @@ class BacktestRepository:
         from sold prices; None when they share none."""
         row = dict(await self.db.fetchrow(COMPARE_SQL, variant, base))
         return row if row["houses"] else None
+
+    async def by_street(self, variant: str, factor: float) -> List[Dict]:
+        """The houses valued above their street's highest sale, within it,
+        and with too few sold there to tell (STREET_SQL), the estimates
+        times factor, the calibration."""
+        return [dict(r) for r in await self.db.fetch(STREET_SQL, variant, factor)]
 
     async def large(self, variant: str) -> List[Dict]:
         return [dict(r) for r in await self.db.fetch(LARGE_SQL, variant)]
