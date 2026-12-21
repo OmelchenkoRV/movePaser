@@ -6,7 +6,8 @@ Membership changes here, one at a time under an advisory lock:
 
 - merge (FR-4.7, FR-8.4, FR-1.6): a MATCH moves the listings of the newer
   dwelling to the older one, which keeps its own details and takes those
-  it lacks (its type set by hand among them, Alembic 053); the newer is
+  it lacks (its type set by hand among them, Alembic 053, and its own
+  certificate, one set by hand first, Alembic 064); the newer is
   marked merged_into the older. A watch on the
   newer moves across unless the older is already watched, and so does a
   verdict (FR-8.14). Viewings and findings all move across (FR-11.1).
@@ -284,6 +285,11 @@ async def _merge_dwellings(conn, older: int, newer: int) -> None:
                   uprn     = COALESCE(o.uprn, n.uprn),
                   notes    = COALESCE(o.notes, n.notes),
                   sale_type = COALESCE(o.sale_type, n.sale_type),
+                  epc_certificate_id = CASE WHEN o.epc_by_hand OR NOT n.epc_by_hand
+                                            THEN COALESCE(o.epc_certificate_id,
+                                                          CASE WHEN NOT o.epc_by_hand THEN n.epc_certificate_id END)
+                                            ELSE n.epc_certificate_id END,
+                  epc_by_hand = o.epc_by_hand OR n.epc_by_hand,
                   address_source = CASE WHEN o.paon IS NULL AND n.paon IS NOT NULL THEN n.address_source
                                         ELSE COALESCE(o.address_source, n.address_source) END,
                   updated_at = now()

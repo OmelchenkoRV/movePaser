@@ -19,7 +19,9 @@ far estimate_price's values are from what houses really sold for.
   listed or capped elsewhere (p_area_cap), or carry the House Price Index
   on to the day at its recent pace (p_trend), move it toward the level
   of the sales next to the house (p_estate), or cap it at a multiple of
-  its street's highest sale (p_street_cap, FR-12.16). The index is read as
+  its street's highest sale (p_street_cap, FR-12.16), or value it at its
+  plan's area though its own certificate is known (p_own_certificate
+  false, FR-12.17). The index is read as
   published by that day: its months to 2 months before. Estimates are
   stored uncalibrated (p_calibration 1).
 - calibration (FR-12.12): the median of what the houses sold for over
@@ -119,7 +121,7 @@ FROM estimate_price($1, p_as_of => $2::date, p_area_factor => $3::numeric, p_are
                     p_typical_area => $5::boolean, p_area_cap => $6::numeric, p_trend => $7::boolean,
                     p_calibration => 1, p_estate => $8::boolean, p_estate_km => $9::float8,
                     p_estate_k => $10::numeric, p_certificate_area => $11::boolean,
-                    p_street_cap => $12::numeric)
+                    p_street_cap => $12::numeric, p_own_certificate => $13::boolean)
 """
 
 REPORT_SQL = """
@@ -334,9 +336,9 @@ class BacktestRepository:
                     typical_area: bool = True, area_cap: Optional[float] = AREA_CAP,
                     trend: bool = False, estate: bool = False, estate_km: float = ESTATE_KM,
                     estate_k: float = ESTATE_K, certificate_area: bool = True,
-                    street_cap: Optional[float] = None) -> Optional[Dict]:
+                    street_cap: Optional[float] = None, own_certificate: bool = True) -> Optional[Dict]:
         row = await self.db.fetchrow(VALUE_SQL, listing_id, as_of, area_factor, area_m2, typical_area, area_cap, trend,
-                                     estate, estate_km, estate_k, certificate_area, street_cap)
+                                     estate, estate_km, estate_k, certificate_area, street_cap, own_certificate)
         return dict(row) if row else None
 
     async def store(self, variant: str, area_factor: float, rows: Sequence[Dict]) -> int:
@@ -354,7 +356,7 @@ class BacktestRepository:
                 [(variant, r["dwelling_id"], r["listing_id"], r["transaction_id"], r["agreed_on"], r["asking"],
                   r["sold_price"], r["sold_on"], r.get("basis"), r.get("estimate"), r.get("estimate_low"),
                   r.get("estimate_high"), r.get("sold_comps"), r.get("area_m2"), r.get("area_from"),
-                  1 if r.get("area_from") == "given" else area_factor, r["epc_m2"], r.get("typical_m2"),
+                  1 if r.get("area_from") in ("given", "own certificate") else area_factor, r["epc_m2"], r.get("typical_m2"),
                   r.get("condition"), r.get("works"), r.get("layout"), r.get("layout_discount"),
                   r.get("construction"), r.get("construction_discount"), r.get("house_use"),
                   r.get("use_discount"), r.get("street_sales"), r.get("street_median"), r.get("street_high"),
