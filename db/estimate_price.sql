@@ -7,6 +7,7 @@
 --   SELECT * FROM estimate_price('93547062');                              -- the estimate
 --   SELECT * FROM estimate_price('93547062', 2.0, 0.25);                   -- a search of your own
 --   SELECT * FROM estimate_price('93547062', p_living => false);           -- by total area instead
+--   SELECT * FROM estimate_price('93547062', p_street_cap => 1.1);         -- at most 1.1 × its street's highest
 --   SELECT * FROM offer_price('93547062', p_refurb_cost => 27000);          -- the most to offer (below)
 --   SELECT * FROM refurb_estimate('93547062');                             -- the works its viewings found
 --
@@ -108,6 +109,24 @@
 -- has found any, and the layout's, construction's and use's off the
 -- value.
 --
+-- street_sales, street_median and street_high (FR-12.16) are what houses
+-- on its own street sold for: every house but a flat, of any type and
+-- size, category A, in the 5 years before the day valued, within 1 km of
+-- its pin (a street of the same name elsewhere is another street), each
+-- at today's prices by the House Price Index as the comparables are. The
+-- comparables are houses of its own type and size within 1 km, so a house
+-- on a street that sells below the streets around it, or one whose area
+-- takes in an attic room on a street of small terraces, can be valued
+-- above anything its street has fetched: in December 2026 a 133 m² semi
+-- on a street of terraces came to £485,000 from 14 semis within 1 km,
+-- where the street's houses sold for £285,000 to £375,000 and it went at
+-- auction for £290,000. p_street_cap caps an estimate from sales, as
+-- calibrated, at that multiple of the street's highest sale, with at
+-- least 3 sold there (street_factor what it multiplied the estimate, its
+-- range, the shares and the expected price by; 1 otherwise). Off by
+-- default: backtest --street-cap measures it, and reports how the houses
+-- valued above their street's highest sale sold.
+--
 -- The asking prices near a house (neighbour_comps) are searched only when
 -- too few sales are found; asking_comps is NULL when they were not.
 
@@ -132,6 +151,9 @@ DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision,
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
                                        numeric, boolean, numeric, boolean, numeric, boolean, double precision,
                                        numeric, numeric, numeric, boolean);
+DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
+                                       numeric, boolean, numeric, boolean, numeric, boolean, double precision,
+                                       numeric, numeric, numeric, boolean, numeric);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
                                    numeric);
@@ -740,7 +762,8 @@ CREATE FUNCTION estimate_price(
     p_estate_k   numeric          DEFAULT 3,     -- that many sales next to it move the estimate half way
     p_works      numeric          DEFAULT NULL,  -- the works' whole amount, instead of the dictionary's
     p_works_per_m2 numeric        DEFAULT NULL,  -- or their cost per m² of the area valued
-    p_certificate_area boolean    DEFAULT true   -- typical_area from the postcode's certificates first
+    p_certificate_area boolean    DEFAULT true,  -- typical_area from the postcode's certificates first
+    p_street_cap numeric          DEFAULT NULL   -- an estimate from sales at most this × its street's highest sale
 ) RETURNS TABLE (
     listing_id          text,
     asking_price        bigint,
@@ -781,7 +804,11 @@ CREATE FUNCTION estimate_price(
     house_use           text,      -- converted: let as flats or an HMO
     use_phrase          text,
     use_discount        numeric,   -- its share of the estimate, off the value
-    value_as_is         numeric    -- the estimate less the works and the three discounts
+    value_as_is         numeric,   -- the estimate less the works and the three discounts
+    street_sales        integer,   -- houses sold on its own street in 5 years (FR-12.16), any type and size
+    street_median       numeric,   -- their median price, at today's prices
+    street_high         numeric,   -- their highest
+    street_factor       numeric    -- with p_street_cap: what the cap multiplied the estimate by; 1 otherwise
 ) LANGUAGE sql STABLE AS $$
 WITH listed AS (
     SELECT s.price,
@@ -896,6 +923,39 @@ WITH listed AS (
            max(c.phrase) FILTER (WHERE c.aspect = 'use') AS use_phrase,
            max(c.share) FILTER (WHERE c.aspect = 'use') AS use_share
     FROM house_condition(p_listing_id, p_as_of) c
+), street AS (                  -- what houses on its own street sold for (FR-12.16): any house, not
+                                -- a flat, of any size, in 5 years, within 1 km, at today's prices
+    SELECT count(*)::int AS n,
+           percentile_cont(0.5) WITHIN GROUP (ORDER BY ss.today) AS median,
+           max(ss.today) AS high
+    FROM (
+        SELECT sp.price * coalesce(idx.now_hpi / idx.then_hpi, 1) AS today
+        FROM properties_summary s
+        JOIN dwellings d ON d.id = s.dwelling_id
+        JOIN sold_prices sp
+          ON sp.property_type IN ('D', 'S', 'T') AND sp.category = 'A'
+         AND sp.sold_on >= coalesce(p_as_of, current_date) - interval '5 years'
+         AND (p_as_of IS NULL OR sp.sold_on < p_as_of)
+         AND abs(sp.latitude - s.latitude) < 1 / 111.0
+         AND abs(sp.longitude - s.longitude) < 1 / (111.0 * cos(radians(s.latitude)))
+         AND street_key(sp.street) = street_key(d.street)
+        LEFT JOIN LATERAL (     -- the index of its type, else of all properties, as published by then
+            SELECT (SELECT h.hpi FROM house_price_index h
+                    WHERE h.area_code = sp.area_code AND h.property_type = k.t AND h.month <= sp.sold_on
+                    ORDER BY h.month DESC LIMIT 1) AS then_hpi,
+                   latest.hpi AS now_hpi
+            FROM (VALUES (sp.property_type::text, 1), ('A', 2)) k (t, o)
+            CROSS JOIN LATERAL (
+                SELECT h.hpi FROM house_price_index h
+                WHERE h.area_code = sp.area_code AND h.property_type = k.t
+                  AND (p_as_of IS NULL OR h.month <= p_as_of - interval '2 months')
+                ORDER BY h.month DESC LIMIT 1
+            ) latest
+            ORDER BY k.o
+            LIMIT 1
+        ) idx ON true
+        WHERE s.listing_id = p_listing_id AND d.street IS NOT NULL AND s.latitude IS NOT NULL
+    ) ss
 ), sale_fit AS (                -- the stored weight and shift, each within its rule (db/app_settings.py)
     SELECT coalesce((SELECT (s.value #>> '{}')::numeric FROM app_settings s
                      WHERE s.key = 'valuation.sale_weight' AND jsonb_typeof(s.value) = 'number'
@@ -914,8 +974,10 @@ WITH listed AS (
            CASE WHEN b.basis = 'sold' AND p_estate THEN est.n END AS local_n,
            CASE WHEN b.basis = 'sold' THEN est.f ELSE 1 END AS estate_f,
            sold.n AS sold_n, asking.n AS asking_n,
+           st.n AS street_n, st.median AS street_median, st.high AS street_high,
            b.*
     FROM me CROSS JOIN sold LEFT JOIN asking ON true CROSS JOIN calibration cal CROSS JOIN estate est
+    CROSS JOIN street st
     CROSS JOIN LATERAL (
         SELECT 'sold' AS basis, sold.n AS n, sold.km, sold.tol, sold.q1, sold.q2, sold.q3
         WHERE sold.n >= p_min_comps
@@ -926,14 +988,21 @@ WITH listed AS (
                CASE WHEN asking.n >= p_min_comps THEN asking.q3 END
         WHERE sold.n < p_min_comps
     ) b
+), fitted AS (                  -- p_street_cap: an estimate from sales at most that × its street's highest
+                                -- sale, with at least 3 sold there; the range, shares and expected price with it
+    SELECT ok.*,
+           CASE WHEN ok.basis = 'sold' AND p_street_cap IS NOT NULL AND ok.street_n >= 3 AND ok.q2 > 0
+                     AND ok.q2 * ok.m2 * ok.cal > p_street_cap * ok.street_high
+                THEN p_street_cap * ok.street_high / (ok.q2 * ok.m2 * ok.cal) ELSE 1 END AS street_f
+    FROM ok
 )
 SELECT p_listing_id,
        ok.price,
        ok.basis,
-       round((ok.q2 * ok.m2 * ok.cal)::numeric, -3),
-       round((ok.q1 * ok.m2_low * ok.cal)::numeric, -3),
-       round((ok.q3 * ok.m2_high * ok.cal)::numeric, -3),
-       round((100 * (ok.price / (ok.q2 * ok.m2 * ok.cal) - 1))::numeric, 1),
+       round((ok.q2 * ok.m2 * ok.cal * ok.street_f)::numeric, -3),
+       round((ok.q1 * ok.m2_low * ok.cal * ok.street_f)::numeric, -3),
+       round((ok.q3 * ok.m2_high * ok.cal * ok.street_f)::numeric, -3),
+       round((100 * (ok.price / (ok.q2 * ok.m2 * ok.cal * ok.street_f) - 1))::numeric, 1),
        ok.n,
        ok.sold_n,
        ok.asking_n,
@@ -952,7 +1021,7 @@ SELECT p_listing_id,
        ok.local_n,
        round(ok.estate_f, 3),
        CASE WHEN ok.basis = 'sold' AND ok.price > 0 AND ok.q2 > 0
-            THEN round((ok.price * sf.shift * power(ok.q2 * ok.m2 * ok.estate_f / ok.price, sf.weight))::numeric, -3)
+            THEN round((ok.price * sf.shift * power(ok.q2 * ok.m2 * ok.estate_f * ok.street_f / ok.price, sf.weight))::numeric, -3)
        END,
        hc.level,
        hc.phrase,
@@ -964,14 +1033,18 @@ SELECT p_listing_id,
        hc.amount,
        hc.construction,
        hc.construction_phrase,
-       round(hc.share * round((ok.q2 * ok.m2 * ok.cal)::numeric, -3), -3),
+       round(hc.share * round((ok.q2 * ok.m2 * ok.cal * ok.street_f)::numeric, -3), -3),
        hc.house_use,
        hc.use_phrase,
-       round(hc.use_share * round((ok.q2 * ok.m2 * ok.cal)::numeric, -3), -3),
-       round((ok.q2 * ok.m2 * ok.cal)::numeric, -3) - coalesce(w.works, 0) - coalesce(hc.amount, 0)
-           - coalesce(round(hc.share * round((ok.q2 * ok.m2 * ok.cal)::numeric, -3), -3), 0)
-           - coalesce(round(hc.use_share * round((ok.q2 * ok.m2 * ok.cal)::numeric, -3), -3), 0)
-FROM ok
+       round(hc.use_share * round((ok.q2 * ok.m2 * ok.cal * ok.street_f)::numeric, -3), -3),
+       round((ok.q2 * ok.m2 * ok.cal * ok.street_f)::numeric, -3) - coalesce(w.works, 0) - coalesce(hc.amount, 0)
+           - coalesce(round(hc.share * round((ok.q2 * ok.m2 * ok.cal * ok.street_f)::numeric, -3), -3), 0)
+           - coalesce(round(hc.use_share * round((ok.q2 * ok.m2 * ok.cal * ok.street_f)::numeric, -3), -3), 0),
+       ok.street_n,
+       round(ok.street_median::numeric, -3),
+       round(ok.street_high::numeric, -3),
+       round(ok.street_f::numeric, 3)
+FROM fitted ok
 CROSS JOIN sale_fit sf
 CROSS JOIN hc
 CROSS JOIN LATERAL (SELECT round(coalesce(p_works, p_works_per_m2 * ok.m2, hc.cost_per_m2 * ok.m2), -3) AS works) w;
