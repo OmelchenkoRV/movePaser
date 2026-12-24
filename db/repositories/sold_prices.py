@@ -9,7 +9,7 @@ the postcode districts the house search covers, in sold_prices.
   holds what is stored already, so a file loaded twice changes nothing;
   a deletion removes it. A sale whose postcode changes loses its
   coordinates, and one whose address changes loses its certificate's
-  floor area, to be found again.
+  floor area and the certificate, to be found again.
 - without_coordinates and set_coordinates: the postcodes whose sales have
   no coordinates or local authority yet, and both once looked up (FR-12.3,
   FR-12.6, Alembic 051), marked postcode_retired when only Royal Mail's
@@ -47,6 +47,9 @@ _UPSERT_SQL = f"""
                              (EXCLUDED.postcode, EXCLUDED.paon, EXCLUDED.saon) THEN s.floor_m2 END,
         epc_lodged_on = CASE WHEN (s.postcode, s.paon, s.saon) IS NOT DISTINCT FROM
                                   (EXCLUDED.postcode, EXCLUDED.paon, EXCLUDED.saon) THEN s.epc_lodged_on END,
+        epc_certificate_id = CASE WHEN (s.postcode, s.paon, s.saon) IS NOT DISTINCT FROM
+                                       (EXCLUDED.postcode, EXCLUDED.paon, EXCLUDED.saon)
+                                  THEN s.epc_certificate_id END,
         updated_at = now()
     WHERE ({", ".join(f"s.{c}" for c in _COLUMNS[1:])})
           IS DISTINCT FROM ({", ".join(f"EXCLUDED.{c}" for c in _COLUMNS[1:])})

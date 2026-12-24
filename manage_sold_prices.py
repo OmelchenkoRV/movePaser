@@ -14,6 +14,7 @@ Usage:
     python manage_sold_prices.py type --file FILE
     python manage_sold_prices.py condition LISTING_ID [LEVEL|none|auto] [--aspect ASPECT] [--note TEXT]
     python manage_sold_prices.py certificate LISTING_ID [NUMBER|none|auto]
+    python manage_sold_prices.py check-types [LISTING_ID] [--limit N]
     python manage_sold_prices.py backtest [--area-factor 0.95] [--own-epc] [--no-own-certificate] [--no-typical-area]
                                           [--no-certificate-area]
                                           [--area-cap 1.3 | --no-area-cap] [--trend]
@@ -81,6 +82,14 @@ certificate  a house's own Energy Performance Certificate (FR-12.17), which
              certificate is not stored, and read in full for its floor
              area); none, it has none; auto, matched by its address at
              the next areas run.
+check-types  the sales whose Land Registry type is not their certificate's
+             form (FR-12.18): of the sales that value a house (24 months),
+             or of a listing's own comparables. Reads the certificates not
+             read for their form yet, detached and semi-detached sales
+             first, at most --limit a run (300); run again for the rest.
+             A sale its certificate calls mid-terrace is listed; show
+             marks it, and show and backtest --certificate-type count it
+             as terraced.
 condition    a house's condition, layout, construction and use: what its
              descriptions and plans say (house_condition) and what was set
              by hand. With a level (touch_up, modernise, refurbish,
@@ -105,7 +114,9 @@ backtest     how far the valuation is from what houses really sold for
              --own-epc at the certificate area of the sale it is linked to
              (what a true area is worth), --no-own-certificate at its
              plan's or agent's area though its own certificate is known
-             (FR-12.17), --no-typical-area leaving a house with no
+             (FR-12.17), --certificate-type counting a sale its
+             certificate calls mid-terrace as terraced (FR-12.18),
+             --no-typical-area leaving a house with no
              area unvalued, as before the usual area of houses like it
              near it valued it, --no-certificate-area taking that usual
              area from listings near it only, not from its postcode's
@@ -167,6 +178,7 @@ import csv
 import os
 import re
 import sys
+from collections import Counter
 from datetime import date
 from typing import AsyncIterator, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -321,6 +333,8 @@ LISTING_PASSES = 2      # FR-12.10: a house's own postcode, then its street's ot
 BACKTEST_PROGRESS = 50  # houses valued between progress lines
 GIVE_UP = 20            # requests failing in a row before stopping
 VALUE_MONTHS = 24       # FR-12.4: the sales that value a house
+FORMS_LIMIT = 300       # FR-12.18: certificates check-types reads in a run
+CONFLICTS_LISTED = 40   # FR-12.18: mid-terraces check-types lists
 
 
 class _Failures:
@@ -536,6 +550,8 @@ async def hpi(repo: SoldPriceRepository, file: Optional[str] = None, month: Opti
 
 
 _TYPES = {"D": "detached", "S": "semi-detached", "T": "terraced", "F": "flat", "O": "other"}
+_FORM_TYPES = {"detached": "D", "semi-detached": "S", "mid-terrace": "T", "end-terrace": "T", "terraced": "T",
+               "flat": "F"}
 _LISTING_ID = re.compile(r"(?:properties/)?(\d{6,})")
 
 
@@ -590,6 +606,12 @@ _AREA_FROM = {"own certificate": "its own certificate",
               "typical": "the usual area of houses like it, none listed",
               "certificates": "the usual area of houses like it by its postcode's certificates, none listed",
               "capped": "capped: the listed area is far above the usual one"}
+
+
+def form_disagrees(kind: str, form: Optional[str]) -> bool:
+    """Whether a sale's Land Registry type is not its certificate's form
+    (certificate_form's words)."""
+    return bool(form) and _FORM_TYPES.get(form) != kind
 
 
 def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence[dict]) -> List[str]:
@@ -647,27 +669,38 @@ def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence
             lines.append(f"{c['sold_on']:%Y-%m-%d} {_pounds(c['price']):>9} {_pounds(c['price_today']):>9} "
                          f"{index:>6} {c['m2']:>6} {c['price_per_m2']:>6,.0f} {c['distance_km']:>5} "
                          f"{c['weight']:>6}  {c['address']}, {c['postcode']}"
-                         + (f" (its {c['same_as']})" if c["same_as"] else ""))
+                         + (f" (its {c['same_as']})" if c["same_as"] else "")
+                         + (f" ({c['certificate_form']} by its certificate)" if form_disagrees(
+                             c["property_type"], c.get("certificate_form")) else ""))
     return lines
 
 
-async def show(db, listing_id: str, radius: Optional[float] = None, tolerance: Optional[float] = None,
-               kind: Optional[str] = None, area_m2: Optional[float] = None) -> int:
-    """Print a house's estimate and its sold comparables (FR-12.8), at
-    area_m2 if given (its own certificate's, say). db is a pool or a
-    connection holding db/estimate_price.sql's functions."""
+async def _valued(db, listing_id: str, radius: Optional[float] = None, tolerance: Optional[float] = None,
+                  kind: Optional[str] = None, area_m2: Optional[float] = None, certificate_type: bool = False):
+    """A house's estimate and the sales it is valued from."""
     args = (listing_id, radius, tolerance, 3, True, kind)
     try:
-        estimate = await db.fetchrow("SELECT * FROM estimate_price($1, $2, $3, $4, $5, $6, p_area_m2 => $7::numeric)",
-                                     *args, area_m2)
+        estimate = await db.fetchrow(
+            """SELECT * FROM estimate_price($1, $2, $3, $4, $5, $6, p_area_m2 => $7::numeric,
+                                            p_certificate_type => $8::boolean)""", *args, area_m2, certificate_type)
         # An area given, or one the listing does not give (the usual one) or caps, is the one searched by.
         area = estimate["area_m2"] if estimate and estimate["area_from"] in (
             "given", "own certificate", "typical", "certificates", "capped") else None
-        comps = await db.fetch("SELECT * FROM sold_comps($1, $2, $3, $4, $5, $6, p_area_m2 => $7::numeric)",
-                               *args, area)
+        comps = await db.fetch(
+            """SELECT * FROM sold_comps($1, $2, $3, $4, $5, $6, p_area_m2 => $7::numeric,
+                                        p_certificate_type => $8::boolean)""", *args, area, certificate_type)
     except asyncpg.UndefinedFunctionError:
         raise UsageError("The valuation functions are not loaded: "
                          "sudo -u postgres psql -d \"$DB\" -f db/estimate_price.sql")
+    return estimate, comps
+
+
+async def show(db, listing_id: str, radius: Optional[float] = None, tolerance: Optional[float] = None,
+               kind: Optional[str] = None, area_m2: Optional[float] = None, certificate_type: bool = False) -> int:
+    """Print a house's estimate and its sold comparables (FR-12.8), at
+    area_m2 if given (its own certificate's, say). db is a pool or a
+    connection holding db/estimate_price.sql's functions."""
+    estimate, comps = await _valued(db, listing_id, radius, tolerance, kind, area_m2, certificate_type)
     for line in comparables_lines(listing_id, dict(estimate) if estimate else None, [dict(c) for c in comps]):
         print(line)
     print(ATTRIBUTION)
@@ -816,6 +849,53 @@ async def house_certificate_cmd(epc: EpcRepository, listing_id: str, value: Opti
     return 0
 
 
+async def check_types(epc: EpcRepository, listing_id: Optional[str] = None, limit: int = FORMS_LIMIT) -> int:
+    """FR-12.18: list the sales whose Land Registry type is not their
+    certificate's form, of those that value a house, or a listing's
+    comparables; the forms not known yet are read first."""
+    linked = await epc.link_sales()
+    if linked:
+        print(f"{linked:,} sales linked to the certificate their floor area came from")
+    since, sales, what = _months_ago(VALUE_MONTHS), None, "house sales"
+    if listing_id:
+        estimate, comps = await _valued(epc.pool, listing_id)
+        if not estimate:
+            raise UsageError(f"{listing_id}: no such listing, or it has no area to value")
+        sales, what = [c["transaction_id"] for c in comps], f"sales {listing_id} is valued from"
+        since = min([since, *(c["sold_on"] for c in comps)])
+    waiting = await epc.forms_to_read(since, sales)
+    if waiting:
+        failures, read = _Failures(), 0
+        async with epc_client() as client:
+            fetch = _area_reader(client, failures, "their form")
+            for certificate_id in waiting[:limit]:
+                try:
+                    found = await fetch(certificate_id)
+                except NotNow:
+                    continue
+                await epc.store_details(certificate_id, found if isinstance(found, Details)
+                                        else Details(found, None, None, None))
+                read += 1
+        left = len(waiting) - read
+        print(f"{read:,} certificates read for their form" + (f", {left:,} still to read: run again" if left else "")
+              + (f" ({failures.total:,} requests failed)" if failures.total else ""))
+    checked, conflicts = await epc.type_conflicts(since, sales)
+    share = f" ({100 * len(conflicts) / checked:.0f}%)" if checked else ""
+    print(f"{checked:,} {what} checked against their certificates: {len(conflicts):,} disagree{share}")
+    for (kind, form), n in Counter((c["property_type"], c["form"]) for c in conflicts).most_common():
+        print(f"  {n:>5,} registered {_TYPES[kind]}, {form} by the certificate")
+    mid = [c for c in conflicts if c["form"] == "mid-terrace"]
+    if mid:
+        print("Mid-terraces registered detached or semi-detached, which --certificate-type counts as terraced:")
+    for c in mid[:CONFLICTS_LISTED]:
+        address = " ".join(p for p in (c["saon"], c["paon"], c["street"]) if p)
+        print(f"  {c['sold_on']:%Y-%m-%d} {_pounds(c['price']):>9}  {address}, {c['postcode']}")
+    if len(mid) > CONFLICTS_LISTED:
+        print(f"  and {len(mid) - CONFLICTS_LISTED:,} more")
+    print(ATTRIBUTION)
+    return 0
+
+
 def _pct(value) -> str:
     return "-" if value is None else f"{100 * float(value):+.1f}%"
 
@@ -823,12 +903,13 @@ def _pct(value) -> str:
 def _variant(area_factor: float, own_epc: bool, typical_area: bool, area_cap: Optional[float],
              trend: bool = False, estate: bool = False, estate_km: float = ESTATE_KM,
              estate_k: float = ESTATE_K, certificate_area: bool = True,
-             street_cap: Optional[float] = None, own_certificate: bool = True) -> str:
+             street_cap: Optional[float] = None, own_certificate: bool = True,
+             certificate_type: bool = False) -> str:
     cap = [] if area_cap == AREA_CAP else ["no cap"] if not area_cap else [f"cap {area_cap:g}"]
     near = (["estate" + (f" {estate_km:g} km" if estate_km != ESTATE_KM else "")
              + (f" k {estate_k:g}" if estate_k != ESTATE_K else "")] if estate else [])
     parts = ([f"area {area_factor:g}"] if area_factor != 1 else []) + (["own epc"] if own_epc else []) \
-        + ([] if own_certificate else ["no own certificate"]) \
+        + ([] if own_certificate else ["no own certificate"]) + (["certificate type"] if certificate_type else []) \
         + ([] if typical_area else ["no typical area"]) + ([] if certificate_area else ["no certificate area"]) \
         + cap + (["trend"] if trend else []) + near + ([f"street cap {street_cap:g}"] if street_cap else [])
     return ", ".join(parts) or "current"
@@ -865,12 +946,12 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
                    trend: bool = False, calibrate: bool = False, estate: bool = False,
                    estate_km: float = ESTATE_KM, estate_k: float = ESTATE_K,
                    certificate_area: bool = True, street_cap: Optional[float] = None,
-                   own_certificate: bool = True) -> int:
+                   own_certificate: bool = True, certificate_type: bool = False) -> int:
     """Value each sold house as at the day its sale was agreed and compare
     the estimate with the price it sold for."""
     repo = BacktestRepository(db)
     variant = _variant(area_factor, own_epc, typical_area, area_cap, trend, estate, estate_km, estate_k,
-                       certificate_area, street_cap, own_certificate)
+                       certificate_area, street_cap, own_certificate, certificate_type)
     if calibrate and variant != "current":
         raise UsageError("--calibrate stores the model as it is: run it without the variant's options")
     try:
@@ -887,7 +968,8 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
     for n, pair in enumerate(pairs, start=1):
         value = await repo.value(pair["listing_id"], pair["agreed_on"], area_factor,
                                  pair["epc_m2"] if own_epc else None, typical_area, area_cap, trend,
-                                 estate, estate_km, estate_k, certificate_area, cap, own_certificate)
+                                 estate, estate_km, estate_k, certificate_area, cap, own_certificate,
+                                 certificate_type)
         rows.append({**pair, **(value or {})})
         if n % BACKTEST_PROGRESS == 0:
             print(f"  {n:,} of {len(pairs):,} valued")
@@ -1047,6 +1129,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the sales' type, if the listing names none; O: not from house sales")
     sh.add_argument("--area", type=float, metavar="M2",
                     help="value at this area, as a certificate measures it (its own certificate's, say)")
+    ct = sub.add_parser("check-types", help="the sales whose type is not their certificate's form")
+    ct.add_argument("listing_id", nargs="?", help="only the sales this listing is valued from")
+    ct.add_argument("--limit", type=int, default=FORMS_LIMIT,
+                    help=f"read at most this many certificates (default {FORMS_LIMIT})")
     ty = sub.add_parser("type", help="set the Land Registry type of a listing's house by hand")
     ty.add_argument("listing_id", nargs="?")
     ty.add_argument("kind", nargs="?", metavar="D|S|T|F|O|none")
@@ -1092,6 +1178,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="store the calibration as valuation.calibration, for estimate_price to apply")
     bt.add_argument("--worst", type=int, default=5, help="list this many furthest out (default 5)")
     bt.add_argument("--limit", type=int, help="value only the first N houses")
+    for p in (sh, bt):
+        p.add_argument("--certificate-type", action="store_true",
+                       help="count a sale its certificate calls mid-terrace as terraced")
     sub.add_parser("summary", help="the sales stored, by postcode district")
     return parser
 
@@ -1112,15 +1201,19 @@ async def run(args) -> int:
         if args.command == "hpi":
             return await hpi(repo, args.file, args.month)
         if args.command == "show":
-            return await show(pool, args.listing_id, args.radius, args.tolerance, args.type, args.area)
+            return await show(pool, args.listing_id, args.radius, args.tolerance, args.type, args.area,
+                              args.certificate_type)
         if args.command == "backtest":
             return await backtest(pool, args.area_factor, args.worst, args.limit, args.own_epc, args.typical_area,
                                   args.area_cap, args.trend, args.calibrate, args.estate, args.estate_km,
-                                  args.estate_k, args.certificate_area, args.street_cap, args.own_certificate)
+                                  args.estate_k, args.certificate_area, args.street_cap, args.own_certificate,
+                                  args.certificate_type)
         if args.command == "condition":
             return await house_condition_cmd(pool, args.listing_id, args.level, args.aspect, args.note)
         if args.command == "certificate":
             return await house_certificate_cmd(EpcRepository(pool), args.listing_id, args.value)
+        if args.command == "check-types":
+            return await check_types(EpcRepository(pool), args.listing_id, args.limit)
         if args.command == "type":
             if not args.file and not args.listing_id:
                 raise UsageError("Name a listing and its type, or --file")

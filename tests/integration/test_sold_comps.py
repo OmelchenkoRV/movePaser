@@ -808,6 +808,8 @@ async def test_the_backtest_values_a_sold_house_as_at_its_sale_agreed(pool, fn, 
     await cli.backtest(fn, own_certificate=False, worst=1)
     out = capsys.readouterr().out
     assert "Backtest no own certificate:" in out and "valued (plan)" in out
+    await cli.backtest(fn, certificate_type=True, worst=0)
+    assert "Backtest certificate type:" in capsys.readouterr().out
 
     # A second sale that fits leaves the house out: only certain pairs count.
     await _sale(fn, 405000, 90, street="ITEST CIRCUIT ROAD", paon="20", km=0.1, months=1)
@@ -1208,3 +1210,80 @@ async def test_fr1217_a_house_with_a_number_is_matched_to_its_own_certificate(po
         await pool.execute("UPDATE dwellings SET epc_certificate_id = NULL WHERE epc_certificate_id LIKE 'itest-own-%'")
         await pool.execute("DELETE FROM epc_certificates WHERE certificate_id LIKE 'itest-own-%'")
         await pool.execute("DELETE FROM epc_postcodes WHERE postcode LIKE 'ZY8 %'")
+
+
+FORMS = {    # what reading each sale's certificate in full finds
+    "itest-type-1": ("Mid-Terrace", 90), "itest-type-2": ("Semi-Detached", 92), "itest-type-3": ("End-Terrace", 95),
+}
+
+
+class _FormClient:
+    def __init__(self, asked):
+        self.asked = asked
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def details(self, certificate_id):
+        self.asked.append(certificate_id)
+        form, m2 = FORMS[certificate_id]
+        return details_of({"total_floor_area": m2, "built_form": form, "property_type": "House"})
+
+
+async def test_fr1218_a_sale_s_type_is_checked_against_its_certificate(pool, fn, capsys, monkeypatch):  # noqa: F811
+    me = await _semi(pool, fn)                  # valued from semis at 1 to 4 Itest Road, 90 to 98 m²
+    for n, (_, m2) in enumerate(FORMS.values(), start=1):      # sized before Alembic 065: no certificate kept
+        await fn.execute(
+            """INSERT INTO epc_certificates (certificate_id, postcode, address1, floor_m2, lodged_on, details_at)
+               VALUES ($1, 'ZZ9 9AA', $2, $3, '2024-05-01', now())""", f"itest-type-{n}", f"{n} Itest Road", m2)
+        await fn.execute("UPDATE sold_prices SET epc_lodged_on = '2024-05-01' WHERE paon = $1 AND street = 'ITEST ROAD'",
+                         str(n))
+    asked, epc = [], EpcRepository(fn)
+    monkeypatch.setattr(cli, "epc_client", lambda: _FormClient(asked))
+    before = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    changed = await fn.fetchval("SELECT max(updated_at) FROM sold_prices")
+
+    # The certificate each was sized by is found, and at most --limit read; the next run reads the rest.
+    await cli.check_types(epc, me, limit=2)
+    out = capsys.readouterr().out
+    assert "3 sales linked to the certificate" in out and "2 certificates read for their form, 1 still to read" in out
+    await cli.check_types(epc, me)
+    out = capsys.readouterr().out
+    assert sorted(asked) == sorted(FORMS)
+    assert f"3 sales {me} is valued from checked against their certificates: 2 disagree (67%)" in out
+    assert "1 registered semi-detached, mid-terrace by the certificate" in out
+    assert "1 registered semi-detached, end-terrace by the certificate" in out
+    assert "£380,000  1 ITEST ROAD, ZZ9 9AA" in out and "3 ITEST ROAD" not in out     # only a mid-terrace is listed
+    assert await fn.fetchval("SELECT max(updated_at) FROM sold_prices") == changed    # no postcode searched again
+
+    # Flagged, and nothing changed: show marks both, the estimate is as it was.
+    assert (await fn.fetchrow("SELECT * FROM estimate_price($1)", me))["estimate"] == before["estimate"]
+    await cli.show(fn, me)
+    out = capsys.readouterr().out
+    assert "1 ITEST ROAD, ZZ9 9AA (mid-terrace by its certificate)" in out
+    assert "3 ITEST ROAD, ZZ9 9AA (end-terrace by its certificate)" in out
+    assert "2 ITEST ROAD, ZZ9 9AA\n" in out
+
+    # Asked, the mid-terrace is no comparable of a semi, but one of a terraced house; the end of terrace stays.
+    async def numbers(kind, on):
+        rows = await fn.fetch("SELECT address FROM sold_comps($1, 1.0, 0.15, p_type => $2, p_certificate_type => $3)",
+                              me, kind, on)
+        return sorted(r["address"].split()[0] for r in rows)
+    assert (await numbers("S", False), await numbers("S", True)) == (["1", "2", "3", "4"], ["2", "3", "4"])
+    assert (await numbers("T", False), await numbers("T", True)) == (["20"], ["1", "20"])
+    typed = await fn.fetchrow("SELECT * FROM estimate_price($1, p_certificate_type => true)", me)
+    assert (before["sold_comps"], typed["sold_comps"]) == (4, 3)
+    await cli.show(fn, me, certificate_type=True)
+    assert "1 ITEST ROAD" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("form, kind, words", [
+    ("Mid-Terrace", "T", "mid-terrace"), ("Enclosed Mid-Terrace", "T", "mid-terrace"), ("4", "T", "mid-terrace"),
+    ("End-Terrace", "T", "end-terrace"), ("Enclosed End-Terrace", "T", "end-terrace"), ("3", "T", "end-terrace"),
+    ("Semi-Detached", "S", "semi-detached"), ("Mid-Terrace", "F", "flat"), ("NO DATA!", None, None),
+])
+async def test_fr1218_a_certificate_s_form_in_words(fn, form, kind, words):  # noqa: F811
+    assert await fn.fetchval("SELECT certificate_form($1, $2)", form, kind) == words
