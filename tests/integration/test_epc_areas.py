@@ -81,6 +81,10 @@ async def test_ac56_a_sale_takes_its_latest_certificate_s_area_and_one_without_k
     assert await _areas(pool) == {IDS[0]: (97.1, date(2024, 2, 1)), IDS[1]: (None, None), IDS[2]: (None, None),
                                   IDS[3]: (None, None), IDS[4]: (None, None)}
 
+    # The sale keeps which certificate that was (FR-12.18).
+    assert await pool.fetchval("SELECT epc_certificate_id FROM sold_prices WHERE transaction_id = $1::uuid",
+                               IDS[0]) == "itest-new"
+
     # Only the certificate chosen is read in full, and nothing is asked twice: a second run asks for nothing.
     await cli.areas(repo, EpcRepository(pool), ["ZZ9"], None, None)
     assert epc == ["ZZ9 9AA", "ZZ9 9AB", "itest-new"]

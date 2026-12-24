@@ -35,7 +35,7 @@ PROPERTY_TYPES = ("D", "S", "T", "F", "O")
 CATEGORIES = ("A", "B")
 STATUSES = ("A", "C", "D")
 
-# The outward code of a UK postcode: RG30 of "RG30 3HN".
+# The outward code of a UK postcode: RG30 of "RG30 9ZZ".
 _OUTWARD = re.compile(r"^[A-Z]{1,2}[0-9][0-9A-Z]?$")
 
 
@@ -44,8 +44,8 @@ def yearly_url(year: int) -> str:
 
 
 def district(postcode: Optional[str]) -> Optional[str]:
-    """The postcode district, the outward code: 'RG30' of 'RG30 3HN',
-    'rg303hn' or 'RG30' alone; None for no postcode or a malformed one."""
+    """The postcode district, the outward code: 'RG30' of 'RG30 9ZZ',
+    'rg309zz' or 'RG30' alone; None for no postcode or a malformed one."""
     compact = "".join((postcode or "").upper().split())
     if _OUTWARD.match(compact):
         return compact

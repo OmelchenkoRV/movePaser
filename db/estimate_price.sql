@@ -9,6 +9,7 @@
 --   SELECT * FROM estimate_price('93547062', p_living => false);           -- by total area instead
 --   SELECT * FROM estimate_price('93547062', p_street_cap => 1.1);         -- at most 1.1 × its street's highest
 --   SELECT * FROM estimate_price('93547062', p_own_certificate => false);  -- at its plan's area, not its EPC's
+--   SELECT * FROM estimate_price('93547062', p_certificate_type => true);  -- mid-terraces by their EPC's form
 --   SELECT * FROM offer_price('93547062', p_refurb_cost => 27000);          -- the most to offer (below)
 --   SELECT * FROM refurb_estimate('93547062');                             -- the works its viewings found
 --
@@ -133,6 +134,14 @@
 -- default: backtest --street-cap measures it, and reports how the houses
 -- valued above their street's highest sale sold.
 --
+-- p_certificate_type (FR-12.18) takes a sale registered as detached or
+-- semi-detached whose certificate says mid-terrace for a terraced one, in
+-- sold_comps too: the register's type is what the conveyancer wrote, and a
+-- house in the middle of a terrace of four was registered semi-detached.
+-- Only that counts: a semi-detached house and an end of terrace are often
+-- one house by two names. Off by default: backtest --certificate-type
+-- measures it.
+--
 -- The asking prices near a house (neighbour_comps) are searched only when
 -- too few sales are found; asking_comps is NULL when they were not.
 
@@ -163,6 +172,9 @@ DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision,
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
                                        numeric, boolean, numeric, boolean, numeric, boolean, double precision,
                                        numeric, numeric, numeric, boolean, numeric, boolean);
+DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
+                                       numeric, boolean, numeric, boolean, numeric, boolean, double precision,
+                                       numeric, numeric, numeric, boolean, numeric, boolean, boolean);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
                                    numeric);
@@ -170,6 +182,9 @@ DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, int
                                    numeric, numeric);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
                                    numeric, numeric, boolean);
+DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
+                                   numeric, numeric, boolean, boolean);
+DROP FUNCTION IF EXISTS certificate_form(text, text);
 DROP FUNCTION IF EXISTS typical_area(text, boolean, text, integer);
 DROP FUNCTION IF EXISTS typical_area(text, boolean, text, integer, boolean);
 DROP FUNCTION IF EXISTS certificate_area(text, text, integer);
@@ -524,6 +539,25 @@ LIMIT 1;
 $$;
 
 
+-- A certificate's house in words, from its built form and the D, S, T or F
+-- they make (epc_certificates.kind): flat, detached, semi-detached,
+-- mid-terrace or end-terrace, the register giving the form by name
+-- ("Mid-Terrace", "Enclosed Mid-Terrace") or by its schemas' code. NULL
+-- when it says neither.
+CREATE FUNCTION certificate_form(p_built_form text, p_kind text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+SELECT CASE
+    WHEN p_kind = 'F' THEN 'flat'
+    WHEN p_kind = 'D' THEN 'detached'
+    WHEN p_kind = 'S' THEN 'semi-detached'
+    WHEN p_kind = 'T' AND (f ~ 'mid' OR f IN ('4', '6')) THEN 'mid-terrace'
+    WHEN p_kind = 'T' AND (f ~ 'end' OR f IN ('3', '5')) THEN 'end-terrace'
+    WHEN p_kind = 'T' THEN 'terraced'
+END
+-- "Enclosed End-Terrace": the word enclosed is not the end
+FROM (SELECT replace(lower(trim(p_built_form)), 'enclosed', '') AS f) x
+$$;
+
+
 -- The sales near a house (FR-12.4): category A, of its property type, from
 -- the last p_months, with a certificate's floor area within the tolerance
 -- of the house's area, nearest first. With no radius or tolerance passed it
@@ -547,6 +581,9 @@ $$;
 --
 -- p_area_m2 searches by an area given in the certificates' measure
 -- instead of the house's (estimate_price passes the one it values).
+--
+-- certificate_form is a sale's by its certificate (FR-12.18), once read;
+-- p_certificate_type searches by it where it says mid-terrace.
 CREATE FUNCTION sold_comps(
     p_listing_id text,
     p_radius_km  double precision DEFAULT NULL,  -- NULL: 1 km, widened when too few
@@ -558,7 +595,8 @@ CREATE FUNCTION sold_comps(
     p_as_of      date             DEFAULT NULL,  -- value as at this day; NULL: today
     p_area_factor numeric         DEFAULT 1,     -- the house's area in the certificates' measure: area × this
     p_area_m2    numeric          DEFAULT NULL,  -- an area to search by instead, in the certificates' measure
-    p_trend      boolean          DEFAULT false  -- carry the index on to the day valued at its recent pace
+    p_trend      boolean          DEFAULT false, -- carry the index on to the day valued at its recent pace
+    p_certificate_type boolean    DEFAULT false  -- a sale its certificate calls mid-terrace is terraced (FR-12.18)
 ) RETURNS TABLE (
     transaction_id uuid,
     address        text,
@@ -576,7 +614,8 @@ CREATE FUNCTION sold_comps(
     weight         numeric,     -- what it counts for in estimate_price's figures
     radius_km      double precision,
     size_tol       double precision,
-    trend_change   numeric      -- % p_trend adds past the index's latest month; NULL: not asked or no index
+    trend_change   numeric,     -- % p_trend adds past the index's latest month; NULL: not asked or no index
+    certificate_form text       -- its certificate's form, certificate_form's words; NULL: not read
 ) LANGUAGE sql STABLE AS $$
 WITH me AS (
     SELECT s.latitude, s.longitude,
@@ -600,7 +639,7 @@ WITH me AS (
 ), widest AS (
     SELECT max(km) AS km, max(tol) AS tol FROM steps
 ), near AS (
-    SELECT sp.*, me.m2 AS my_m2, idx.then_hpi, idx.now_hpi, idx.trend,
+    SELECT sp.*, certificate_form(ec.built_form, ec.kind) AS form, me.m2 AS my_m2, idx.then_hpi, idx.now_hpi, idx.trend,
            CASE WHEN sp.postcode = me.postcode THEN 'postcode'
                 WHEN street_key(sp.street) = me.street THEN 'street' END AS same_as,
            sp.price * coalesce(idx.now_hpi / idx.then_hpi, 1) * coalesce(idx.trend, 1) AS today,
@@ -611,6 +650,7 @@ WITH me AS (
     FROM sold_prices sp
     CROSS JOIN me
     CROSS JOIN widest w
+    LEFT JOIN epc_certificates ec ON ec.certificate_id = sp.epc_certificate_id
     LEFT JOIN LATERAL (         -- the index of its type, else of all properties, as published by then
         SELECT (SELECT h.hpi FROM house_price_index h
                 WHERE h.area_code = sp.area_code AND h.property_type = k.t AND h.month <= sp.sold_on
@@ -634,7 +674,9 @@ WITH me AS (
         ORDER BY k.o
         LIMIT 1
     ) idx ON true
-    WHERE sp.property_type = me.kind
+    WHERE CASE WHEN p_certificate_type AND sp.property_type IN ('D', 'S')
+                    AND certificate_form(ec.built_form, ec.kind) = 'mid-terrace'
+               THEN 'T' ELSE sp.property_type END = me.kind
       AND me.kind <> 'O'               -- other: not valued from house sales
       AND sp.category = 'A'
       AND sp.sold_on >= coalesce(p_as_of, current_date) - make_interval(months => p_months)
@@ -671,7 +713,8 @@ SELECT n.transaction_id,
        round((CASE WHEN n.same_as IS NOT NULL THEN 2 ELSE 1 END / (1 + n.km))::numeric, 3),
        c.km,
        c.tol,
-       round(100 * (n.trend - 1), 1)
+       round(100 * (n.trend - 1), 1),
+       n.form
 FROM near n
 CROSS JOIN chosen c
 WHERE n.km <= c.km AND n.floor_m2 BETWEEN n.my_m2 * (1 - c.tol) AND n.my_m2 * (1 + c.tol)
@@ -773,7 +816,8 @@ CREATE FUNCTION estimate_price(
     p_works_per_m2 numeric        DEFAULT NULL,  -- or their cost per m² of the area valued
     p_certificate_area boolean    DEFAULT true,  -- typical_area from the postcode's certificates first
     p_street_cap numeric          DEFAULT NULL,  -- an estimate from sales at most this × its street's highest sale
-    p_own_certificate boolean     DEFAULT true   -- value at its own certificate's area, when known (FR-12.17)
+    p_own_certificate boolean     DEFAULT true,  -- value at its own certificate's area, when known (FR-12.17)
+    p_certificate_type boolean    DEFAULT false  -- sold_comps' p_certificate_type (FR-12.18)
 ) RETURNS TABLE (
     listing_id          text,
     asking_price        bigint,
@@ -876,7 +920,7 @@ WITH listed AS (
            sum(sc.weight) OVER () AS total
     FROM me
     CROSS JOIN LATERAL sold_comps(p_listing_id, p_radius_km, p_size_tol, p_min_comps, p_living, p_type, 24, p_as_of,
-                                  1, me.m2 * me.factor, p_trend) sc
+                                  1, me.m2 * me.factor, p_trend, p_certificate_type) sc
 ), sold AS (                    -- weighted quartiles (FR-12.7)
     SELECT count(*)::int AS n,
            min(r.price_per_m2) FILTER (WHERE r.cum >= 0.25 * r.total) AS q1,

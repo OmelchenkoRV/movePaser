@@ -29,6 +29,12 @@ a detached, semi-detached or terraced house (VALUED_TYPES) since a date.
   set_house_certificate sets one by hand, which a match leaves alone;
   house_certificate gives a listing's house's. estimate_price values the
   house at its area.
+- link_sales, forms_to_read and type_conflicts: a sale's type against its
+  certificate's form (FR-12.18, Alembic 065). match keeps which
+  certificate sized a sale; link_sales finds it for those sized before,
+  forms_to_read gives the certificates of the sales that value a house not
+  read for their form yet, and type_conflicts the sales whose type is not
+  their certificate's (certificate_form in db/estimate_price.sql).
 """
 from collections import defaultdict
 from datetime import date
@@ -305,17 +311,81 @@ class EpcRepository:
                             known[c.certificate_id] = (area, True)
                             read += 1
                         if area:
-                            found.append((sale["transaction_id"], area, c.lodged_on))
+                            found.append((sale["transaction_id"], area, c.lodged_on, c.certificate_id))
                             break
                 if found:
                     await conn.execute(
-                        """UPDATE sold_prices s SET floor_m2 = f.area, epc_lodged_on = f.lodged, updated_at = now()
-                           FROM unnest($1::uuid[], $2::numeric[], $3::date[]) AS f(id, area, lodged)
-                           WHERE s.transaction_id = f.id""",
-                        [f[0] for f in found], [f[1] for f in found], [f[2] for f in found])
+                        """UPDATE sold_prices s SET floor_m2 = f.area, epc_lodged_on = f.lodged,
+                                                    epc_certificate_id = f.certificate, updated_at = now()
+                           FROM unnest($1::uuid[], $2::numeric[], $3::date[], $4::text[])
+                                AS f(id, area, lodged, certificate)
+                           WHERE s.transaction_id = f.id""", *[list(column) for column in zip(*found)])
             looked += len(sales)
             matched += len(found)
         return looked, matched, read
+
+    async def link_sales(self) -> int:
+        """Give each sale sized before Alembic 065 the certificate its floor
+        area came from: of its address, lodged on the day and of the area
+        stored with it. Returns the sales given one."""
+        unlinked = "floor_m2 IS NOT NULL AND epc_lodged_on IS NOT NULL AND epc_certificate_id IS NULL"
+        postcodes = [r["postcode"] for r in await self.pool.fetch(
+            f"SELECT DISTINCT postcode FROM sold_prices WHERE {unlinked} ORDER BY 1")]
+        linked = 0
+        for start in range(0, len(postcodes), MATCH_CHUNK):
+            chunk = postcodes[start:start + MATCH_CHUNK]
+            certificates: Dict[Tuple, List[Certificate]] = defaultdict(list)
+            for r in await self.pool.fetch(
+                    f"""SELECT {', '.join(_CERT_COLUMNS)} FROM epc_certificates
+                        WHERE postcode = ANY($1::text[]) AND floor_m2 IS NOT NULL""", chunk):
+                certificates[(r["postcode"], r["lodged_on"], r["floor_m2"])].append(Certificate(**dict(r)))
+            found = []
+            for s in await self.pool.fetch(
+                    f"""SELECT transaction_id, postcode, paon, saon, street, floor_m2, epc_lodged_on
+                        FROM sold_prices WHERE {unlinked} AND postcode = ANY($1::text[])""", chunk):
+                mine = next((c for c in certificates.get((s["postcode"], s["epc_lodged_on"], s["floor_m2"]), ())
+                             if is_certificate_of(c, s["paon"], s["saon"], s["street"])), None)
+                if mine:
+                    found.append((s["transaction_id"], mine.certificate_id))
+            if found:       # updated_at stays: the sale itself did not change (postcodes_to_fetch)
+                await self.pool.execute(
+                    """UPDATE sold_prices s SET epc_certificate_id = f.certificate
+                       FROM unnest($1::uuid[], $2::text[]) AS f(id, certificate)
+                       WHERE s.transaction_id = f.id""", *[list(column) for column in zip(*found)])
+            linked += len(found)
+        return linked
+
+    async def forms_to_read(self, since: date, sales: Optional[Sequence] = None) -> List[str]:
+        """The certificates not read for their form yet of the sales that
+        value a house since a date, or of these sales only (transaction
+        IDs): those registered detached or semi-detached first, as only
+        theirs can change what a house is valued from, the latest first."""
+        rows = await self.pool.fetch(
+            """SELECT c.certificate_id
+               FROM sold_prices s
+               JOIN epc_certificates c ON c.certificate_id = s.epc_certificate_id
+               WHERE c.form_read_at IS NULL AND s.category = 'A' AND s.property_type = ANY($1::text[])
+                 AND s.sold_on >= $2 AND ($3::uuid[] IS NULL OR s.transaction_id = ANY($3::uuid[]))
+               GROUP BY c.certificate_id
+               ORDER BY bool_or(s.property_type IN ('D', 'S')) DESC, max(s.sold_on) DESC, c.certificate_id""",
+            list(VALUED_TYPES), since, None if sales is None else list(sales))
+        return [r["certificate_id"] for r in rows]
+
+    async def type_conflicts(self, since: date, sales: Optional[Sequence] = None) -> Tuple[int, List[Dict]]:
+        """The sales that value a house since a date (or these only) whose
+        certificate's form was read: how many, and those whose type is not
+        their certificate's, the latest first."""
+        rows = await self.pool.fetch(
+            """SELECT s.transaction_id, s.sold_on, s.price, s.paon, s.saon, s.street, s.postcode,
+                      s.property_type::text AS property_type, c.kind,
+                      certificate_form(c.built_form, c.kind) AS form
+               FROM sold_prices s
+               JOIN epc_certificates c ON c.certificate_id = s.epc_certificate_id
+               WHERE c.kind IS NOT NULL AND s.category = 'A' AND s.property_type = ANY($1::text[])
+                 AND s.sold_on >= $2 AND ($3::uuid[] IS NULL OR s.transaction_id = ANY($3::uuid[]))
+               ORDER BY s.sold_on DESC, s.transaction_id""",
+            list(VALUED_TYPES), since, None if sales is None else list(sales))
+        return len(rows), [dict(r) for r in rows if r["kind"] != r["property_type"]]
 
     async def read_area(self, conn, certificate_id: str, fetch_area: FetchArea) -> Optional[float]:
         """Read a certificate in full through fetch_area and store what it
