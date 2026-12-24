@@ -5,7 +5,7 @@ the GOV.UK "Get energy performance of buildings data" service.
 Every request is a GET with the bearer token from the account page of the
 service (EPC_API_TOKEN) and Accept: application/json:
 
-    GET /api/domestic/search?postcode=RG30 3HN&page_size=5000&current_page=1
+    GET /api/domestic/search?postcode=RG30 9ZZ&page_size=5000&current_page=1
         the domestic certificates of a postcode: certificateNumber,
         addressLine1 to addressLine4, postcode, registrationDate, uprn ...;
         404 when it has none; more than page_size come in pages

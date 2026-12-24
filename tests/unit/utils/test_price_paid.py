@@ -48,7 +48,7 @@ def test_a_malformed_row_is_refused(changes, problem):
 
 
 @pytest.mark.parametrize("postcode, outward", [
-    ("RG30 3HN", "RG30"), ("rg303hn", "RG30"), ("RG30", "RG30"), ("RG1 6DD", "RG1"), ("EC1A 1BB", "EC1A"),
+    ("RG30 9ZZ", "RG30"), ("rg309zz", "RG30"), ("RG30", "RG30"), ("RG1 6DD", "RG1"), ("EC1A 1BB", "EC1A"),
     ("W1A 1AA", "W1A"), ("", None), (None, None), ("NOT A POSTCODE", None),
 ])
 def test_the_district_is_the_outward_code(postcode, outward):
