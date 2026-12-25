@@ -810,6 +810,8 @@ async def test_the_backtest_values_a_sold_house_as_at_its_sale_agreed(pool, fn, 
     assert "Backtest no own certificate:" in out and "valued (plan)" in out
     await cli.backtest(fn, certificate_type=True, worst=0)
     assert "Backtest certificate type:" in capsys.readouterr().out
+    await cli.backtest(fn, typical_garage=False, worst=0)
+    assert "Backtest no typical garage:" in capsys.readouterr().out
 
     # A second sale that fits leaves the house out: only certain pairs count.
     await _sale(fn, 405000, 90, street="ITEST CIRCUIT ROAD", paon="20", km=0.1, months=1)
@@ -1287,3 +1289,70 @@ async def test_fr1218_a_sale_s_type_is_checked_against_its_certificate(pool, fn,
 ])
 async def test_fr1218_a_certificate_s_form_in_words(fn, form, kind, words):  # noqa: F811
     assert await fn.fetchval("SELECT certificate_form($1, $2)", form, kind) == words
+
+
+GARAGE = '[{"kind": "living", "name": "Lounge"}, {"kind": "garage", "name": "Garage"}]'
+
+
+async def _plan_of(conn, listing_id, *, rooms=GARAGE, graph=None, out=False, printed=None, sqft=1062):
+    """The listing's plan: its rooms, room graph, and whether its total leaves the garage out."""
+    await conn.execute("""UPDATE listing_floorplans SET rooms = $2::jsonb, room_graph = $3::jsonb, area_sqft = $6,
+                                 area_excludes_garage = $4, area_garage_sqft = $5
+                          WHERE listing_id = $1""", listing_id, rooms, graph, out, printed, sqft)
+
+
+async def test_fr1219_a_garage_the_plan_gives_no_size_for_comes_off_the_area(pool, fn, capsys):  # noqa: F811
+    me = await _semi(pool, fn)
+    assert await fn.fetchval("SELECT garage_to_take_off($1)", me) is None       # no garage on its plan
+    await _plan_of(fn, me)                                     # 1,062 sq ft (98.7 m²), its garage unsized
+    stored = await fn.fetchval("SELECT living_sqft FROM v_plan_sizes WHERE listing_id = $1", me)
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (found["area_from"], found["garage_m2"], float(found["area_m2"])) == \
+        ("plan less garage", Decimal("12.5"), pytest.approx(1062 / 10.764 - 12.5, abs=0.06))
+    # Valued from the sales of that size, as sold_comps lists them; left in when asked; the total area keeps it.
+    comps = await fn.fetch("SELECT address FROM sold_comps($1)", me)
+    assert found["sold_comps"] == len(comps)
+    left = await fn.fetchrow("SELECT * FROM estimate_price($1, p_typical_garage => false)", me)
+    assert (left["area_from"], left["garage_m2"], float(left["area_m2"])) == ("plan", None, 98.7)
+    assert left["estimate"] > found["estimate"]
+    total = await fn.fetchrow("SELECT * FROM estimate_price($1, p_living => false)", me)
+    assert (total["area_from"], float(total["area_m2"])) == ("plan", 98.7)
+    # The stored living area, which listings are matched by, stays.
+    assert stored == 1062 == await fn.fetchval("SELECT living_sqft FROM v_plan_sizes WHERE listing_id = $1", me)
+
+    await cli.show(fn, me)
+    out = capsys.readouterr().out
+    assert "of 86.2 m² (its plan less a typical garage, as the plan gives its garage no size: approximate)" in out
+    # Its own certificate's area comes first.
+    await _own_certificate(fn, me)
+    own = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (own["area_from"], own["garage_m2"]) == ("own certificate", None)
+
+
+@pytest.mark.parametrize("plan, off", [
+    (dict(rooms='[{"kind": "garage", "size_m": [5.0, 2.5]}]'), False),                        # taken off already
+    (dict(printed=150), False),
+    (dict(out=True), False),                                                                  # the total leaves it out
+    (dict(rooms='[{"kind": "garage", "name": "Garage Conversion"}]'), False),
+    (dict(sqft=500), False),                                                                  # over a quarter of it
+    (dict(rooms="[]", graph='{"floors": [{"rooms": ["Integral Garage", "Hall"]}]}'), True),   # only the graph saw it
+    (dict(rooms="[]", graph='{"floors": [{"rooms": ["Former Garage"]}]}'), False),
+    (dict(rooms="[]", graph='{"is_floorplan": false}'), False),
+])
+async def test_fr1219_which_garages_come_off(pool, fn, plan, off):  # noqa: F811
+    me = await _semi(pool, fn)
+    await _plan_of(fn, me, **plan)
+    assert (await fn.fetchval("SELECT garage_to_take_off($1)", me) is not None) is off
+
+
+async def test_fr1219_the_typical_garage_is_the_plans_median(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)
+    assert await fn.fetchval("SELECT typical_garage_m2()") == Decimal("12.5")    # none sized yet
+    await fn.execute(
+        """INSERT INTO listing_floorplans (listing_id, image_key, source_url, area_sqft, area_source, rooms,
+                                           area_excludes_garage)
+           SELECT $1, 'itest-garage-' || n, 'https://media/itest', 1000, 'TOTAL',
+                  jsonb_build_array(jsonb_build_object('kind', 'garage', 'size_m',
+                      jsonb_build_array(CASE WHEN n > 20 THEN 1 ELSE 5 END, 3))), false
+           FROM generate_series(1, 25) n""", me)                                 # 20 of 15 m², 5 misread at 3 m²
+    assert await fn.fetchval("SELECT typical_garage_m2()") == 15
