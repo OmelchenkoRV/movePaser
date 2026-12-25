@@ -10,6 +10,7 @@
 --   SELECT * FROM estimate_price('93547062', p_street_cap => 1.1);         -- at most 1.1 × its street's highest
 --   SELECT * FROM estimate_price('93547062', p_own_certificate => false);  -- at its plan's area, not its EPC's
 --   SELECT * FROM estimate_price('93547062', p_certificate_type => true);  -- mid-terraces by their EPC's form
+--   SELECT * FROM estimate_price('93547062', p_typical_garage => false);   -- an unsized garage left in
 --   SELECT * FROM offer_price('93547062', p_refurb_cost => 27000);          -- the most to offer (below)
 --   SELECT * FROM refurb_estimate('93547062');                             -- the works its viewings found
 --
@@ -24,6 +25,16 @@
 -- p_area_factor and p_area_cap leave it as it is; certificate_m2 gives
 -- it, lodged by the day valued, even when another area is valued.
 -- p_own_certificate => false values from the plans as before.
+--
+-- A plan that names a garage without its size leaves the garage in the
+-- living area (listing_floorplans.living_area_exact false), or in it
+-- unsaid when only the room graph saw one: in December 2026 that was 72 of
+-- 1,522 homes, their plans about 10% over their certificates, and five
+-- that sold were valued about 11% too high. garage_to_take_off gives the
+-- typical garage to take off such a plan (FR-12.19), the median of the
+-- garages plans do give sizes for: area_from 'plan less garage', garage_m2
+-- what was taken off. p_typical_garage => false leaves it in. The stored
+-- living area is left as it is, as listings are matched by it (FR-4.14).
 --
 -- estimate_price values a house from what similar houses near it sold for
 -- (sold_comps, FR-12.4, FR-12.5) when it finds at least p_min_comps, and
@@ -175,6 +186,11 @@ DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision,
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
                                        numeric, boolean, numeric, boolean, numeric, boolean, double precision,
                                        numeric, numeric, numeric, boolean, numeric, boolean, boolean);
+DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
+                                       numeric, boolean, numeric, boolean, numeric, boolean, double precision,
+                                       numeric, numeric, numeric, boolean, numeric, boolean, boolean, boolean);
+DROP FUNCTION IF EXISTS garage_to_take_off(text);
+DROP FUNCTION IF EXISTS typical_garage_m2();
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
                                    numeric);
@@ -539,6 +555,65 @@ LIMIT 1;
 $$;
 
 
+-- The usual garage (FR-12.19): the median of the garages the stored plans
+-- give a size for, by the garage's printed area, else its dimensions, of 7
+-- to 40 m² (a smaller one is a store, a larger a misread). 12.5 m², a
+-- single garage of 5 by 2.5 m, with fewer than 20.
+CREATE FUNCTION typical_garage_m2() RETURNS numeric LANGUAGE sql STABLE AS $$
+WITH sized AS (
+    SELECT coalesce(f.area_garage_sqft / 10.7639,
+                    (SELECT sum((r->'size_m'->>0)::numeric * (r->'size_m'->>1)::numeric)
+                     FROM jsonb_array_elements(CASE WHEN jsonb_typeof(f.rooms) = 'array' THEN f.rooms
+                                                    ELSE '[]' END) r
+                     WHERE r->>'kind' = 'garage' AND jsonb_typeof(r->'size_m') = 'array')) AS m2
+    FROM listing_floorplans f
+    WHERE f.area_garage_sqft IS NOT NULL OR f.rooms @> '[{"kind": "garage"}]'
+)
+SELECT CASE WHEN count(*) >= 20 THEN round((percentile_cont(0.5) WITHIN GROUP (ORDER BY m2))::numeric, 1)
+            ELSE 12.5 END
+FROM sized WHERE m2 BETWEEN 7 AND 40
+$$;
+
+
+-- The m² to take off a listing's living area for a garage its plans count
+-- without giving its size (FR-12.19): one a plan names with no dimensions,
+-- or only its room graph saw. NULL with no garage, one taken off already
+-- (sized, or its area printed), a total that leaves it out or a sum of
+-- rooms (its largest plan's), a garage converted to a room, and where it
+-- would be over a quarter of the living area (a flat's, in a block).
+CREATE FUNCTION garage_to_take_off(p_listing_id text) RETURNS numeric LANGUAGE sql STABLE AS $$
+WITH plans AS (
+    SELECT f.*, CASE WHEN jsonb_typeof(f.rooms) = 'array' THEN f.rooms ELSE '[]' END AS named
+    FROM listing_floorplans f WHERE f.listing_id = p_listing_id
+), largest AS (
+    SELECT area_source, area_excludes_garage FROM plans
+    WHERE area_sqft IS NOT NULL ORDER BY area_sqft DESC, image_key LIMIT 1
+), garage AS (
+    SELECT bool_or(p.area_garage_sqft IS NOT NULL OR EXISTS (
+               SELECT 1 FROM jsonb_array_elements(p.named) r
+               WHERE r->>'kind' = 'garage' AND jsonb_typeof(r->'size_m') = 'array')) AS sized,
+           bool_or(EXISTS (
+               SELECT 1 FROM jsonb_array_elements(p.named) r
+               WHERE r->>'kind' = 'garage' AND coalesce(r->>'name', '') !~* 'conver|former')
+           OR EXISTS (
+               SELECT 1
+               FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p.room_graph->'floors') = 'array'
+                                              THEN p.room_graph->'floors' ELSE '[]' END) fl,
+                    jsonb_array_elements_text(CASE WHEN jsonb_typeof(fl->'rooms') = 'array'
+                                                   THEN fl->'rooms' ELSE '[]' END) room
+               WHERE room ~* 'garage|car ?port' AND room !~* 'conver|former')) AS there
+    FROM plans p
+)
+SELECT t.m2
+FROM largest l
+CROSS JOIN garage g
+JOIN v_plan_sizes ps ON ps.listing_id = p_listing_id
+CROSS JOIN LATERAL (SELECT typical_garage_m2() AS m2 WHERE g.there AND NOT g.sized) t
+WHERE l.area_source = 'TOTAL' AND NOT coalesce(l.area_excludes_garage, false)
+  AND t.m2 <= 0.25 * ps.living_sqft / 10.764
+$$;
+
+
 -- A certificate's house in words, from its built form and the D, S, T or F
 -- they make (epc_certificates.kind): flat, detached, semi-detached,
 -- mid-terrace or end-terrace, the register giving the form by name
@@ -620,8 +695,11 @@ CREATE FUNCTION sold_comps(
 WITH me AS (
     SELECT s.latitude, s.longitude,
            coalesce(p_area_m2,
-                    coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END,
-                             NULLIF(s.size, 0))::numeric / 10.764 * coalesce(p_area_factor, 1)) AS m2,
+                    (coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END,
+                              NULLIF(s.size, 0))::numeric / 10.764
+                     - CASE WHEN p_living AND ps.living_sqft IS NOT NULL
+                            THEN coalesce(garage_to_take_off(p_listing_id), 0) ELSE 0 END)
+                    * coalesce(p_area_factor, 1)) AS m2,
            (SELECT t.kind FROM listing_sale_type(p_listing_id, p_type) t) AS kind,
            street_key(d.street) AS street,
            CASE WHEN upper(trim(d.postcode)) ~ '^[A-Z]{1,2}[0-9][A-Z0-9]? [0-9][A-Z]{2}$'
@@ -817,7 +895,8 @@ CREATE FUNCTION estimate_price(
     p_certificate_area boolean    DEFAULT true,  -- typical_area from the postcode's certificates first
     p_street_cap numeric          DEFAULT NULL,  -- an estimate from sales at most this × its street's highest sale
     p_own_certificate boolean     DEFAULT true,  -- value at its own certificate's area, when known (FR-12.17)
-    p_certificate_type boolean    DEFAULT false  -- sold_comps' p_certificate_type (FR-12.18)
+    p_certificate_type boolean    DEFAULT false, -- sold_comps' p_certificate_type (FR-12.18)
+    p_typical_garage boolean      DEFAULT true   -- a garage counted with no size: a typical one off (FR-12.19)
 ) RETURNS TABLE (
     listing_id          text,
     asking_price        bigint,
@@ -831,7 +910,8 @@ CREATE FUNCTION estimate_price(
     asking_comps        integer,   -- the listings for sale found, likewise; NULL: not searched, sales sufficed
     median_price_per_m2 numeric,   -- weighted by sold_comps' weight on basis sold
     area_m2             numeric,   -- the area valued (× p_area_factor on basis sold, but a given one)
-    area_from           text,      -- own certificate; plan; agent: the agent's size, the plans settling none;
+    area_from           text,      -- own certificate; plan; plan less garage: less a typical garage, the plan
+                                   -- giving its own no size; agent: the agent's size, the plans settling none;
                                    -- given; capped; certificates or typical: typical_area's, from certificates
                                    -- or listings
     total_m2            numeric,   -- the size its plans give it, or NULL
@@ -864,20 +944,24 @@ CREATE FUNCTION estimate_price(
     street_median       numeric,   -- their median price, at today's prices
     street_high         numeric,   -- their highest
     street_factor       numeric,   -- with p_street_cap: what the cap multiplied the estimate by; 1 otherwise
-    certificate_m2      numeric    -- its own certificate's floor area, lodged by the day valued (FR-12.17)
+    certificate_m2      numeric,   -- its own certificate's floor area, lodged by the day valued (FR-12.17)
+    garage_m2           numeric    -- the typical garage taken off (area_from plan less garage); NULL otherwise
 ) LANGUAGE sql STABLE AS $$
 WITH listed AS (
     SELECT s.price,
            ps.size_sqft / 10.764   AS total_m2,
            ps.living_sqft / 10.764 AS living_m2,
            coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END,
-                    NULLIF(s.size, 0))::numeric / 10.764 AS m2,
-           CASE WHEN (CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END) IS NOT NULL THEN 'plan'
+                    NULLIF(s.size, 0))::numeric / 10.764 - coalesce(ga.m2, 0) AS m2,
+           CASE WHEN ga.m2 IS NOT NULL THEN 'plan less garage'
+                WHEN (CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END) IS NOT NULL THEN 'plan'
                 WHEN s.size > 0 THEN 'agent' END AS area_from,
-           t.kind, t.kind_from
+           t.kind, t.kind_from, ga.m2 AS garage_m2
     FROM properties_summary s
     LEFT JOIN LATERAL listing_sale_type(p_listing_id, p_type) t ON true
     LEFT JOIN v_plan_sizes ps ON ps.listing_id = s.listing_id
+    LEFT JOIN LATERAL (SELECT garage_to_take_off(p_listing_id) AS m2
+                       WHERE p_typical_garage AND p_living AND ps.living_sqft IS NOT NULL) ga ON true
     WHERE s.listing_id = p_listing_id
 ), typical AS (
     SELECT ta.m2 / f.f AS m2, ta.m2_low / f.f AS m2_low, ta.m2_high / f.f AS m2_high, ta.source
@@ -901,6 +985,7 @@ WITH listed AS (
       AND (p_as_of IS NULL OR ec.lodged_on <= p_as_of)
 ), me AS (                      -- the area valued: in plans' measure, and as the sales are searched
     SELECT c.price, c.total_m2, c.living_m2, c.kind, c.kind_from, c.typical_m2, c.typical_from, o.m2 AS own_m2,
+           c.garage_m2,
            CASE WHEN p_area_m2 IS NOT NULL THEN 'given'
                 WHEN o.m2 IS NOT NULL AND p_own_certificate THEN 'own certificate'
                 WHEN c.cap_m2 IS NOT NULL THEN 'capped'
@@ -1031,7 +1116,7 @@ WITH listed AS (
                        AND (s.value #>> '{}')::numeric > 0.8 AND (s.value #>> '{}')::numeric <= 1.2), 1) AS shift
 ), ok AS (
     SELECT me.price, me.total_m2, me.living_m2, me.area_from, me.kind, me.kind_from, me.typical_m2,
-           me.typical_from, me.own_m2,
+           me.typical_from, me.own_m2, me.garage_m2,
            me.m2 * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2,
            me.m2_low * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2_low,
            me.m2_high * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2_high,
@@ -1110,7 +1195,8 @@ SELECT p_listing_id,
        round(ok.street_median::numeric, -3),
        round(ok.street_high::numeric, -3),
        round(ok.street_f::numeric, 3),
-       round(ok.own_m2::numeric, 1)
+       round(ok.own_m2::numeric, 1),
+       CASE WHEN ok.area_from = 'plan less garage' THEN ok.garage_m2 END
 FROM fitted ok
 CROSS JOIN sale_fit sf
 CROSS JOIN hc

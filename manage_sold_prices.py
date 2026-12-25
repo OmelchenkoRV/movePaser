@@ -116,7 +116,8 @@ backtest     how far the valuation is from what houses really sold for
              plan's or agent's area though its own certificate is known
              (FR-12.17), --certificate-type counting a sale its
              certificate calls mid-terrace as terraced (FR-12.18),
-             --no-typical-area leaving a house with no
+             --no-typical-garage leaving in a garage the plan gives no
+             size for (FR-12.19), --no-typical-area leaving a house with no
              area unvalued, as before the usual area of houses like it
              near it valued it, --no-certificate-area taking that usual
              area from listings near it only, not from its postcode's
@@ -603,6 +604,7 @@ def _pounds(value) -> str:
 
 # show: where the area valued came from, where the word alone is unclear.
 _AREA_FROM = {"own certificate": "its own certificate",
+              "plan less garage": "its plan less a typical garage, as the plan gives its garage no size: approximate",
               "typical": "the usual area of houses like it, none listed",
               "certificates": "the usual area of houses like it by its postcode's certificates, none listed",
               "capped": "capped: the listed area is far above the usual one"}
@@ -685,7 +687,7 @@ async def _valued(db, listing_id: str, radius: Optional[float] = None, tolerance
                                             p_certificate_type => $8::boolean)""", *args, area_m2, certificate_type)
         # An area given, or one the listing does not give (the usual one) or caps, is the one searched by.
         area = estimate["area_m2"] if estimate and estimate["area_from"] in (
-            "given", "own certificate", "typical", "certificates", "capped") else None
+            "given", "own certificate", "plan less garage", "typical", "certificates", "capped") else None
         comps = await db.fetch(
             """SELECT * FROM sold_comps($1, $2, $3, $4, $5, $6, p_area_m2 => $7::numeric,
                                         p_certificate_type => $8::boolean)""", *args, area, certificate_type)
@@ -904,12 +906,13 @@ def _variant(area_factor: float, own_epc: bool, typical_area: bool, area_cap: Op
              trend: bool = False, estate: bool = False, estate_km: float = ESTATE_KM,
              estate_k: float = ESTATE_K, certificate_area: bool = True,
              street_cap: Optional[float] = None, own_certificate: bool = True,
-             certificate_type: bool = False) -> str:
+             certificate_type: bool = False, typical_garage: bool = True) -> str:
     cap = [] if area_cap == AREA_CAP else ["no cap"] if not area_cap else [f"cap {area_cap:g}"]
     near = (["estate" + (f" {estate_km:g} km" if estate_km != ESTATE_KM else "")
              + (f" k {estate_k:g}" if estate_k != ESTATE_K else "")] if estate else [])
     parts = ([f"area {area_factor:g}"] if area_factor != 1 else []) + (["own epc"] if own_epc else []) \
         + ([] if own_certificate else ["no own certificate"]) + (["certificate type"] if certificate_type else []) \
+        + ([] if typical_garage else ["no typical garage"]) \
         + ([] if typical_area else ["no typical area"]) + ([] if certificate_area else ["no certificate area"]) \
         + cap + (["trend"] if trend else []) + near + ([f"street cap {street_cap:g}"] if street_cap else [])
     return ", ".join(parts) or "current"
@@ -946,12 +949,13 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
                    trend: bool = False, calibrate: bool = False, estate: bool = False,
                    estate_km: float = ESTATE_KM, estate_k: float = ESTATE_K,
                    certificate_area: bool = True, street_cap: Optional[float] = None,
-                   own_certificate: bool = True, certificate_type: bool = False) -> int:
+                   own_certificate: bool = True, certificate_type: bool = False,
+                   typical_garage: bool = True) -> int:
     """Value each sold house as at the day its sale was agreed and compare
     the estimate with the price it sold for."""
     repo = BacktestRepository(db)
     variant = _variant(area_factor, own_epc, typical_area, area_cap, trend, estate, estate_km, estate_k,
-                       certificate_area, street_cap, own_certificate, certificate_type)
+                       certificate_area, street_cap, own_certificate, certificate_type, typical_garage)
     if calibrate and variant != "current":
         raise UsageError("--calibrate stores the model as it is: run it without the variant's options")
     try:
@@ -969,7 +973,7 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
         value = await repo.value(pair["listing_id"], pair["agreed_on"], area_factor,
                                  pair["epc_m2"] if own_epc else None, typical_area, area_cap, trend,
                                  estate, estate_km, estate_k, certificate_area, cap, own_certificate,
-                                 certificate_type)
+                                 certificate_type, typical_garage)
         rows.append({**pair, **(value or {})})
         if n % BACKTEST_PROGRESS == 0:
             print(f"  {n:,} of {len(pairs):,} valued")
@@ -1153,6 +1157,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="value at the house's own certificate's area (what a true area is worth)")
     bt.add_argument("--no-own-certificate", dest="own_certificate", action="store_false",
                     help="value at the plan's or agent's area though the house's own certificate is known")
+    bt.add_argument("--no-typical-garage", dest="typical_garage", action="store_false",
+                    help="leave a garage the plan gives no size for in the area valued")
     bt.add_argument("--no-typical-area", dest="typical_area", action="store_false",
                     help="leave a house with no area unvalued, not valued at the usual one for houses like it")
     bt.add_argument("--no-certificate-area", dest="certificate_area", action="store_false",
@@ -1207,7 +1213,7 @@ async def run(args) -> int:
             return await backtest(pool, args.area_factor, args.worst, args.limit, args.own_epc, args.typical_area,
                                   args.area_cap, args.trend, args.calibrate, args.estate, args.estate_km,
                                   args.estate_k, args.certificate_area, args.street_cap, args.own_certificate,
-                                  args.certificate_type)
+                                  args.certificate_type, args.typical_garage)
         if args.command == "condition":
             return await house_condition_cmd(pool, args.listing_id, args.level, args.aspect, args.note)
         if args.command == "certificate":
