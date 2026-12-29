@@ -8,8 +8,8 @@ from datetime import date
 import pytest
 
 from utils.epc import (
-    Certificate, Details, certificate_for, certificates_from_file, certificates_in, details_of, floor_area_of,
-    in_preference, is_certificate_of, kind_of, same_word,
+    Certificate, Details, built_year_of, certificate_for, certificates_from_file, certificates_in, details_of,
+    floor_area_of, in_preference, is_certificate_of, kind_of, same_word, year_of_band,
 )
 
 pytestmark = [pytest.mark.unit]
@@ -103,6 +103,37 @@ def test_fr1210_a_full_certificate_s_size_and_form():
     assert found == Details(65.4, "Mid-Terrace", "House", 4) and found.kind == "T"
     assert details_of({"totalFloorArea": 1, "builtForm": "Detached", "propertyType": "House"}).kind == "D"
     assert details_of({}) == Details(None, None, None, None)
+
+
+@pytest.mark.parametrize("band, year", [
+    ("A", 1890), ("B", 1914), ("K", 2009), ("L", 2016), ("M", 2024), ("k", 2009),                # a full certificate's
+    ("England and Wales: before 1900", 1890), ("England and Wales: 2007-2011", 2009),            # a bulk file's
+    ("England and Wales: 2012 onwards", 2014), ("Pre-1900", 1890), ("1750", 1750), (2010, 2010),
+    ("NR", None), ("0", None), ("NO DATA!", None), ("INVALID!", None), ("", None), (None, None),
+])
+def test_fr1220_the_year_an_age_band_stands_for(band, year):
+    assert year_of_band(band) == year
+
+
+def test_fr1220_when_a_full_certificate_says_the_house_was_built():
+    main = {"building_part_number": 1, "identifier": "Main Dwelling"}
+    extension = {"building_part_number": 2, "identifier": "Extension 1", "construction_age_band": "K"}
+    # An existing home's band, the main dwelling's and not its extension's, wherever it stands.
+    assert built_year_of({"sap_building_parts": [extension, {**main, "construction_age_band": "C"}]}) == 1939
+    # A new home's year; the day it was lodged when it gives none.
+    assert built_year_of({"sap_building_parts": [{**main, "construction_year": 2013}], "transaction_type": 6}) == 2013
+    assert built_year_of({"sap_building_parts": [main], "transaction_type": "6", "registration_date": "2016-03-01"}) == 2016
+    assert built_year_of({"sap_building_parts": [main], "transaction_type": 1, "registration_date": "2016-03-01"}) is None
+    assert built_year_of({"sap_building_parts": None}) is None and built_year_of({}) is None
+    assert details_of({"sap_building_parts": [{**main, "construction_age_band": "J"}]}).built_year == 2004
+
+
+def test_fr1220_a_bulk_file_gives_the_age():
+    header = [*HEADER, "CONSTRUCTION_AGE_BAND", "TRANSACTION_TYPE"]
+    rows = [header, ["a1", "1 Itest Road", "", "", "ZZ9 9AA", "90", "2024-05-01", "", "England and Wales: 1950-1966", "rental"],
+            ["a2", "2 Itest Road", "", "", "ZZ9 9AA", "90", "2011-05-01", "", "NO DATA!", "new dwelling"],
+            ["a3", "3 Itest Road", "", "", "ZZ9 9AA", "90", "2011-05-01", "", "", "marketed sale"]]
+    assert [c.built_year for c in certificates_in(rows)] == [1958, 2011, None]
 
 
 HEADER = ["LMK_KEY", "ADDRESS1", "ADDRESS2", "ADDRESS3", "POSTCODE", "TOTAL_FLOOR_AREA", "LODGEMENT_DATE", "UPRN"]

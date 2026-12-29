@@ -11,6 +11,8 @@
 --   SELECT * FROM estimate_price('93547062', p_own_certificate => false);  -- at its plan's area, not its EPC's
 --   SELECT * FROM estimate_price('93547062', p_certificate_type => true);  -- mid-terraces by their EPC's form
 --   SELECT * FROM estimate_price('93547062', p_typical_garage => false);   -- an unsized garage left in
+--   SELECT * FROM estimate_price('93547062', p_age_scale => 25);           -- by the sales near its age first
+--   SELECT * FROM house_built('93547062');                                 -- when it was built, and what says so
 --   SELECT * FROM offer_price('93547062', p_refurb_cost => 27000);          -- the most to offer (below)
 --   SELECT * FROM refurb_estimate('93547062');                             -- the works its viewings found
 --
@@ -153,6 +155,20 @@
 -- one house by two names. Off by default: backtest --certificate-type
 -- measures it.
 --
+-- p_age_scale (FR-12.20) counts each sale by how near its house's age is
+-- to this one's: its weight × exp(-years apart / p_age_scale), so with 25
+-- a house 10 years older counts two thirds, one 50 years older an eighth
+-- and a Victorian terrace against a house of 2010 a hundredth. The search,
+-- by distance, type and area, stays as it is; what the sales near it in
+-- age fetched per m² decides within it, and where every sale is as far
+-- from it in age, or its own age is not known, nothing changes. A sale
+-- whose age is not known counts as one 50 years apart. built_year is when
+-- the house was built, by house_built (built_from what says so) or
+-- p_built_year. In December 2026 a house of 2010 was valued at £288,000
+-- from 132 sales, nearly all Victorian terraces, where the houses of its
+-- own development pointed to £325,000 to £345,000. Off by default (NULL):
+-- backtest --age measures it.
+--
 -- The asking prices near a house (neighbour_comps) are searched only when
 -- too few sales are found; asking_comps is NULL when they were not.
 
@@ -189,6 +205,10 @@ DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision,
 DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
                                        numeric, boolean, numeric, boolean, numeric, boolean, double precision,
                                        numeric, numeric, numeric, boolean, numeric, boolean, boolean, boolean);
+DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision, integer, boolean, text, date, numeric,
+                                       numeric, boolean, numeric, boolean, numeric, boolean, double precision,
+                                       numeric, numeric, numeric, boolean, numeric, boolean, boolean, boolean,
+                                       numeric, integer);
 DROP FUNCTION IF EXISTS garage_to_take_off(text);
 DROP FUNCTION IF EXISTS typical_garage_m2();
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer);
@@ -200,6 +220,10 @@ DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, int
                                    numeric, numeric, boolean);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
                                    numeric, numeric, boolean, boolean);
+DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
+                                   numeric, numeric, boolean, boolean, numeric, integer);
+DROP FUNCTION IF EXISTS house_built(text);
+DROP FUNCTION IF EXISTS built_from_description(text);
 DROP FUNCTION IF EXISTS certificate_form(text, text);
 DROP FUNCTION IF EXISTS typical_area(text, boolean, text, integer);
 DROP FUNCTION IF EXISTS typical_area(text, boolean, text, integer, boolean);
@@ -633,6 +657,83 @@ FROM (SELECT replace(lower(trim(p_built_form)), 'enclosed', '') AS f) x
 $$;
 
 
+-- The year a description says the house was built (FR-12.20): "built in
+-- 2010", "constructed circa 1965"; a decade before what the house is,
+-- "a 1930s semi-detached", its middle; "Victorian terrace" 1890,
+-- "Edwardian home" 1905. Not an extension's, a garage's or a loft's year,
+-- not a style ("Victorian style", "1930s-style"), and not "modern", which
+-- is said of kitchens. NULL when it says none.
+CREATE FUNCTION built_from_description(p_description text) RETURNS integer LANGUAGE sql IMMUTABLE AS $$
+WITH t AS (
+    SELECT regexp_replace(lower(p_description), '\s+', ' ', 'g') AS d
+), y AS (
+    SELECT coalesce(
+        substring(d FROM '(?<!(?:extension|extended|loft|conservatory|garage|outbuilding|annexe|annex|kitchen|orangery|summer ?house|studio)[^.!;]{0,40})'
+                         '\m(?:built|constructed)(?: (?:in|circa|c\.?|around|about|approximately|during|the|year)){0,3} ?((?:1[6-9]|20)[0-9]{2})\M(?!''?s\M)')::int,
+        substring(d FROM '\m(1[89][0-9]0)''?s?[ ,]+(?!style)(?:[a-z''-]+[ ,]+){0,3}(?:built|semi|detached|terrace|terraced|house|home|bungalow|property)\M')::int + 5,
+        CASE WHEN d ~ '\mvictorian\M(?![ -]?(?:style|inspired))[ ,]+(?:[a-z''-]+[ ,]+){0,3}(?:mid-terrace|end-terrace|terrace|terraced|house|home|property|semi|semi-detached|villa|cottage|townhouse|residence)\M'
+             THEN 1890
+             WHEN d ~ '\medwardian\M(?![ -]?(?:style|inspired))[ ,]+(?:[a-z''-]+[ ,]+){0,3}(?:mid-terrace|end-terrace|terrace|terraced|house|home|property|semi|semi-detached|villa|cottage|townhouse|residence)\M'
+             THEN 1905 END) AS year
+    FROM t
+)
+SELECT year FROM y WHERE year BETWEEN 1600 AND extract(year FROM current_date) + 1
+$$;
+
+
+-- When a listing's house was built (FR-12.20), and what says so
+-- (built_from), from the first of these that does: its own certificate
+-- (epc_certificates.built_year, Alembic 066: a year, or the middle of an
+-- age band, 1890 for "before 1900"); the latest description of one of its
+-- listings (built_from_description); its postcode's certificates, the
+-- latest of each address, when at least 3 say and two thirds of them are
+-- within 20 years of their middle one, as most postcodes were built
+-- together. No row when none does.
+CREATE FUNCTION house_built(p_listing_id text) RETURNS TABLE (
+    built_year integer,
+    built_from text             -- own certificate, description or postcode
+) LANGUAGE sql STABLE AS $$
+WITH me AS (
+    SELECT l.dwelling_id, d.epc_certificate_id,
+           CASE WHEN upper(trim(d.postcode)) ~ '^[A-Z]{1,2}[0-9][A-Z0-9]? [0-9][A-Z]{2}$'
+                THEN upper(trim(d.postcode)) END AS postcode
+    FROM listings l
+    JOIN dwellings d ON d.id = l.dwelling_id
+    WHERE l.listing_id = p_listing_id
+), described AS (
+    SELECT built_from_description(x.description) AS year, x.created_at
+    FROM (SELECT DISTINCT ON (ls.listing_id) ls.description, ls.created_at
+          FROM me
+          JOIN listings l ON l.dwelling_id = me.dwelling_id
+          JOIN listing_snapshots ls ON ls.listing_id = l.listing_id
+          WHERE ls.description IS NOT NULL
+          ORDER BY ls.listing_id, ls.created_at DESC) x
+), around AS (                  -- each address of its postcode once, by its latest certificate that says
+    SELECT DISTINCT ON (coalesce(c.uprn, lower(concat_ws(',', c.address1, c.address2, c.address3, c.address4))))
+           c.built_year AS year
+    FROM me
+    JOIN epc_certificates c ON c.postcode = me.postcode AND c.built_year IS NOT NULL
+    ORDER BY coalesce(c.uprn, lower(concat_ws(',', c.address1, c.address2, c.address3, c.address4))),
+             c.lodged_on DESC NULLS LAST
+), middle AS (
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY year) AS year, count(*) AS n FROM around
+)
+SELECT x.year::int, x.source
+FROM (
+    SELECT c.built_year AS year, 'own certificate' AS source, 1 AS o
+    FROM me JOIN epc_certificates c ON c.certificate_id = me.epc_certificate_id
+    UNION ALL
+    (SELECT year, 'description', 2 FROM described WHERE year IS NOT NULL ORDER BY created_at DESC LIMIT 1)
+    UNION ALL
+    SELECT m.year, 'postcode', 3 FROM middle m
+    WHERE m.n >= 3 AND 3 * (SELECT count(*) FROM around a WHERE abs(a.year - m.year) <= 20) >= 2 * m.n
+) x
+WHERE x.year IS NOT NULL
+ORDER BY x.o
+LIMIT 1
+$$;
+
+
 -- The sales near a house (FR-12.4): category A, of its property type, from
 -- the last p_months, with a certificate's floor area within the tolerance
 -- of the house's area, nearest first. With no radius or tolerance passed it
@@ -659,6 +760,12 @@ $$;
 --
 -- certificate_form is a sale's by its certificate (FR-12.18), once read;
 -- p_certificate_type searches by it where it says mid-terrace.
+--
+-- built_year is when a sale's house was built (FR-12.20), by its
+-- certificate once read for it, else the year a new build sold; with
+-- p_age_scale, weight is also × exp(-years apart / p_age_scale), from the
+-- house's own built year: p_built_year, else house_built's. Years before
+-- 1890 count as 1890, the certificates' "before 1900".
 CREATE FUNCTION sold_comps(
     p_listing_id text,
     p_radius_km  double precision DEFAULT NULL,  -- NULL: 1 km, widened when too few
@@ -671,7 +778,9 @@ CREATE FUNCTION sold_comps(
     p_area_factor numeric         DEFAULT 1,     -- the house's area in the certificates' measure: area × this
     p_area_m2    numeric          DEFAULT NULL,  -- an area to search by instead, in the certificates' measure
     p_trend      boolean          DEFAULT false, -- carry the index on to the day valued at its recent pace
-    p_certificate_type boolean    DEFAULT false  -- a sale its certificate calls mid-terrace is terraced (FR-12.18)
+    p_certificate_type boolean    DEFAULT false, -- a sale its certificate calls mid-terrace is terraced (FR-12.18)
+    p_age_scale  numeric          DEFAULT NULL,  -- weigh by age: × exp(-years apart / this) (FR-12.20); NULL: not
+    p_built_year integer          DEFAULT NULL   -- when the house was built; NULL: house_built's
 ) RETURNS TABLE (
     transaction_id uuid,
     address        text,
@@ -690,7 +799,8 @@ CREATE FUNCTION sold_comps(
     radius_km      double precision,
     size_tol       double precision,
     trend_change   numeric,     -- % p_trend adds past the index's latest month; NULL: not asked or no index
-    certificate_form text       -- its certificate's form, certificate_form's words; NULL: not read
+    certificate_form text,      -- its certificate's form, certificate_form's words; NULL: not read
+    built_year     integer      -- when its house was built, or the middle of its age band; NULL: not known
 ) LANGUAGE sql STABLE AS $$
 WITH me AS (
     SELECT s.latitude, s.longitude,
@@ -703,7 +813,9 @@ WITH me AS (
            (SELECT t.kind FROM listing_sale_type(p_listing_id, p_type) t) AS kind,
            street_key(d.street) AS street,
            CASE WHEN upper(trim(d.postcode)) ~ '^[A-Z]{1,2}[0-9][A-Z0-9]? [0-9][A-Z]{2}$'
-                THEN upper(trim(d.postcode)) END AS postcode
+                THEN upper(trim(d.postcode)) END AS postcode,
+           CASE WHEN p_age_scale > 0
+                THEN coalesce(p_built_year, (SELECT hb.built_year FROM house_built(p_listing_id) hb)) END AS built
     FROM properties_summary s
     LEFT JOIN v_plan_sizes ps ON ps.listing_id = s.listing_id
     LEFT JOIN dwellings d ON d.id = s.dwelling_id
@@ -717,7 +829,9 @@ WITH me AS (
 ), widest AS (
     SELECT max(km) AS km, max(tol) AS tol FROM steps
 ), near AS (
-    SELECT sp.*, certificate_form(ec.built_form, ec.kind) AS form, me.m2 AS my_m2, idx.then_hpi, idx.now_hpi, idx.trend,
+    SELECT sp.*, certificate_form(ec.built_form, ec.kind) AS form, me.m2 AS my_m2, me.built AS my_built,
+           coalesce(ec.built_year, CASE WHEN sp.new_build THEN extract(year FROM sp.sold_on) END)::int AS built,
+           idx.then_hpi, idx.now_hpi, idx.trend,
            CASE WHEN sp.postcode = me.postcode THEN 'postcode'
                 WHEN street_key(sp.street) = me.street THEN 'street' END AS same_as,
            sp.price * coalesce(idx.now_hpi / idx.then_hpi, 1) * coalesce(idx.trend, 1) AS today,
@@ -788,11 +902,17 @@ SELECT n.transaction_id,
        round(n.today / n.floor_m2),
        round(n.km::numeric, 2),
        n.same_as,
-       round((CASE WHEN n.same_as IS NOT NULL THEN 2 ELSE 1 END / (1 + n.km))::numeric, 3),
+       CASE WHEN n.my_built IS NULL      -- by age: a sale 50 years apart where its age is not known
+            THEN round((CASE WHEN n.same_as IS NOT NULL THEN 2 ELSE 1 END / (1 + n.km))::numeric, 3)
+            ELSE greatest(round((CASE WHEN n.same_as IS NOT NULL THEN 2 ELSE 1 END / (1 + n.km)
+                 * exp(-CASE WHEN n.built IS NULL THEN 50     -- greatest() would pass over the NULL
+                             ELSE abs(greatest(n.built, 1890) - greatest(n.my_built, 1890)) END / p_age_scale))::numeric, 6),
+                 0.000001) END,
        c.km,
        c.tol,
        round(100 * (n.trend - 1), 1),
-       n.form
+       n.form,
+       n.built
 FROM near n
 CROSS JOIN chosen c
 WHERE n.km <= c.km AND n.floor_m2 BETWEEN n.my_m2 * (1 - c.tol) AND n.my_m2 * (1 + c.tol)
@@ -896,7 +1016,9 @@ CREATE FUNCTION estimate_price(
     p_street_cap numeric          DEFAULT NULL,  -- an estimate from sales at most this × its street's highest sale
     p_own_certificate boolean     DEFAULT true,  -- value at its own certificate's area, when known (FR-12.17)
     p_certificate_type boolean    DEFAULT false, -- sold_comps' p_certificate_type (FR-12.18)
-    p_typical_garage boolean      DEFAULT true   -- a garage counted with no size: a typical one off (FR-12.19)
+    p_typical_garage boolean      DEFAULT true,  -- a garage counted with no size: a typical one off (FR-12.19)
+    p_age_scale  numeric          DEFAULT NULL,  -- sold_comps' p_age_scale: weigh the sales by age (FR-12.20)
+    p_built_year integer          DEFAULT NULL   -- when the house was built; NULL: house_built's
 ) RETURNS TABLE (
     listing_id          text,
     asking_price        bigint,
@@ -945,7 +1067,9 @@ CREATE FUNCTION estimate_price(
     street_high         numeric,   -- their highest
     street_factor       numeric,   -- with p_street_cap: what the cap multiplied the estimate by; 1 otherwise
     certificate_m2      numeric,   -- its own certificate's floor area, lodged by the day valued (FR-12.17)
-    garage_m2           numeric    -- the typical garage taken off (area_from plan less garage); NULL otherwise
+    garage_m2           numeric,   -- the typical garage taken off (area_from plan less garage); NULL otherwise
+    built_year          integer,   -- when it was built, or the middle of its age band (FR-12.20); NULL: not known
+    built_from          text       -- given, own certificate, description or postcode
 ) LANGUAGE sql STABLE AS $$
 WITH listed AS (
     SELECT s.price,
@@ -999,13 +1123,18 @@ WITH listed AS (
                 ELSE coalesce(p_area_factor, 1) END AS factor
     FROM capped c
     LEFT JOIN own o ON true
+), built AS (                   -- when it was built (FR-12.20), once
+    SELECT coalesce(p_built_year, hb.built_year) AS year,
+           CASE WHEN p_built_year IS NOT NULL THEN 'given' ELSE hb.built_from END AS source
+    FROM (SELECT 1) one LEFT JOIN house_built(p_listing_id) hb ON true
 ), sold_rows AS (               -- each sale's share of the weight, cheapest per m² first
     SELECT sc.*,
            sum(sc.weight) OVER (ORDER BY sc.price_per_m2, sc.transaction_id) AS cum,
            sum(sc.weight) OVER () AS total
     FROM me
     CROSS JOIN LATERAL sold_comps(p_listing_id, p_radius_km, p_size_tol, p_min_comps, p_living, p_type, 24, p_as_of,
-                                  1, me.m2 * me.factor, p_trend, p_certificate_type) sc
+                                  1, me.m2 * me.factor, p_trend, p_certificate_type, p_age_scale,
+                                  (SELECT b.year FROM built b)) sc
 ), sold AS (                    -- weighted quartiles (FR-12.7)
     SELECT count(*)::int AS n,
            min(r.price_per_m2) FILTER (WHERE r.cum >= 0.25 * r.total) AS q1,
@@ -1196,8 +1325,11 @@ SELECT p_listing_id,
        round(ok.street_high::numeric, -3),
        round(ok.street_f::numeric, 3),
        round(ok.own_m2::numeric, 1),
-       CASE WHEN ok.area_from = 'plan less garage' THEN ok.garage_m2 END
+       CASE WHEN ok.area_from = 'plan less garage' THEN ok.garage_m2 END,
+       bu.year,
+       bu.source
 FROM fitted ok
+CROSS JOIN built bu
 CROSS JOIN sale_fit sf
 CROSS JOIN hc
 CROSS JOIN LATERAL (SELECT round(coalesce(p_works, p_works_per_m2 * ok.m2, hc.cost_per_m2 * ok.m2), -3) AS works) w;

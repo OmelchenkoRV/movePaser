@@ -1356,3 +1356,200 @@ async def test_fr1219_the_typical_garage_is_the_plans_median(pool, fn):  # noqa:
                       jsonb_build_array(CASE WHEN n > 20 THEN 1 ELSE 5 END, 3))), false
            FROM generate_series(1, 25) n""", me)                                 # 20 of 15 m², 5 misread at 3 m²
     assert await fn.fetchval("SELECT typical_garage_m2()") == 15
+
+
+async def _built(conn, paon, year, cid=None, *, asked=True):
+    """Give the sale of this number on Itest Road a certificate saying when it was built (None: not saying)."""
+    cid = cid or f"itest-age-{paon}"
+    await conn.execute(
+        """INSERT INTO epc_certificates (certificate_id, postcode, address1, floor_m2, lodged_on, details_at,
+                                         form_read_at, built_year, age_read_at)
+           VALUES ($1, 'ZZ9 9AA', $2, 90, '2024-05-01', now(), now(), $3::smallint,
+                   CASE WHEN $4::boolean THEN now() END)""", cid, f"{paon} Itest Road", year, asked)
+    await conn.execute("""UPDATE sold_prices SET epc_certificate_id = $1, epc_lodged_on = '2024-05-01'
+                          WHERE paon = $2 AND street = 'ITEST ROAD'""", cid, paon)
+
+
+async def _among_victorians(pool, fn):  # noqa: F811
+    """A semi of 92.9 m² among ten Victorian ones sold at £4,000 a m² and three of a 2010 development at £5,000."""
+    me = IDS[0]
+    await _scraped(pool, me, "ITEST-M-ROMANS", building="Itest Circuit Road", price=420000)
+    await _plans(pool, me, 1000)
+    await _type(fn, me, "Semi-detached house")
+    for n in range(1, 14):
+        modern = n > 10
+        await _sale(fn, 450000 if modern else 360000, 90, paon=str(n), km=0.3)
+        await _built(fn, str(n), (2009 if n < 13 else 2012) if modern else 1890)
+    return me
+
+
+async def test_fr1220_a_house_is_valued_by_the_sales_near_its_age(pool, fn, capsys):  # noqa: F811
+    me = await _among_victorians(pool, fn)
+    plain = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (plain["median_price_per_m2"], plain["built_year"], plain["built_from"]) == (4000, None, None)
+    # Its own age not known: asking for it changes nothing.
+    assert (await fn.fetchrow("SELECT * FROM estimate_price($1, p_age_scale => 25)", me))["estimate"] == plain["estimate"]
+
+    aged = await fn.fetchrow("SELECT * FROM estimate_price($1, p_age_scale => 25, p_built_year => 2010)", me)
+    assert (aged["median_price_per_m2"], aged["built_year"], aged["built_from"]) == (5000, 2010, "given")
+    assert (aged["sold_comps"], aged["radius_km"]) == (plain["sold_comps"], plain["radius_km"])    # the search stays
+    old = await fn.fetchrow("SELECT * FROM estimate_price($1, p_age_scale => 25, p_built_year => 1850)", me)
+    assert old["median_price_per_m2"] == 4000                       # before 1900 is one age
+
+    comps = await fn.fetch("SELECT * FROM sold_comps($1, p_age_scale => 25, p_built_year => 2009)", me)
+    weights = {c["address"].split()[0]: float(c["weight"]) for c in comps}
+    base = 1 / 1.3
+    assert weights["11"] == pytest.approx(base, abs=1e-3)
+    assert weights["13"] == pytest.approx(base * 2.718281828 ** (-3 / 25), abs=1e-3)
+    assert weights["1"] == pytest.approx(base * 2.718281828 ** (-119 / 25), abs=1e-3)
+    assert {c["built_year"] for c in comps} == {1890, 2009, 2012}
+
+    # Without it show still says how few of its sales are of its age, and what those fetched.
+    await fn.execute("UPDATE listing_snapshots SET description = 'Built in 2010, this home' WHERE listing_id = $1", me)
+    await cli.show(fn, me)
+    out = capsys.readouterr().out
+    assert ("Built about 2010 (its description): 3 of the 13 sales whose age is known are of houses built within "
+            "20 years of it, at a median £5,000/m²") in out
+    assert " <1900 " in out and "at £4,000/m²" in out
+    await cli.show(fn, me, age_scale=25)
+    assert "at £5,000/m²" in capsys.readouterr().out
+
+
+async def test_fr1220_a_sale_of_unknown_age_counts_as_one_50_years_apart(pool, fn):  # noqa: F811
+    me = await _among_victorians(pool, fn)
+    await fn.execute("UPDATE epc_certificates SET built_year = NULL WHERE certificate_id = 'itest-age-1'")
+    await fn.execute("UPDATE epc_certificates SET built_year = NULL WHERE certificate_id = 'itest-age-2'")
+    await fn.execute("UPDATE sold_prices SET new_build = true WHERE paon = '2' AND street = 'ITEST ROAD'")
+    comps = {c["address"].split()[0]: c for c in await fn.fetch(
+        "SELECT * FROM sold_comps($1, p_age_scale => 25, p_built_year => 2009)", me)}
+    assert comps["1"]["built_year"] is None
+    assert float(comps["1"]["weight"]) == pytest.approx(2.718281828 ** -2 / 1.3, abs=1e-3)
+    assert comps["2"]["built_year"] >= 2024                         # a new build was built as it sold
+
+
+@pytest.mark.parametrize("text, year", [
+    ("Built in 2010, this mid-terrace home", 2010), ("The house was constructed circa 1965 and", 1965),
+    ("owned by the same family since it was built in 1963", 1963), ("A 1930s semi-detached house", 1935),
+    ("this 1930's bay-fronted semi", 1935), ("A Victorian terrace house in town", 1890),
+    ("a charming Edwardian family home", 1905), ("a well presented VICTORIAN mid-terrace property", 1890),
+    # not when the house was built
+    ("with an extension built in 2015", None), ("The garage was built in 2001", None),
+    ("a Victorian style fireplace in the house", None), ("a 1930s style house", None),
+    ("a modern three bedroom home", None), ("offers built-in 2 wardrobes", None), ("built to a high standard", None),
+    ("close to the Victorian park", None), (None, None),
+])
+async def test_fr1220_the_year_a_description_gives(fn, text, year):  # noqa: F811
+    assert await fn.fetchval("SELECT built_from_description($1)", text) == year
+
+
+async def test_fr1220_what_says_when_a_house_was_built(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)
+
+    async def built():
+        row = await fn.fetchrow("SELECT * FROM house_built($1)", me)
+        return tuple(row) if row else None
+    assert await built() is None
+    await fn.execute("""UPDATE dwellings SET postcode = 'ZZ9 9AC'
+                        WHERE id = (SELECT dwelling_id FROM listings WHERE listing_id = $1)""", me)
+    for n, year in enumerate([2009, 2009], start=1):
+        await _certificate(fn, n, f"{n} Itest Way", 90)
+        await fn.execute("UPDATE epc_certificates SET built_year = $2 WHERE certificate_id = $1", f"itest-cert-{n}", year)
+    assert await built() is None                                    # two certificates: too few
+    await _certificate(fn, 3, "3 Itest Way", 90)
+    await fn.execute("UPDATE epc_certificates SET built_year = 1890 WHERE certificate_id = 'itest-cert-3'")
+    assert await built() == (2009, "postcode")                      # two of three agree
+    await _certificate(fn, 4, "4 Itest Way", 90)
+    await fn.execute("UPDATE epc_certificates SET built_year = 1890 WHERE certificate_id = 'itest-cert-4'")
+    assert await built() is None                                    # half and half: a mixed postcode
+    await fn.execute("UPDATE listing_snapshots SET description = 'A 1930s semi-detached house' WHERE listing_id = $1", me)
+    assert await built() == (1935, "description")
+    await _own_certificate(fn, me, m2=86)
+    assert await built() == (1935, "description")                   # its certificate does not say
+    await fn.execute("""UPDATE epc_certificates SET built_year = 1940 WHERE certificate_id =
+                        (SELECT d.epc_certificate_id FROM dwellings d JOIN listings l ON l.dwelling_id = d.id
+                         WHERE l.listing_id = $1)""", me)
+    assert await built() == (1940, "own certificate")
+
+
+class _OnePool:
+    """The fn fixture's connection as a pool, for code that acquires one."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def acquire(self):
+        conn = self._conn
+
+        class Held:
+            async def __aenter__(self):
+                return conn
+
+            async def __aexit__(self, *exc):
+                return False
+        return Held()
+
+
+async def test_fr1220_ages_asks_the_certificates_read_before(pool, fn, capsys, monkeypatch):  # noqa: F811
+    me = await _semi(pool, fn)
+    for paon in ("1", "2", "3"):
+        await _built(fn, paon, None, asked=False)                   # read for their area and form, not their age
+    asked = []
+
+    class Client(_FormClient):
+        async def certificates(self, postcode):
+            self.asked.append(postcode)
+            return [Certificate(f"itest-near-{n}", postcode, f"{n} Itest Way", None, None, None, None, date(2020, 1, n))
+                    for n in range(1, 8)]
+
+        async def details(self, certificate_id):
+            self.asked.append(certificate_id)
+            band = {"itest-age-1": "A", "itest-age-2": "NR"}.get(certificate_id, "K")
+            return details_of({"total_floor_area": 90, "built_form": "2", "property_type": "0",
+                               "sap_building_parts": [{"building_part_number": 1, "construction_age_band": band}]})
+    monkeypatch.setattr(cli, "epc_client", lambda: Client(asked))
+    epc = EpcRepository(_OnePool(fn))
+    await cli.ages(epc, me, limit=2)
+    assert "2 certificates asked when their house was built" in (out := capsys.readouterr().out)
+    assert "1 of sales and houses still to ask: run again" in out
+    await fn.execute("""UPDATE dwellings SET postcode = 'ZZ9 9AC'
+                        WHERE id = (SELECT dwelling_id FROM listings WHERE listing_id = $1)""", me)
+    await cli.ages(epc, me)
+    # The third sale's, then five of the seven houses of its own postcode, nothing else saying when it was built.
+    assert sorted(asked[:3]) == ["itest-age-1", "itest-age-2", "itest-age-3"]
+    assert asked[3:] == ["ZZ9 9AC", *(f"itest-near-{n}" for n in (7, 6, 5, 4, 3))]
+    assert "6 certificates asked when their house was built, 6 say" in capsys.readouterr().out
+    years = {r["paon"]: r["built_year"] for r in await fn.fetch(
+        """SELECT s.paon, c.built_year FROM sold_prices s JOIN epc_certificates c
+           ON c.certificate_id = s.epc_certificate_id WHERE s.street = 'ITEST ROAD'""")}
+    assert years == {"1": 1890, "2": None, "3": 2009}
+    assert tuple(await fn.fetchrow("SELECT * FROM house_built($1)", me)) == (2009, "postcode")
+    # One that does not say is not asked again.
+    before = len(asked)
+    await cli.ages(epc, me)
+    assert len(asked) == before and "0 certificates asked" in capsys.readouterr().out
+
+
+async def test_fr1220_the_backtest_measures_the_age(pool, fn, capsys):  # noqa: F811
+    me = await _among_victorians(pool, fn)
+    await _agreed(fn, me, 60, 460000)
+    await _sale(fn, 455000, 90, street="ITEST CIRCUIT RD", paon="12", km=0.1, months=1)       # its own sale
+    with pytest.raises(cli.UsageError, match="--own-age is for --age"):
+        await cli.backtest(fn, own_age=True)
+    await cli.backtest(fn, worst=0)
+    assert "By when it was built" not in capsys.readouterr().out        # its sale's certificate not known
+    await fn.execute("""INSERT INTO epc_certificates (certificate_id, postcode, address1, floor_m2, lodged_on, built_year)
+                        VALUES ('itest-age-own', 'ZZ9 9AA', '12 Itest Circuit Road', 90, '2024-05-01', 2009)""")
+    await fn.execute("""UPDATE sold_prices SET epc_certificate_id = 'itest-age-own'
+                        WHERE street = 'ITEST CIRCUIT RD'""")
+    await cli.backtest(fn, worst=0)
+    out = capsys.readouterr().out
+    assert "By when it was built: 1983 on 1 (error" in out and "Age known to the model" not in out
+    await cli.backtest(fn, age_scale=25, own_age=True, worst=0)
+    out = capsys.readouterr().out
+    assert "Backtest age 25 own:" in out and "Age known to the model of 1 of 1 houses" in out
+    rows = {r["variant"]: r for r in await fn.fetch("SELECT * FROM valuation_backtest WHERE listing_id = $1", me)}
+    assert rows["current"]["estimate"] < 380000 < 450000 < rows["age 25 own"]["estimate"]
+    assert (rows["age 25 own"]["built_year"], rows["age 25 own"]["built_from"]) == (2009, "given")
