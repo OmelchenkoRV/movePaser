@@ -35,6 +35,12 @@ a detached, semi-detached or terraced house (VALUED_TYPES) since a date.
   forms_to_read gives the certificates of the sales that value a house not
   read for their form yet, and type_conflicts the sales whose type is not
   their certificate's (certificate_form in db/estimate_price.sql).
+- ages_to_read, postcodes_without_age and to_read_for_age: when houses
+  were built (FR-12.20, Alembic 066). A certificate read in full since
+  keeps it (store_details), as one from a bulk file does (store); these
+  give the certificates of the sales that value a house, and of houses
+  themselves, read before then, and the postcodes to tell the age of the
+  houses for sale that nothing else tells.
 """
 from collections import defaultdict
 from datetime import date
@@ -49,14 +55,16 @@ VALUED_TYPES = ("D", "S", "T")
 
 _CERT_COLUMNS = ("certificate_id", "postcode", "address1", "address2", "address3", "address4", "uprn", "floor_m2",
                  "lodged_on")
-_CERT_TYPES = ("text", "text", "text", "text", "text", "text", "text", "numeric", "date")
+_CERT_TYPES = ("text", "text", "text", "text", "text", "text", "text", "numeric", "date", "smallint")
+_STORE_COLUMNS = (*_CERT_COLUMNS, "built_year")
 _STORE_SQL = f"""
-    INSERT INTO epc_certificates ({", ".join(_CERT_COLUMNS)})
+    INSERT INTO epc_certificates ({", ".join(_STORE_COLUMNS)})
     SELECT * FROM unnest({", ".join(f"${i}::{t}[]" for i, t in enumerate(_CERT_TYPES, start=1))})
     ON CONFLICT (certificate_id) DO UPDATE SET
         {", ".join(f"{c} = EXCLUDED.{c}" for c in _CERT_COLUMNS[1:-2])},
         floor_m2 = coalesce(EXCLUDED.floor_m2, epc_certificates.floor_m2),
         lodged_on = EXCLUDED.lodged_on,
+        built_year = coalesce(EXCLUDED.built_year, epc_certificates.built_year),
         details_at = CASE WHEN EXCLUDED.floor_m2 IS NOT NULL THEN now() ELSE epc_certificates.details_at END,
         fetched_at = now()
 """
@@ -127,6 +135,7 @@ SELECT u.postcode, u.street, u.live,
                OR c.habitable_rooms BETWEEN u.beds + 1 AND u.beds + 2)) >= $1 AS enough
 FROM unsized u
 """
+AGES_PER_POSTCODE = 5       # FR-12.20: certificates of a postcode asked when it was built
 CERTIFICATES_NEEDED = 3     # certificate_area's p_min
 
 # FR-12.17: the houses of listings but rentals with a house number or a
@@ -189,7 +198,7 @@ class EpcRepository:
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 if certificates:
-                    await conn.execute(_STORE_SQL, *[[getattr(c, col) for c in certificates] for col in _CERT_COLUMNS])
+                    await conn.execute(_STORE_SQL, *[[getattr(c, col) for c in certificates] for col in _STORE_COLUMNS])
                 if counts:
                     await conn.execute(
                         """INSERT INTO epc_postcodes (postcode, certificates)
@@ -256,10 +265,12 @@ class EpcRepository:
         await (conn or self.pool).execute(
             """UPDATE epc_certificates
                SET floor_m2 = coalesce($2, floor_m2), built_form = $3, property_type = $4, kind = $5,
-                   habitable_rooms = $6, form_read_at = now(),
+                   habitable_rooms = $6, built_year = coalesce($7, built_year), form_read_at = now(),
+                   age_read_at = now(),
                    details_at = CASE WHEN $2::numeric IS NOT NULL THEN now() ELSE details_at END
                WHERE certificate_id = $1""",
-            certificate_id, d.floor_m2, d.built_form, d.property_type, d.kind, d.habitable_rooms)
+            certificate_id, d.floor_m2, d.built_form, d.property_type, d.kind, d.habitable_rooms,
+            d.built_year)
 
     async def _store_area(self, conn, certificate_id: str, area: Optional[float]) -> None:
         await conn.execute("UPDATE epc_certificates SET floor_m2 = $2, details_at = now() WHERE certificate_id = $1",
@@ -370,6 +381,79 @@ class EpcRepository:
                ORDER BY bool_or(s.property_type IN ('D', 'S')) DESC, max(s.sold_on) DESC, c.certificate_id""",
             list(VALUED_TYPES), since, None if sales is None else list(sales))
         return [r["certificate_id"] for r in rows]
+
+    async def ages_to_read(self, since: date, sales: Optional[Sequence] = None,
+                           listing_id: Optional[str] = None) -> List[str]:
+        """The certificates not asked yet when their house was built, and
+        not saying: the houses' own first, then those of the sales that
+        value a house since a date, the latest first; or, of a listing,
+        its house's own and these sales' (transaction IDs) only."""
+        rows = await self.pool.fetch(
+            """SELECT x.certificate_id FROM (
+                   SELECT d.epc_certificate_id AS certificate_id, 0 AS o, NULL::date AS sold_on
+                   FROM dwellings d
+                   WHERE d.epc_certificate_id IS NOT NULL
+                     AND ($4::text IS NULL OR d.id = (SELECT l.dwelling_id FROM listings l WHERE l.listing_id = $4))
+                   UNION ALL
+                   SELECT s.epc_certificate_id, 1, s.sold_on FROM sold_prices s
+                   WHERE s.epc_certificate_id IS NOT NULL AND s.category = 'A'
+                     AND s.property_type = ANY($1::text[]) AND s.sold_on >= $2
+                     AND ($3::uuid[] IS NULL OR s.transaction_id = ANY($3::uuid[]))
+               ) x
+               JOIN epc_certificates c ON c.certificate_id = x.certificate_id
+               WHERE c.built_year IS NULL AND c.age_read_at IS NULL
+               GROUP BY x.certificate_id
+               ORDER BY min(x.o), max(x.sold_on) DESC NULLS LAST, x.certificate_id""",
+            list(VALUED_TYPES), since, None if sales is None else list(sales), listing_id)
+        return [r["certificate_id"] for r in rows]
+
+    async def postcodes_without_age(self, listing_id: Optional[str] = None) -> List[str]:
+        """The full postcodes of houses for sale and on the market whose age
+        nothing tells (house_built), or of a listing's house, that still
+        have too few certificates asked for it, the most such houses
+        first."""
+        rows = await self.pool.fetch(
+            f"""SELECT h.postcode FROM (
+                    SELECT DISTINCT ON (d.id) d.id, upper(trim(d.postcode)) AS postcode, l.listing_id
+                    FROM listings l
+                    JOIN dwellings d          ON d.id = l.dwelling_id
+                    JOIN v_listing_latest v   ON v.listing_id = l.listing_id
+                    LEFT JOIN offer_types ot  ON ot.id = v.offer_type_id
+                    LEFT JOIN statuses st     ON st.id = v.status_id
+                    WHERE coalesce(ot.name, '') <> 'For rent' AND upper(trim(d.postcode)) ~ '{FULL_POSTCODE}'
+                      AND CASE WHEN $1::text IS NULL THEN coalesce(upper(st.name) <> 'OFF THE MARKET', true)
+                               ELSE l.listing_id = $1 END
+                    ORDER BY d.id, l.listing_id
+                ) h
+                WHERE NOT EXISTS (SELECT 1 FROM house_built(h.listing_id))
+                  AND (SELECT count(*) FROM epc_certificates c
+                       WHERE c.postcode = h.postcode AND c.age_read_at IS NOT NULL) < {AGES_PER_POSTCODE}
+                GROUP BY h.postcode
+                ORDER BY count(*) DESC, h.postcode""", listing_id)
+        return [r["postcode"] for r in rows]
+
+    async def to_read_for_age(self, postcode: str) -> List[str]:
+        """The latest certificates of a postcode's houses (no flat) to ask
+        when they were built, enough with those asked already."""
+        rows = await self.pool.fetch(
+            f"""SELECT c.certificate_id FROM ({_LATEST.replace("u.postcode", "$1")}) latest
+                JOIN epc_certificates c USING (certificate_id)
+                WHERE c.built_year IS NULL AND c.age_read_at IS NULL
+                ORDER BY c.lodged_on DESC NULLS LAST
+                LIMIT greatest($2 - (SELECT count(*) FROM epc_certificates a
+                                     WHERE a.postcode = $1 AND a.age_read_at IS NOT NULL), 0)""",
+            postcode, AGES_PER_POSTCODE)
+        return [r["certificate_id"] for r in rows]
+
+    async def ages_known(self, since: date) -> Tuple[int, int]:
+        """How many sales value a house since a date, and of how many the
+        built year is known."""
+        row = await self.pool.fetchrow(
+            """SELECT count(*) AS sales, count(*) FILTER (WHERE c.built_year IS NOT NULL OR s.new_build) AS known
+               FROM sold_prices s LEFT JOIN epc_certificates c ON c.certificate_id = s.epc_certificate_id
+               WHERE s.category = 'A' AND s.property_type = ANY($1::text[]) AND s.floor_m2 IS NOT NULL
+                 AND s.sold_on >= $2""", list(VALUED_TYPES), since)
+        return row["sales"], row["known"]
 
     async def type_conflicts(self, since: date, sales: Optional[Sequence] = None) -> Tuple[int, List[Dict]]:
         """The sales that value a house since a date (or these only) whose

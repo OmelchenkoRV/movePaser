@@ -10,15 +10,18 @@ Usage:
     python manage_sold_prices.py areas [--district RG30 ...] [--limit N] [--since YYYY-MM-DD] [--file FILE ...] [--no-listings]
     python manage_sold_prices.py hpi [--month YYYY-MM] [--file FILE]
     python manage_sold_prices.py show LISTING_ID [--radius KM] [--tolerance 0.25] [--type D|S|T|F] [--area M2]
+                                          [--age [YEARS]] [--built YEAR]
     python manage_sold_prices.py type LISTING_ID D|S|T|F|O|none
     python manage_sold_prices.py type --file FILE
     python manage_sold_prices.py condition LISTING_ID [LEVEL|none|auto] [--aspect ASPECT] [--note TEXT]
     python manage_sold_prices.py certificate LISTING_ID [NUMBER|none|auto]
     python manage_sold_prices.py check-types [LISTING_ID] [--limit N]
+    python manage_sold_prices.py ages [LISTING_ID] [--limit N]
     python manage_sold_prices.py backtest [--area-factor 0.95] [--own-epc] [--no-own-certificate] [--no-typical-area]
                                           [--no-certificate-area]
                                           [--area-cap 1.3 | --no-area-cap] [--trend]
                                           [--estate [--estate-km 0.3] [--estate-k 3]] [--street-cap 1.1]
+                                          [--age [YEARS] [--own-age]]
                                           [--worst 10] [--calibrate]
     python manage_sold_prices.py summary
 
@@ -66,7 +69,11 @@ show         a house's estimate from its sold comparables and the sales
              themselves, as db/estimate_price.sql's estimate_price and
              sold_comps give them (load that file first): its own street
              and postcode first, then the rest nearest first, each sold
-             price and today's, its area, price per m2 and weight.
+             price and today's, its area, price per m2, when its house was
+             built and weight. --age weighs the sales by how near their
+             houses are to it in age (FR-12.20), one YEARS older or newer
+             (25) counting for a third; --built gives the house's own year
+             when nothing stored does.
 type         set the Land Registry type of a listing's house by hand, for
              a house whose listings and descriptions do not say it
              (dwellings.sale_type, Alembic 053): D detached, S semi-
@@ -90,6 +97,15 @@ check-types  the sales whose Land Registry type is not their certificate's
              A sale its certificate calls mid-terrace is listed; show
              marks it, and show and backtest --certificate-type count it
              as terraced.
+ages         when houses were built (FR-12.20), from their certificates: a
+             year or an age band. A certificate read since Alembic 066
+             keeps it; this asks those read before: the houses' own, then
+             those of the sales that value a house (24 months), the latest
+             first, then a few in the postcode of each house for sale whose
+             age nothing else tells. At most --limit a run (2,000); run
+             again for the rest. With a listing, only its house's and the
+             sales' it is valued from. areas --file, with a bulk download,
+             gives them all at once.
 condition    a house's condition, layout, construction and use: what its
              descriptions and plans say (house_condition) and what was set
              by hand. With a level (touch_up, modernise, refurbish,
@@ -128,8 +144,10 @@ backtest     how far the valuation is from what houses really sold for
              toward the sales next to the house (on its street or in its
              postcode, or within --estate-km; --estate-k of them move it
              half way, FR-12.13), --street-cap valuing a house at most that
-             multiple of the highest sale on its street (FR-12.16), each a
-             variant of its own,
+             multiple of the highest sale on its street (FR-12.16), --age
+             weighing the sales by age as show does, with --own-age from
+             the year its own sale's certificate gives (what a known age is
+             worth), each a variant of its own,
              reported by where its areas came from, by the quarter the
              sales were agreed, against the model as it is on the houses
              both valued, and for listed areas over 1.2 times the usual
@@ -189,7 +207,7 @@ from db.config import DB_CONFIG
 from db.app_settings import SALE_SHIFT_RANGE, SALE_WEIGHT_RANGE
 from db.repositories.app_settings import AppSettingsRepository, load_app_settings
 from db.repositories.backtest import (
-    AREA_CAP, CALIBRATION_MIN_HOUSES, ESTATE_K, ESTATE_KM, LARGE, STREET_MIN, BacktestRepository,
+    AGE_SCALE, AREA_CAP, CALIBRATION_MIN_HOUSES, ESTATE_K, ESTATE_KM, LARGE, STREET_MIN, BacktestRepository,
 )
 from db.repositories.epc import FULL_POSTCODE, EpcRepository, NotNow
 from db.repositories.sold_prices import Applied, SoldPriceRepository
@@ -335,6 +353,8 @@ BACKTEST_PROGRESS = 50  # houses valued between progress lines
 GIVE_UP = 20            # requests failing in a row before stopping
 VALUE_MONTHS = 24       # FR-12.4: the sales that value a house
 FORMS_LIMIT = 300       # FR-12.18: certificates check-types reads in a run
+AGES_LIMIT = 2000       # FR-12.20: certificates ages reads in a run
+NEAR_AGE = 20           # FR-12.20: years apart show calls near in age
 CONFLICTS_LISTED = 40   # FR-12.18: mid-terraces check-types lists
 
 
@@ -616,6 +636,32 @@ def form_disagrees(kind: str, form: Optional[str]) -> bool:
     return bool(form) and _FORM_TYPES.get(form) != kind
 
 
+def built_text(year: Optional[int]) -> str:
+    """A built year as show prints it: 1890 is the certificates' "before
+    1900"."""
+    return "-" if year is None else "<1900" if year < 1900 else str(year)
+
+
+def _age_line(estimate: dict, comps: Sequence[dict]) -> str:
+    """When the house was built, and how many of its comparables were built
+    near then: with few, the estimate is other houses' price."""
+    year = max(estimate["built_year"], 1890)
+    source = {"own certificate": "its own certificate", "description": "its description",
+              "postcode": "its postcode's certificates", "given": "--built"}[estimate["built_from"]]
+    when = "before 1900" if year < 1900 else f"about {year}"
+    dated = [c for c in comps if c.get("built_year")]
+    if not dated:
+        return f"Built {when} ({source}); no sale's age is known yet: run ages {estimate['listing_id']}"
+    near = [c for c in dated if abs(max(c["built_year"], 1890) - year) <= NEAR_AGE]
+    line = (f"Built {when} ({source}): {len(near)} of the {len(dated)} sales whose age is known are of houses "
+            f"built within {NEAR_AGE} years of it")
+    if near:
+        prices = sorted(c["price_per_m2"] for c in near)
+        middle = (prices[(len(prices) - 1) // 2] + prices[len(prices) // 2]) / 2
+        line += f", at a median £{middle:,.0f}/m²"
+    return line
+
+
 def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence[dict]) -> List[str]:
     """A house's estimate and its sold comparables, as show prints them."""
     if not estimate:
@@ -662,15 +708,18 @@ def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence
                  f"{_pounds(estimate['street_median'])}, highest {_pounds(high)} at today's prices"
                  + (f"; the estimate is {100 * (est / high - 1):.0f}% above the highest"
                     if est is not None and high and est > high else ""))
+    if estimate["basis"] == "sold" and estimate.get("built_year"):
+        head += "\n  " + _age_line(estimate, comps)
     lines = [head]
     if comps:
-        lines.append(f"{'Sold':<10} {'Price':>9} {'Today':>9} {'Index':>6} {'m²':>6} {'£/m²':>6} {'km':>5} "
-                     f"{'Weight':>6}  Address")
+        lines.append(f"{'Sold':<10} {'Price':>9} {'Today':>9} {'Index':>6} {'m²':>6} {'£/m²':>6} {'Built':>5} "
+                     f"{'km':>5} {'Weight':>6}  Address")
         for c in comps:
             index = "-" if c["hpi_change"] is None else f"{c['hpi_change']:+.1f}%"
             lines.append(f"{c['sold_on']:%Y-%m-%d} {_pounds(c['price']):>9} {_pounds(c['price_today']):>9} "
-                         f"{index:>6} {c['m2']:>6} {c['price_per_m2']:>6,.0f} {c['distance_km']:>5} "
-                         f"{c['weight']:>6}  {c['address']}, {c['postcode']}"
+                         f"{index:>6} {c['m2']:>6} {c['price_per_m2']:>6,.0f} "
+                         f"{built_text(c.get('built_year')):>5} {c['distance_km']:>5} "
+                         f"{c['weight']:>6.3f}  {c['address']}, {c['postcode']}"
                          + (f" (its {c['same_as']})" if c["same_as"] else "")
                          + (f" ({c['certificate_form']} by its certificate)" if form_disagrees(
                              c["property_type"], c.get("certificate_form")) else ""))
@@ -678,19 +727,24 @@ def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence
 
 
 async def _valued(db, listing_id: str, radius: Optional[float] = None, tolerance: Optional[float] = None,
-                  kind: Optional[str] = None, area_m2: Optional[float] = None, certificate_type: bool = False):
+                  kind: Optional[str] = None, area_m2: Optional[float] = None, certificate_type: bool = False,
+                  age_scale: Optional[float] = None, built: Optional[int] = None):
     """A house's estimate and the sales it is valued from."""
     args = (listing_id, radius, tolerance, 3, True, kind)
     try:
         estimate = await db.fetchrow(
             """SELECT * FROM estimate_price($1, $2, $3, $4, $5, $6, p_area_m2 => $7::numeric,
-                                            p_certificate_type => $8::boolean)""", *args, area_m2, certificate_type)
+                                            p_certificate_type => $8::boolean, p_age_scale => $9::numeric,
+                                            p_built_year => $10::integer)""",
+            *args, area_m2, certificate_type, age_scale, built)
         # An area given, or one the listing does not give (the usual one) or caps, is the one searched by.
         area = estimate["area_m2"] if estimate and estimate["area_from"] in (
             "given", "own certificate", "plan less garage", "typical", "certificates", "capped") else None
         comps = await db.fetch(
             """SELECT * FROM sold_comps($1, $2, $3, $4, $5, $6, p_area_m2 => $7::numeric,
-                                        p_certificate_type => $8::boolean)""", *args, area, certificate_type)
+                                        p_certificate_type => $8::boolean, p_age_scale => $9::numeric,
+                                        p_built_year => $10::integer)""",
+            *args, area, certificate_type, age_scale, built)
     except asyncpg.UndefinedFunctionError:
         raise UsageError("The valuation functions are not loaded: "
                          "sudo -u postgres psql -d \"$DB\" -f db/estimate_price.sql")
@@ -698,11 +752,13 @@ async def _valued(db, listing_id: str, radius: Optional[float] = None, tolerance
 
 
 async def show(db, listing_id: str, radius: Optional[float] = None, tolerance: Optional[float] = None,
-               kind: Optional[str] = None, area_m2: Optional[float] = None, certificate_type: bool = False) -> int:
+               kind: Optional[str] = None, area_m2: Optional[float] = None, certificate_type: bool = False,
+               age_scale: Optional[float] = None, built: Optional[int] = None) -> int:
     """Print a house's estimate and its sold comparables (FR-12.8), at
     area_m2 if given (its own certificate's, say). db is a pool or a
     connection holding db/estimate_price.sql's functions."""
-    estimate, comps = await _valued(db, listing_id, radius, tolerance, kind, area_m2, certificate_type)
+    estimate, comps = await _valued(db, listing_id, radius, tolerance, kind, area_m2, certificate_type, age_scale,
+                                    built)
     for line in comparables_lines(listing_id, dict(estimate) if estimate else None, [dict(c) for c in comps]):
         print(line)
     print(ATTRIBUTION)
@@ -898,6 +954,70 @@ async def check_types(epc: EpcRepository, listing_id: Optional[str] = None, limi
     return 0
 
 
+async def ages(epc: EpcRepository, listing_id: Optional[str] = None, limit: int = AGES_LIMIT) -> int:
+    """FR-12.20: ask the certificates read before Alembic 066 when their
+    houses were built: the houses' own, the sales' that value a house, and
+    a few in the postcode of each house for sale nothing else tells of; or
+    only a listing's house's and its comparables'."""
+    linked = await epc.link_sales()
+    if linked:
+        print(f"{linked:,} sales linked to the certificate their floor area came from")
+    since, sales = _months_ago(VALUE_MONTHS), None
+    if listing_id:
+        estimate, comps = await _valued(epc.pool, listing_id)
+        if not estimate:
+            raise UsageError(f"{listing_id}: no such listing, or it has no area to value")
+        sales = [c["transaction_id"] for c in comps]
+        since = min([since, *(c["sold_on"] for c in comps)])
+    failures, read, told = _Failures(), 0, 0
+
+    async def ask(client, certificates: Sequence[str]) -> None:
+        nonlocal read, told
+        fetch = _area_reader(client, failures, "when their house was built")
+        for certificate_id in certificates[:max(limit - read, 0)]:
+            try:
+                found = await fetch(certificate_id)
+            except NotNow:
+                continue
+            found = found if isinstance(found, Details) else Details(found, None, None, None)
+            await epc.store_details(certificate_id, found)
+            read += 1
+            told += found.built_year is not None
+
+    waiting = await epc.ages_to_read(since, sales, listing_id)
+    postcodes: List[str] = []
+    try:
+        if waiting or limit:
+            async with epc_client() as client:
+                await ask(client, waiting)
+                if read < limit:            # the sales done: the houses whose age nothing tells
+                    postcodes = await epc.postcodes_without_age(listing_id)
+                    for n, postcode in enumerate(postcodes):
+                        if read >= limit:
+                            postcodes = postcodes[n:]
+                            break
+                        if not await epc.searched_within(postcode, SEARCH_DAYS):
+                            await _fetch(epc, client, [postcode], failures)
+                        await ask(client, await epc.to_read_for_age(postcode))
+                    else:
+                        postcodes = []
+    except asyncpg.UndefinedFunctionError:
+        raise UsageError("The valuation functions are not loaded: "
+                         "sudo -u postgres psql -d \"$DB\" -f db/estimate_price.sql")
+    left = len(await epc.ages_to_read(since, sales, listing_id))
+    print(f"{read:,} certificates asked when their house was built, {told:,} say"
+          + (f" ({failures.total:,} requests failed)" if failures.total else ""))
+    if left:
+        print(f"  {left:,} of sales and houses still to ask: run again")
+    elif postcodes:
+        print(f"  {len(postcodes):,} postcodes of houses for sale still to ask: run again")
+    if not listing_id:
+        count, known = await epc.ages_known(since)
+        print(f"{known:,} of the {count:,} sales that value a house have a known age"
+              + (f" ({100 * known / count:.0f}%)" if count else ""))
+    return 0
+
+
 def _pct(value) -> str:
     return "-" if value is None else f"{100 * float(value):+.1f}%"
 
@@ -906,7 +1026,8 @@ def _variant(area_factor: float, own_epc: bool, typical_area: bool, area_cap: Op
              trend: bool = False, estate: bool = False, estate_km: float = ESTATE_KM,
              estate_k: float = ESTATE_K, certificate_area: bool = True,
              street_cap: Optional[float] = None, own_certificate: bool = True,
-             certificate_type: bool = False, typical_garage: bool = True) -> str:
+             certificate_type: bool = False, typical_garage: bool = True,
+             age_scale: Optional[float] = None, own_age: bool = False) -> str:
     cap = [] if area_cap == AREA_CAP else ["no cap"] if not area_cap else [f"cap {area_cap:g}"]
     near = (["estate" + (f" {estate_km:g} km" if estate_km != ESTATE_KM else "")
              + (f" k {estate_k:g}" if estate_k != ESTATE_K else "")] if estate else [])
@@ -914,7 +1035,8 @@ def _variant(area_factor: float, own_epc: bool, typical_area: bool, area_cap: Op
         + ([] if own_certificate else ["no own certificate"]) + (["certificate type"] if certificate_type else []) \
         + ([] if typical_garage else ["no typical garage"]) \
         + ([] if typical_area else ["no typical area"]) + ([] if certificate_area else ["no certificate area"]) \
-        + cap + (["trend"] if trend else []) + near + ([f"street cap {street_cap:g}"] if street_cap else [])
+        + cap + (["trend"] if trend else []) + near + ([f"street cap {street_cap:g}"] if street_cap else []) \
+        + ([f"age {age_scale:g}" + (" own" if own_age else "")] if age_scale else [])
     return ", ".join(parts) or "current"
 
 
@@ -950,12 +1072,15 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
                    estate_km: float = ESTATE_KM, estate_k: float = ESTATE_K,
                    certificate_area: bool = True, street_cap: Optional[float] = None,
                    own_certificate: bool = True, certificate_type: bool = False,
-                   typical_garage: bool = True) -> int:
+                   typical_garage: bool = True, age_scale: Optional[float] = None, own_age: bool = False) -> int:
     """Value each sold house as at the day its sale was agreed and compare
     the estimate with the price it sold for."""
     repo = BacktestRepository(db)
     variant = _variant(area_factor, own_epc, typical_area, area_cap, trend, estate, estate_km, estate_k,
-                       certificate_area, street_cap, own_certificate, certificate_type, typical_garage)
+                       certificate_area, street_cap, own_certificate, certificate_type, typical_garage,
+                       age_scale, own_age)
+    if own_age and not age_scale:
+        raise UsageError("--own-age is for --age")
     if calibrate and variant != "current":
         raise UsageError("--calibrate stores the model as it is: run it without the variant's options")
     try:
@@ -973,7 +1098,8 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
         value = await repo.value(pair["listing_id"], pair["agreed_on"], area_factor,
                                  pair["epc_m2"] if own_epc else None, typical_area, area_cap, trend,
                                  estate, estate_km, estate_k, certificate_area, cap, own_certificate,
-                                 certificate_type, typical_garage)
+                                 certificate_type, typical_garage, age_scale,
+                                 pair["epc_built_year"] if own_age else None)
         rows.append({**pair, **(value or {})})
         if n % BACKTEST_PROGRESS == 0:
             print(f"  {n:,} of {len(pairs):,} valued")
@@ -1073,6 +1199,17 @@ async def backtest(db, area_factor: float = 1.0, worst: int = 5, limit: Optional
                   f"bias {_pct(g['bias'])}"
                   + (f"; the estimate {_pct(g['over_high'])} on the street's highest, sold "
                      f"{_pct(g['sold_over_high'])} on it" if g["street"] == "above" else ""))
+    if cal:
+        built = await repo.by_age(variant, float(cal["factor"]))
+        if built:
+            print("  By when it was built: " + ", ".join(
+                f"{b['label']} {b['houses']:,} (error {100 * b['error']:.1f}%, bias {_pct(b['bias'])})"
+                for b in built))
+        known = await repo.age_known(variant)
+        if known["known"]:
+            print(f"  Age known to the model of {known['known']:,} of {known['houses']:,} houses"
+                  + (f", {known['years_off']:.0f} years off their own certificates' in the middle one of "
+                     f"{known['checked']:,}" if known["checked"] and not own_age else ""))
     for g in await repo.large(variant):
         print(f"  Listed area {'over' if g['large'] else 'up to'} {LARGE:g}× the usual for houses like it: "
               f"{g['houses']:,} houses, error {100 * g['error']:.1f}%, bias {_pct(g['bias'])}")
@@ -1137,6 +1274,10 @@ def build_parser() -> argparse.ArgumentParser:
     ct.add_argument("listing_id", nargs="?", help="only the sales this listing is valued from")
     ct.add_argument("--limit", type=int, default=FORMS_LIMIT,
                     help=f"read at most this many certificates (default {FORMS_LIMIT})")
+    ag = sub.add_parser("ages", help="ask the certificates when their houses were built")
+    ag.add_argument("listing_id", nargs="?", help="only this listing's house and the sales it is valued from")
+    ag.add_argument("--limit", type=int, default=AGES_LIMIT,
+                    help=f"read at most this many certificates (default {AGES_LIMIT:,})")
     ty = sub.add_parser("type", help="set the Land Registry type of a listing's house by hand")
     ty.add_argument("listing_id", nargs="?")
     ty.add_argument("kind", nargs="?", metavar="D|S|T|F|O|none")
@@ -1184,7 +1325,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="store the calibration as valuation.calibration, for estimate_price to apply")
     bt.add_argument("--worst", type=int, default=5, help="list this many furthest out (default 5)")
     bt.add_argument("--limit", type=int, help="value only the first N houses")
+    bt.add_argument("--own-age", action="store_true",
+                    help="with --age, from the year each house's own sale's certificate says it was built")
+    sh.add_argument("--built", type=int, metavar="YEAR", help="when the house was built, if nothing stored says")
     for p in (sh, bt):
+        p.add_argument("--age", type=float, nargs="?", const=AGE_SCALE, metavar="YEARS",
+                       help=f"weigh the sales by age, one this many years older or newer counting for a third "
+                            f"({AGE_SCALE} with no number)")
         p.add_argument("--certificate-type", action="store_true",
                        help="count a sale its certificate calls mid-terrace as terraced")
     sub.add_parser("summary", help="the sales stored, by postcode district")
@@ -1208,18 +1355,20 @@ async def run(args) -> int:
             return await hpi(repo, args.file, args.month)
         if args.command == "show":
             return await show(pool, args.listing_id, args.radius, args.tolerance, args.type, args.area,
-                              args.certificate_type)
+                              args.certificate_type, args.age, args.built)
         if args.command == "backtest":
             return await backtest(pool, args.area_factor, args.worst, args.limit, args.own_epc, args.typical_area,
                                   args.area_cap, args.trend, args.calibrate, args.estate, args.estate_km,
                                   args.estate_k, args.certificate_area, args.street_cap, args.own_certificate,
-                                  args.certificate_type, args.typical_garage)
+                                  args.certificate_type, args.typical_garage, args.age, args.own_age)
         if args.command == "condition":
             return await house_condition_cmd(pool, args.listing_id, args.level, args.aspect, args.note)
         if args.command == "certificate":
             return await house_certificate_cmd(EpcRepository(pool), args.listing_id, args.value)
         if args.command == "check-types":
             return await check_types(EpcRepository(pool), args.listing_id, args.limit)
+        if args.command == "ages":
+            return await ages(EpcRepository(pool), args.listing_id, args.limit)
         if args.command == "type":
             if not args.file and not args.listing_id:
                 raise UsageError("Name a listing and its type, or --file")

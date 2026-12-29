@@ -24,6 +24,11 @@ not. A postcode search gives no floor area: only the full certificate
 holds it (total_floor_area, in every SAP and RdSAP schema), so the
 certificates are taken in that order (in_preference) and the first with
 an area wins.
+
+A certificate also says when the house was built (built_year_of, FR-12.20):
+an existing home's by an age band, a letter in the full certificate and in
+words in a bulk file, a new home's by the year. The middle of a band stands
+for it.
 """
 import csv
 import io
@@ -58,6 +63,7 @@ class Certificate:
     floor_m2: Optional[float]           # None until the full certificate is read
     lodged_on: Optional[date]
     address4: Optional[str] = None
+    built_year: Optional[int] = None    # built_year_of's, from a bulk file
 
     @property
     def address(self) -> str:
@@ -138,15 +144,68 @@ def floor_area_of(certificate: dict) -> Optional[float]:
     return _number(certificate.get("total_floor_area"))
 
 
+# The register's age bands for England and Wales, by the letter RdSAP gives
+# each (BRE's RdSAP Table S1; L ended and M began with RdSAP 10).
+AGE_BANDS = {"A": "before 1900", "B": "1900-1929", "C": "1930-1949", "D": "1950-1966", "E": "1967-1975",
+             "F": "1976-1982", "G": "1983-1990", "H": "1991-1995", "I": "1996-2002", "J": "2003-2006",
+             "K": "2007-2011", "L": "2012-2021", "M": "2022 onwards"}
+BEFORE = 10                 # "before 1900" stands for 1890
+ONWARDS = 2                 # "2007 onwards", an older schema's last band, for 2009
+
+
+def year_of_band(band) -> Optional[int]:
+    """The year an age band stands for: the middle of its years, 1890 for
+    "before 1900"; a year is itself. Read from the letter ("K"), the words
+    ("England and Wales: 2007-2011", "Pre-1900") or a year ("2010", 2010);
+    None for one that names none ("NO DATA!", "NR", "0")."""
+    text = str(band if band is not None else "").strip()
+    text = AGE_BANDS.get(text.upper(), text)
+    years = [int(y) for y in re.findall(r"(?<!\d)(?:1[5-9]|20)\d\d(?!\d)", text)]
+    if not years:
+        return None
+    if len(years) > 1:
+        return (years[0] + years[1]) // 2
+    if re.search(r"before|pre", text, re.IGNORECASE):
+        return years[0] - BEFORE
+    if "onward" in text.lower():
+        return years[0] + ONWARDS
+    return years[0]
+
+
+def _is_new_dwelling(transaction) -> bool:
+    return str(transaction or "").strip().lower() in ("6", "new dwelling")
+
+
+def built_year_of(certificate: dict) -> Optional[int]:
+    """When a full certificate says the house was built (FR-12.20): its main
+    building part's construction_year (a new home's certificate) or
+    construction_age_band (an existing one's), not an extension's; failing
+    both, the year a new home's certificate was lodged. None when it says
+    nothing."""
+    parts = [p for p in certificate.get("sap_building_parts") or [] if isinstance(p, dict)]
+    main = next((p for p in parts if str(p.get("building_part_number")) == "1"), parts[0] if parts else {})
+    for source in (main, certificate):
+        for name in ("construction_year", "construction_age_band"):
+            year = year_of_band(source.get(name))
+            if year:
+                return year
+    if _is_new_dwelling(certificate.get("transaction_type")):
+        lodged = _date(str(certificate.get("registration_date") or certificate.get("completion_date") or ""))
+        return lodged.year if lodged else None
+    return None
+
+
 @dataclass(frozen=True)
 class Details:
     """What a full certificate says of a house's size and form (FR-12.15):
     its floor area, built form and property type as the register writes
-    them, the D/S/T/F they make (kind_of), and its habitable rooms."""
+    them, the D/S/T/F they make (kind_of), its habitable rooms, and the
+    year it was built, or the middle of its age band (FR-12.20)."""
     floor_m2: Optional[float]
     built_form: Optional[str]
     property_type: Optional[str]
     habitable_rooms: Optional[int]
+    built_year: Optional[int] = None
 
     @property
     def kind(self) -> Optional[str]:
@@ -198,7 +257,8 @@ def details_of(certificate: dict) -> Details:
     return Details(floor_m2=floor_area_of(certificate),
                    built_form=None if built is None else str(built),
                    property_type=None if kind is None else str(kind),
-                   habitable_rooms=int(rooms) if rooms else None)
+                   habitable_rooms=int(rooms) if rooms else None,
+                   built_year=built_year_of(certificate))
 
 
 # A bulk file's columns, by the names the register has used for them.
@@ -212,6 +272,8 @@ _COLUMNS = {
     "uprn": ("UPRN",),
     "floor_m2": ("TOTAL_FLOOR_AREA",),
     "lodged_on": ("LODGEMENT_DATE", "REGISTRATION_DATE", "LODGEMENT_DATETIME"),
+    "built": ("CONSTRUCTION_AGE_BAND", "CONSTRUCTION_YEAR"),
+    "transaction": ("TRANSACTION_TYPE",),
 }
 _REQUIRED = ("certificate_id", "postcode", "address1", "floor_m2", "lodged_on")
 
@@ -258,12 +320,16 @@ def certificates_in(rows: Iterable[Sequence[str]]) -> Iterator[Certificate]:
     for row in rows:
         if not row or not cell(row, "certificate_id") or not cell(row, "postcode"):
             continue
+        lodged_on = _date(cell(row, "lodged_on"))
+        built = year_of_band(cell(row, "built"))
+        if built is None and lodged_on and _is_new_dwelling(cell(row, "transaction")):
+            built = lodged_on.year
         yield Certificate(
             certificate_id=cell(row, "certificate_id"),
             postcode=" ".join(cell(row, "postcode").upper().split()),
             address1=cell(row, "address1"), address2=cell(row, "address2"), address3=cell(row, "address3"),
             address4=cell(row, "address4"), uprn=cell(row, "uprn"), floor_m2=_number(cell(row, "floor_m2")),
-            lodged_on=_date(cell(row, "lodged_on")))
+            lodged_on=lodged_on, built_year=built)
 
 
 def certificates_from_file(path: str) -> Iterator[Certificate]:

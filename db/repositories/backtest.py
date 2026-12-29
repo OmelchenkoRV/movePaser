@@ -23,7 +23,11 @@ far estimate_price's values are from what houses really sold for.
   plan's area though its own certificate is known (p_own_certificate
   false, FR-12.17), or take the sales their certificates call mid-terrace
   for terraced ones (p_certificate_type, FR-12.18), or leave a garage its
-  plan gives no size for in the area (p_typical_garage false, FR-12.19).
+  plan gives no size for in the area (p_typical_garage false, FR-12.19),
+  or weigh the sales by how near their houses are to it in age
+  (p_age_scale, FR-12.20), the house's own built year house_built's or
+  the one its own sale's certificate gives (p_built_year: what a known
+  age is worth).
   The index is read as
   published by that day: its months to 2 months before. Estimates are
   stored uncalibrated (p_calibration 1).
@@ -41,6 +45,9 @@ far estimate_price's values are from what houses really sold for.
   estimate, sold ≈ asking × shift × (estimate / asking)^weight, fitted by
   least squares on the logs; its error beside the asking price's alone,
   and fitted on the earlier half, applied to the later half.
+- by age (FR-12.20): the houses by when they were built, as their own
+  sales' certificates say: whether the model overvalues the old and
+  undervalues the new.
 - condition (FR-12.15): the houses by the condition, layout, construction
   and use their descriptions named as at the day their sales were
   agreed, how far below the calibrated estimate they sold against the
@@ -66,6 +73,7 @@ AREA_CAP = 1.2              # estimate_price's p_area_cap default
 CALIBRATION = 1.0           # valuation.calibration with none stored: none
 CALIBRATION_MIN_HOUSES = 30  # fewer valued from sales: the calibration and the sale fit are not stored
 ESTATE_KM, ESTATE_K = 0.3, 3  # estimate_price's p_estate_km and p_estate_k defaults
+AGE_SCALE = 25              # years apart at which --age counts a sale for a third (FR-12.20)
 
 PAIRS_SQL = f"""
 WITH agreed AS (            -- each house's first sale agreed, by any of its listings
@@ -110,8 +118,11 @@ WITH agreed AS (            -- each house's first sale agreed, by any of its lis
              * power(sin(radians(x.longitude - h.longitude) / 2), 2))) <= {PAIR_KM}
     WHERE h.asking IS NOT NULL AND h.kind IN ('D', 'S', 'T', 'F')
 )
-SELECT dwelling_id, listing_id, agreed_on, asking, transaction_id, sold_price, sold_on, epc_m2
-FROM candidates
+SELECT c.dwelling_id, c.listing_id, c.agreed_on, c.asking, c.transaction_id, c.sold_price, c.sold_on, c.epc_m2,
+       ec.built_year AS epc_built_year      -- when its own certificate says it was built (FR-12.20)
+FROM candidates c
+JOIN sold_prices sp ON sp.transaction_id = c.transaction_id
+LEFT JOIN epc_certificates ec ON ec.certificate_id = sp.epc_certificate_id
 WHERE for_house = 1 AND for_sale = 1
 ORDER BY agreed_on, dwelling_id
 """
@@ -119,13 +130,14 @@ ORDER BY agreed_on, dwelling_id
 VALUE_SQL = """
 SELECT basis, estimate, estimate_low, estimate_high, sold_comps, area_m2, area_from, typical_m2,
        condition, works, layout, layout_discount, construction, construction_discount, house_use, use_discount,
-       street_sales, street_median, street_high, street_factor
+       street_sales, street_median, street_high, street_factor, built_year, built_from
 FROM estimate_price($1, p_as_of => $2::date, p_area_factor => $3::numeric, p_area_m2 => $4::numeric,
                     p_typical_area => $5::boolean, p_area_cap => $6::numeric, p_trend => $7::boolean,
                     p_calibration => 1, p_estate => $8::boolean, p_estate_km => $9::float8,
                     p_estate_k => $10::numeric, p_certificate_area => $11::boolean,
                     p_street_cap => $12::numeric, p_own_certificate => $13::boolean,
-                    p_certificate_type => $14::boolean, p_typical_garage => $15::boolean)
+                    p_certificate_type => $14::boolean, p_typical_garage => $15::boolean,
+                    p_age_scale => $16::numeric, p_built_year => $17::integer)
 """
 
 REPORT_SQL = """
@@ -198,6 +210,33 @@ SELECT CASE WHEN coalesce(street_sales, 0) < {STREET_MIN} THEN 'few'
            FILTER (WHERE street_high > 0) AS sold_over_high
 FROM valuation_backtest WHERE variant = $1 AND {SOLD}
 GROUP BY 1 ORDER BY 1
+"""
+
+# FR-12.20: the houses by when their own sales' certificates say they were
+# built: how far the calibrated estimate was off the price each sold for.
+AGE_SQL = f"""
+SELECT CASE WHEN ec.built_year < 1930 THEN 0 WHEN ec.built_year < 1983 THEN 1 ELSE 2 END AS age,
+       count(*) AS houses,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY abs(b.estimate * $2 / b.sold_price - 1)) AS error,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY b.estimate * $2 / b.sold_price - 1) AS bias
+FROM valuation_backtest b
+JOIN sold_prices sp ON sp.transaction_id = b.transaction_id
+JOIN epc_certificates ec ON ec.certificate_id = sp.epc_certificate_id
+WHERE b.variant = $1 AND b.basis = 'sold' AND b.estimate IS NOT NULL AND ec.built_year IS NOT NULL
+GROUP BY 1 ORDER BY 1
+"""
+AGE_BANDS = ("before 1930", "1930 to 1982", "1983 on")
+
+# Of how many houses the model knew an age (house_built), and how near it
+# was to their own sales' certificates'.
+AGE_KNOWN_SQL = """
+SELECT count(*) AS houses, count(b.built_year) AS known,
+       count(*) FILTER (WHERE b.built_year IS NOT NULL AND ec.built_year IS NOT NULL) AS checked,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY abs(b.built_year - ec.built_year)) AS years_off
+FROM valuation_backtest b
+JOIN sold_prices sp ON sp.transaction_id = b.transaction_id
+LEFT JOIN epc_certificates ec ON ec.certificate_id = sp.epc_certificate_id
+WHERE b.variant = $1 AND b.basis = 'sold' AND b.estimate IS NOT NULL
 """
 
 # The factor (median sale price over estimate) on all the houses, and on
@@ -341,10 +380,11 @@ class BacktestRepository:
                     trend: bool = False, estate: bool = False, estate_km: float = ESTATE_KM,
                     estate_k: float = ESTATE_K, certificate_area: bool = True,
                     street_cap: Optional[float] = None, own_certificate: bool = True,
-                    certificate_type: bool = False, typical_garage: bool = True) -> Optional[Dict]:
+                    certificate_type: bool = False, typical_garage: bool = True,
+                    age_scale: Optional[float] = None, built_year: Optional[int] = None) -> Optional[Dict]:
         row = await self.db.fetchrow(VALUE_SQL, listing_id, as_of, area_factor, area_m2, typical_area, area_cap, trend,
                                      estate, estate_km, estate_k, certificate_area, street_cap, own_certificate,
-                                     certificate_type, typical_garage)
+                                     certificate_type, typical_garage, age_scale, built_year)
         return dict(row) if row else None
 
     async def store(self, variant: str, area_factor: float, rows: Sequence[Dict]) -> int:
@@ -356,9 +396,9 @@ class BacktestRepository:
                         sold_on, basis, estimate, estimate_low, estimate_high, sold_comps, area_m2, area_from,
                         area_factor, epc_m2, typical_m2, condition, works, layout, layout_discount,
                         construction, construction_discount, house_use, use_discount,
-                        street_sales, street_median, street_high, street_factor)
+                        street_sales, street_median, street_high, street_factor, built_year, built_from)
                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                           $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)""",
+                           $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)""",
                 [(variant, r["dwelling_id"], r["listing_id"], r["transaction_id"], r["agreed_on"], r["asking"],
                   r["sold_price"], r["sold_on"], r.get("basis"), r.get("estimate"), r.get("estimate_low"),
                   r.get("estimate_high"), r.get("sold_comps"), r.get("area_m2"), r.get("area_from"),
@@ -366,7 +406,7 @@ class BacktestRepository:
                   r.get("condition"), r.get("works"), r.get("layout"), r.get("layout_discount"),
                   r.get("construction"), r.get("construction_discount"), r.get("house_use"),
                   r.get("use_discount"), r.get("street_sales"), r.get("street_median"), r.get("street_high"),
-                  r.get("street_factor"))
+                  r.get("street_factor"), r.get("built_year"), r.get("built_from"))
                  for r in rows])
         return len(rows)
 
@@ -415,6 +455,14 @@ class BacktestRepository:
         and with too few sold there to tell (STREET_SQL), the estimates
         times factor, the calibration."""
         return [dict(r) for r in await self.db.fetch(STREET_SQL, variant, factor)]
+
+    async def by_age(self, variant: str, factor: float) -> List[Dict]:
+        """The error by when the houses were built (AGE_SQL), the estimates
+        times factor, the calibration, each band named."""
+        return [{**dict(r), "label": AGE_BANDS[r["age"]]} for r in await self.db.fetch(AGE_SQL, variant, factor)]
+
+    async def age_known(self, variant: str) -> Dict:
+        return dict(await self.db.fetchrow(AGE_KNOWN_SQL, variant))
 
     async def large(self, variant: str) -> List[Dict]:
         return [dict(r) for r in await self.db.fetch(LARGE_SQL, variant)]
