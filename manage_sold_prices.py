@@ -625,6 +625,7 @@ def _pounds(value) -> str:
 # show: where the area valued came from, where the word alone is unclear.
 _AREA_FROM = {"own certificate": "its own certificate",
               "plan less garage": "its plan less a typical garage, as the plan gives its garage no size: approximate",
+              "plan less outbuilding": "its plan less the building apart from the house",
               "typical": "the usual area of houses like it, none listed",
               "certificates": "the usual area of houses like it by its postcode's certificates, none listed",
               "capped": "capped: the listed area is far above the usual one"}
@@ -667,8 +668,8 @@ def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence
     if not estimate:
         return [f"{listing_id}: no such listing, or it has no area to value"]
     kind = _TYPES.get(estimate["sale_type"] or "")
-    source = {"another listing": "its other listing", "description": "its description"}.get(
-        estimate.get("sale_type_from"))
+    source = {"another listing": "its other listing", "description": "its description",
+              "described as a flat": "its description"}.get(estimate.get("sale_type_from"))
     if estimate["basis"] == "sold":
         head = (f"{listing_id}: {_pounds(estimate['estimate'])} ({_pounds(estimate['estimate_low'])} to "
                 f"{_pounds(estimate['estimate_high'])}) from {estimate['sold_comps']} {kind} sales within "
@@ -700,6 +701,11 @@ def comparables_lines(listing_id: str, estimate: Optional[dict], comps: Sequence
         named += [f"{estimate['house_use']} (\"{estimate['use_phrase']}\"): "
                   f"{_pounds(estimate['use_discount'])} off"] if estimate.get("house_use") else []
         head += f"\n  Its descriptions say {'; '.join(named)}; as it is {_pounds(estimate['value_as_is'])}"
+    if estimate.get("outbuilding_m2") is not None:
+        head += (f"\n  Left out of its area: {float(estimate['outbuilding_m2']):.1f} m² in a building apart from the "
+                 "house, such as a garden office")
+    if estimate.get("sale_type_from") == "described as a flat":
+        head += "\n  Listed as a house, and its description is a flat's"
     if estimate.get("certificate_m2") is not None and estimate.get("area_from") != "own certificate":
         head += f"\n  Its own certificate gives {float(estimate['certificate_m2']):.1f} m²"
     if estimate.get("street_sales"):
@@ -739,7 +745,7 @@ async def _valued(db, listing_id: str, radius: Optional[float] = None, tolerance
             *args, area_m2, certificate_type, age_scale, built)
         # An area given, or one the listing does not give (the usual one) or caps, is the one searched by.
         area = estimate["area_m2"] if estimate and estimate["area_from"] in (
-            "given", "own certificate", "plan less garage", "typical", "certificates", "capped") else None
+            "given", "own certificate", "plan less garage", "plan less outbuilding", "typical", "certificates", "capped") else None
         comps = await db.fetch(
             """SELECT * FROM sold_comps($1, $2, $3, $4, $5, $6, p_area_m2 => $7::numeric,
                                         p_certificate_type => $8::boolean, p_age_scale => $9::numeric,
@@ -761,6 +767,8 @@ async def show(db, listing_id: str, radius: Optional[float] = None, tolerance: O
                                     built)
     for line in comparables_lines(listing_id, dict(estimate) if estimate else None, [dict(c) for c in comps]):
         print(line)
+    if await db.fetchval("SELECT is_auction FROM v_listing_latest WHERE listing_id = $1", listing_id):
+        print("  For sale by auction: its asking price is a guide, often well under what it sells for")
     print(ATTRIBUTION)
     return 0
 

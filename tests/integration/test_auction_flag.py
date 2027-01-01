@@ -7,11 +7,14 @@ flag turns, and v_dwelling_latest lists it with the house's listings.
 insert_property() commits its own transactions, so the rows use a
 test-only listing ID and the fixture deletes them.
 """
+import importlib.util
 import json
+from pathlib import Path
 
 import pytest
 
 from db.database import DatabaseConnector
+from utils.auction_text import PATTERN, says_auction
 
 pytestmark = [pytest.mark.integration, pytest.mark.requires_db, pytest.mark.asyncio]
 
@@ -136,3 +139,27 @@ async def test_ac40_a_push_event_carries_the_flag_and_its_turn(db):
     assert [(e["is_auction"], e["previous_is_auction"]) for e in events] == [(True, False)]
     assert [x["is_auction"] for x in events[0]["house_listings"]] == [True]
     assert build_push(events[0]).title == "Watchlist: Auction Test Road, now for sale by auction"
+
+
+@pytest.mark.parametrize("description, auction", [
+    ("The PropertyBeing Sold by Purplebricks Modern AuctionThis home", True),
+    ("Key FeaturesLot 147 for saleTo view", True),
+    ("For Sale via\nauction on 21st December", True),
+    ("Auctioneer\u2019s Comments", True),
+    ("The house was sold at auction in 2019", False),
+    ("A lot of house for sale", False),
+])
+async def test_fr310_alembic_068_marks_the_lots_says_auction_finds(db, description, auction):
+    path = Path(__file__).parents[2] / "alembic" / "versions" / "068_mark_auctions_by_description.py"
+    spec = importlib.util.spec_from_file_location("rev068", path)
+    revision = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(revision)
+    assert revision.PATTERN == PATTERN.replace(r"\b", r"\y")
+
+    await db.insert_property({**_scraped(False), "description": description})
+    async with db.pool.acquire() as conn:
+        await conn.execute(revision.MARK.replace(":pattern", "$1"), revision.PATTERN)
+    assert await _snapshots(db) == [auction]
+    assert says_auction(description) is auction
+    # The next scrape reads the same, so nothing has changed.
+    assert await db.insert_property({**_scraped(auction), "description": description}) == (True, "skipped")

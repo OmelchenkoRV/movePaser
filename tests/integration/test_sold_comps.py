@@ -9,6 +9,7 @@ asking-to-sold discount off only an estimate made from asking prices.
 from datetime import date
 from decimal import Decimal
 
+import json
 import asyncpg
 import pytest
 
@@ -1356,6 +1357,110 @@ async def test_fr1219_the_typical_garage_is_the_plans_median(pool, fn):  # noqa:
                       jsonb_build_array(CASE WHEN n > 20 THEN 1 ELSE 5 END, 3))), false
            FROM generate_series(1, 25) n""", me)                                 # 20 of 15 m², 5 misread at 3 m²
     assert await fn.fetchval("SELECT typical_garage_m2()") == 15
+
+
+OFFICE = '[{"kind": "living", "name": "Living Room", "size_m": [3.43, 2.95]}, ' \
+         '{"kind": "study", "name": "Office", "size_m": [2.41, 3.99]}]'
+APART = '{"floors": [{"floor": "ground", "rooms": ["Living Room", "Kitchen"]}, ' \
+        '{"floor": "ground (Building 2)", "rooms": ["Office"]}]}'
+
+
+async def test_fr1221_a_garden_office_comes_off_the_area(pool, fn, capsys):  # noqa: F811
+    me = await _semi(pool, fn)
+    await _plan_of(fn, me, rooms=OFFICE, graph=APART)
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (found["area_from"], found["outbuilding_m2"], found["garage_m2"]) == \
+        ("plan less outbuilding", Decimal("9.6"), None)
+    assert float(found["area_m2"]) == pytest.approx(1062 / 10.764 - 9.6, abs=0.06)
+    assert found["sold_comps"] == len(await fn.fetch("SELECT 1 FROM sold_comps($1)", me))
+    total = await fn.fetchrow("SELECT * FROM estimate_price($1, p_living => false)", me)
+    assert (total["area_from"], total["outbuilding_m2"], float(total["area_m2"])) == ("plan", None, 98.7)
+    await cli.show(fn, me)
+    out = capsys.readouterr().out
+    assert "of 89.1 m² (its plan less the building apart from the house)" in out
+    assert "Left out of its area: 9.6 m² in a building apart from the house" in out
+    # With a garage of no size as well, both come off.
+    await _plan_of(fn, me, rooms=OFFICE[:-1] + ', {"kind": "garage", "name": "Garage"}]', graph=APART)
+    both = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (both["area_from"], both["garage_m2"], both["outbuilding_m2"]) == \
+        ("plan less garage", Decimal("12.5"), Decimal("9.6"))
+    assert float(both["area_m2"]) == pytest.approx(1062 / 10.764 - 9.6 - 12.5, abs=0.06)
+
+
+def _floors(*floors):
+    return json.dumps({"floors": [{"floor": name, "rooms": rooms} for name, *rooms in floors]})
+
+
+@pytest.mark.parametrize("plan, m2", [
+    (dict(rooms=OFFICE, graph=_floors(("outbuilding", "Office (outbuilding)"))), "9.6"),
+    (dict(rooms=OFFICE, graph=_floors(("ground", "Living Room", "Office"))), None),               # in the house
+    (dict(rooms=OFFICE, graph=_floors(("first", "Office"), ("outbuilding", "Office (garden)"))), None),   # which?
+    (dict(rooms=OFFICE), None),                                                                   # no graph to say
+    (dict(rooms='[{"kind": "study", "name": "Garden Office", "size_m": [3, 4]}]'), "12.0"),
+    (dict(rooms='[{"kind": "store", "name": "Store", "size_m": [2, 2]}]', graph=_floors(("outbuilding", "Store"))), None),
+    (dict(rooms='[{"kind": "garage", "name": "Garage", "size_m": [5, 2.5]}]', graph=_floors(("outbuilding", "Garage"))),
+     None),                                                                                       # off already
+    (dict(rooms='[{"kind": "living", "name": "Garden Room", "size_m": [4, 3]}]', graph=_floors(("ground", "Garden Room"))),
+     None),
+    (dict(rooms=OFFICE, graph=APART, sqft=250), None),                                            # over 40% of it
+    (dict(rooms='[]', graph='{"is_floorplan": false}'), None),
+])
+async def test_fr1221_which_buildings_come_off(pool, fn, plan, m2):  # noqa: F811
+    me = await _semi(pool, fn)
+    await _plan_of(fn, me, **plan)
+    assert await fn.fetchval("SELECT outbuilding_m2($1)", me) == (Decimal(m2) if m2 else None)
+
+
+async def test_fr1221_a_total_that_leaves_its_parts_out_keeps_its_area(pool, fn):  # noqa: F811
+    me = await _semi(pool, fn)
+    await _plan_of(fn, me, rooms=OFFICE, graph=APART)
+    await fn.execute("UPDATE listing_floorplans SET area_with_parts_sqft = 1165 WHERE listing_id = $1", me)
+    assert await fn.fetchval("SELECT outbuilding_m2($1)", me) is None
+
+
+@pytest.mark.parametrize("text, flat", [
+    ("A beautifully presented and spacious top-floor apartment, offering generous accommodation", True),
+    ("Key featuresSpacious Top-Floor ApartmentTwo Double Bedrooms", True),
+    ("This fantastic apartment offers well-proportioned accommodation throughout", True),
+    ("A ground floor flat with its own garden", True),
+    ("this two double bedroom maisonette is offered", True),
+    ("this well presented, first floor two bedroom flat", True),
+    ("A Victorian house converted into two flats: a ground floor flat and a first floor flat", False),
+    ("Arranged as two self contained flats, the ground floor flat let", False),
+    ("This semi-detached home has a flat roof extension", False),
+    ("This property has a flat lawn and is near the apartments", False),
+    ("This flat fronted Victorian cottage", False),
+    ("A house with a first floor landing, near new apartment blocks", False),
+    ("A ground floor WC and a flat garden", False),
+    (None, False),
+])
+async def test_fr1222_a_description_that_is_a_flat_s(fn, text, flat):  # noqa: F811
+    assert await fn.fetchval("SELECT described_as_flat($1)", text) is flat
+
+
+async def test_fr1222_a_flat_listed_as_a_house_is_not_valued_as_one(pool, fn, capsys):  # noqa: F811
+    me = await _semi(pool, fn)
+    assert await fn.fetchval("SELECT sale_type FROM offer_price($1)", me) == "S"
+    await fn.execute("UPDATE listing_snapshots SET description = 'A spacious top-floor apartment' WHERE listing_id = $1", me)
+    found = await fn.fetchrow("SELECT * FROM estimate_price($1)", me)
+    assert (found["sale_type"], found["sale_type_from"]) == ("F", "described as a flat")
+    assert found["basis"] == "asking"                          # no flat sold near it
+    assert await fn.fetchval("SELECT sale_type FROM offer_price($1)", me) == "F"
+    await cli.show(fn, me)
+    assert "Listed as a house, and its description is a flat's" in capsys.readouterr().out
+    # The type set on the house by hand comes first.
+    await fn.execute("""UPDATE dwellings SET sale_type = 'S'
+                        WHERE id = (SELECT dwelling_id FROM listings WHERE listing_id = $1)""", me)
+    assert await fn.fetchval("SELECT sale_type FROM estimate_price($1)", me) == "S"
+
+
+async def test_fr310_show_says_when_a_house_is_for_sale_by_auction(pool, fn, capsys):  # noqa: F811
+    me = await _semi(pool, fn)
+    await cli.show(fn, me)
+    assert "auction" not in capsys.readouterr().out
+    await fn.execute("UPDATE listing_snapshots SET is_auction = true WHERE listing_id = $1", me)
+    await cli.show(fn, me)
+    assert "For sale by auction: its asking price is a guide" in capsys.readouterr().out
 
 
 async def _built(conn, paon, year, cid=None, *, asked=True):

@@ -38,6 +38,15 @@
 -- what was taken off. p_typical_garage => false leaves it in. The stored
 -- living area is left as it is, as listings are matched by it (FR-4.14).
 --
+-- A plan that counts a garden office or another building apart from the
+-- house has it taken off too (FR-12.21, outbuilding_m2): a certificate
+-- leaves it out, and one of 9.6 m² valued a two-bedroom house of 49 m² a
+-- fifth too high. area_from is then 'plan less outbuilding', and
+-- outbuilding_m2 what was taken off.
+--
+-- A flat an agent lists as a house ("top-floor apartment", listed semi-
+-- detached) is valued from flats' sales (FR-12.22, described_as_flat).
+--
 -- estimate_price values a house from what similar houses near it sold for
 -- (sold_comps, FR-12.4, FR-12.5) when it finds at least p_min_comps, and
 -- from asking prices (neighbour_comps) otherwise; basis says which, and
@@ -210,6 +219,7 @@ DROP FUNCTION IF EXISTS estimate_price(text, double precision, double precision,
                                        numeric, numeric, numeric, boolean, numeric, boolean, boolean, boolean,
                                        numeric, integer);
 DROP FUNCTION IF EXISTS garage_to_take_off(text);
+DROP FUNCTION IF EXISTS outbuilding_m2(text);
 DROP FUNCTION IF EXISTS typical_garage_m2();
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer);
 DROP FUNCTION IF EXISTS sold_comps(text, double precision, double precision, integer, boolean, text, integer, date,
@@ -232,6 +242,7 @@ DROP FUNCTION IF EXISTS land_registry_type(text);
 DROP FUNCTION IF EXISTS street_key(text);
 DROP FUNCTION IF EXISTS listing_sale_type(text, text);
 DROP FUNCTION IF EXISTS type_from_description(text);
+DROP FUNCTION IF EXISTS described_as_flat(text);
 DROP FUNCTION IF EXISTS neighbour_comps(text, double precision, double precision);
 DROP FUNCTION IF EXISTS neighbour_comps(text, double precision, double precision, boolean);
 
@@ -364,10 +375,39 @@ FROM (SELECT coalesce(m[1], m[2]) AS w
 $$;
 
 
+-- Whether a description is a flat's (FR-12.22): "a spacious top-floor
+-- apartment", "this beautifully presented flat". A house that has been, or
+-- could be, made into flats is none, nor is one with a flat roof or an
+-- annexe: a text that speaks of several flats, or of flats on two floors,
+-- is taken for a house's.
+CREATE FUNCTION described_as_flat(p_description text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+WITH t AS (
+    SELECT regexp_replace(lower(regexp_replace(p_description, '([a-z0-9])([A-Z])', '\1 \2', 'g')), '\s+', ' ', 'g') AS d
+), floors AS (
+    SELECT DISTINCT m[1] AS floor
+    FROM t, regexp_matches(t.d, '\m(top|ground|first|second|third|fourth|upper|lower|raised)[ -]floor '
+                                '(?:(?!(?:and|or|with|to|the|of|house|near|landing|wc|cloakroom|bathroom|shower|extension)\M)[a-z0-9-]+,? ){0,3}(?:apartment|flat|maisonette)\M'
+                                '(?! (?:roof|garden|lawn|blocks?|above|below))', 'g') m
+)
+SELECT coalesce((
+    SELECT (SELECT count(*) FROM floors WHERE floor NOT IN ('upper', 'lower')) <= 1
+           AND (EXISTS (SELECT 1 FROM floors)
+                OR t.d ~ ('\mthis (?:(?!(?:house|home|property|building|terrace|cottage|is|has|was|with|and|or|to|the|that|of'
+                          '|into|as|a|an|in|on|for|which)\M)[a-z0-9-]+,? ){0,5}(?:apartment|flat|maisonette)\M'
+                          '(?! (?:roof|front|fronted|garden|lawn|screen|plot|blocks?|above|below))'))
+           AND t.d !~ ('\m(?:flats|apartments|maisonettes|annexe?|hmo)\M.{0,40}\m(?:income|let|rent|tenan|convert|potential)'
+                       '|\mconver(?:t|ted|sion|ting) (?:in)?to\M.{0,30}\m(?:flats|apartments)\M'
+                       '|\m(?:two|three|four|five|[2-9]|both|separate|self[- ]contained) (?:[a-z0-9-]+ ){0,3}'
+                       '(?:flats|apartments|maisonettes)\M')
+    FROM t WHERE t.d IS NOT NULL), false)
+$$;
+
+
 -- The Land Registry type to search a listing's sales by, and where it came
 -- from: given (p_type), set on the house by hand (dwellings.sale_type,
 -- Alembic 053, manage_sold_prices.py type; O, other, for a house not to
--- value from house sales), its listing's type
+-- value from house sales), F where its description is a flat's whatever
+-- its type (described_as_flat), its listing's type
 -- (land_registry_type), the type of another listing of the house, or the
 -- house's descriptions, latest first. NULL when none says.
 CREATE FUNCTION listing_sale_type(p_listing_id text, p_type text DEFAULT NULL)
@@ -379,20 +419,26 @@ CROSS JOIN LATERAL (
     UNION ALL
     SELECT (SELECT d.sale_type FROM dwellings d WHERE d.id = s.dwelling_id), 'house', 2
     UNION ALL
-    SELECT land_registry_type(s.property_type), 'listing', 3
+    SELECT 'F', 'described as a flat', 3
+    WHERE land_registry_type(s.property_type) IS DISTINCT FROM 'F'
+      AND (SELECT described_as_flat(ls.description) FROM listing_snapshots ls
+           WHERE ls.listing_id = p_listing_id AND ls.description IS NOT NULL
+           ORDER BY ls.created_at DESC LIMIT 1)
+    UNION ALL
+    SELECT land_registry_type(s.property_type), 'listing', 4
     UNION ALL
     SELECT (SELECT land_registry_type(pt.name)
             FROM listings l
             JOIN listing_snapshots ls ON ls.listing_id = l.listing_id
             JOIN property_types pt ON pt.id = ls.property_type_id
             WHERE l.dwelling_id = s.dwelling_id AND land_registry_type(pt.name) IS NOT NULL
-            ORDER BY ls.created_at DESC LIMIT 1), 'another listing', 4
+            ORDER BY ls.created_at DESC LIMIT 1), 'another listing', 5
     UNION ALL
     SELECT (SELECT type_from_description(ls.description)
             FROM listings l
             JOIN listing_snapshots ls ON ls.listing_id = l.listing_id
             WHERE l.dwelling_id = s.dwelling_id AND type_from_description(ls.description) IS NOT NULL
-            ORDER BY ls.created_at DESC LIMIT 1), 'description', 5
+            ORDER BY ls.created_at DESC LIMIT 1), 'description', 6
 ) t
 WHERE s.listing_id = p_listing_id AND t.kind IS NOT NULL
 ORDER BY t.o
@@ -638,6 +684,50 @@ WHERE l.area_source = 'TOTAL' AND NOT coalesce(l.area_excludes_garage, false)
 $$;
 
 
+-- The m² of the buildings apart from the house that its plan counts
+-- (FR-12.21): a garden office, a studio, an outbuilding. They are the rooms
+-- the room graph puts on a floor of their own ("outbuilding", "Building 2"),
+-- or that are named as one, with the dimensions the plan prints; a garage
+-- is taken off already (floorplan_living_sqft). NULL with none, where the
+-- plan's total leaves them out (area_with_parts_sqft), under 6 m² (a shed)
+-- and over 40% of the living area (no house then, or a misread).
+CREATE FUNCTION outbuilding_m2(p_listing_id text) RETURNS numeric LANGUAGE sql STABLE AS $$
+WITH plan AS (                  -- the plan its area is from: the largest
+    SELECT CASE WHEN jsonb_typeof(f.rooms) = 'array' THEN f.rooms ELSE '[]' END AS rooms,
+           CASE WHEN jsonb_typeof(f.room_graph->'floors') = 'array' THEN f.room_graph->'floors' ELSE '[]' END AS floors,
+           f.area_with_parts_sqft
+    FROM listing_floorplans f
+    WHERE f.listing_id = p_listing_id AND f.area_sqft IS NOT NULL
+    ORDER BY f.area_sqft DESC, f.image_key LIMIT 1
+), drawn AS (                   -- the graph's rooms, and whether they are in a building apart
+    SELECT regexp_replace(lower(room), '[^a-z0-9]', '', 'g') AS key,
+           coalesce(fl->>'floor', '') ~* ('out ?-?build|building ?[2-9]|external|summer ?house|log cabin'
+                                          '|garden (office|room|studio|building)'
+                                          '|detached (office|studio|building|room)') AS apart
+    FROM plan p,
+         jsonb_array_elements(p.floors) fl,
+         jsonb_array_elements_text(CASE WHEN jsonb_typeof(fl->'rooms') = 'array' THEN fl->'rooms' ELSE '[]' END) room
+), sized AS (                   -- the plan's rooms with their dimensions
+    SELECT r->>'name' AS name, regexp_replace(lower(r->>'name'), '[^a-z0-9]', '', 'g') AS key,
+           (r->'size_m'->>0)::numeric * (r->'size_m'->>1)::numeric AS m2
+    FROM plan p, jsonb_array_elements(p.rooms) r
+    WHERE coalesce(r->>'kind', '') NOT IN ('garage', 'porch') AND length(coalesce(r->>'name', '')) > 2
+      AND jsonb_typeof(r->'size_m') = 'array' AND jsonb_array_length(r->'size_m') = 2
+), apart AS (
+    SELECT sum(s.m2) AS m2
+    FROM sized s
+    WHERE s.name ~* 'garden (office|studio)|summer ?house|out ?-?building|log cabin'
+       OR (EXISTS (SELECT 1 FROM drawn d WHERE d.apart AND starts_with(d.key, s.key))
+           AND NOT EXISTS (SELECT 1 FROM drawn d WHERE NOT d.apart AND starts_with(d.key, s.key)))
+)
+SELECT round(a.m2, 1)
+FROM apart a
+CROSS JOIN plan p
+JOIN v_plan_sizes ps ON ps.listing_id = p_listing_id
+WHERE p.area_with_parts_sqft IS NULL AND a.m2 >= 6 AND a.m2 <= 0.4 * ps.living_sqft / 10.764
+$$;
+
+
 -- A certificate's house in words, from its built form and the D, S, T or F
 -- they make (epc_certificates.kind): flat, detached, semi-detached,
 -- mid-terrace or end-terrace, the register giving the form by name
@@ -808,7 +898,8 @@ WITH me AS (
                     (coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END,
                               NULLIF(s.size, 0))::numeric / 10.764
                      - CASE WHEN p_living AND ps.living_sqft IS NOT NULL
-                            THEN coalesce(garage_to_take_off(p_listing_id), 0) ELSE 0 END)
+                            THEN coalesce(garage_to_take_off(p_listing_id), 0) + coalesce(outbuilding_m2(p_listing_id), 0)
+                            ELSE 0 END)
                     * coalesce(p_area_factor, 1)) AS m2,
            (SELECT t.kind FROM listing_sale_type(p_listing_id, p_type) t) AS kind,
            street_key(d.street) AS street,
@@ -1033,13 +1124,14 @@ CREATE FUNCTION estimate_price(
     median_price_per_m2 numeric,   -- weighted by sold_comps' weight on basis sold
     area_m2             numeric,   -- the area valued (× p_area_factor on basis sold, but a given one)
     area_from           text,      -- own certificate; plan; plan less garage: less a typical garage, the plan
-                                   -- giving its own no size; agent: the agent's size, the plans settling none;
+                                   -- giving its own no size; plan less outbuilding: less a garden office or
+                                   -- the like (outbuilding_m2); agent: the agent's size, the plans settling none;
                                    -- given; capped; certificates or typical: typical_area's, from certificates
                                    -- or listings
     total_m2            numeric,   -- the size its plans give it, or NULL
     living_m2           numeric,   -- the living area its plans give it, or NULL
     sale_type           text,      -- the Land Registry type of the sales searched; NULL: none searched
-    sale_type_from      text,      -- given, house (set by hand), listing, another listing or description
+    sale_type_from      text,      -- given, house (set by hand), described as a flat, listing, another listing or description
     radius_km           double precision,  -- the search that gave the basis's comparables
     size_tol            double precision,
     typical_m2          numeric,   -- typical_area's; NULL: p_typical_area false, or too few houses like it
@@ -1069,23 +1161,27 @@ CREATE FUNCTION estimate_price(
     certificate_m2      numeric,   -- its own certificate's floor area, lodged by the day valued (FR-12.17)
     garage_m2           numeric,   -- the typical garage taken off (area_from plan less garage); NULL otherwise
     built_year          integer,   -- when it was built, or the middle of its age band (FR-12.20); NULL: not known
-    built_from          text       -- given, own certificate, description or postcode
+    built_from          text,      -- given, own certificate, description or postcode
+    outbuilding_m2      numeric    -- the buildings apart from the house taken off its plan (FR-12.21); NULL: none
 ) LANGUAGE sql STABLE AS $$
 WITH listed AS (
     SELECT s.price,
            ps.size_sqft / 10.764   AS total_m2,
            ps.living_sqft / 10.764 AS living_m2,
            coalesce(CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END,
-                    NULLIF(s.size, 0))::numeric / 10.764 - coalesce(ga.m2, 0) AS m2,
+                    NULLIF(s.size, 0))::numeric / 10.764 - coalesce(ga.m2, 0) - coalesce(ob.m2, 0) AS m2,
            CASE WHEN ga.m2 IS NOT NULL THEN 'plan less garage'
+                WHEN ob.m2 IS NOT NULL THEN 'plan less outbuilding'
                 WHEN (CASE WHEN p_living THEN ps.living_sqft ELSE ps.size_sqft END) IS NOT NULL THEN 'plan'
                 WHEN s.size > 0 THEN 'agent' END AS area_from,
-           t.kind, t.kind_from, ga.m2 AS garage_m2
+           t.kind, t.kind_from, ga.m2 AS garage_m2, ob.m2 AS outbuilding_m2
     FROM properties_summary s
     LEFT JOIN LATERAL listing_sale_type(p_listing_id, p_type) t ON true
     LEFT JOIN v_plan_sizes ps ON ps.listing_id = s.listing_id
     LEFT JOIN LATERAL (SELECT garage_to_take_off(p_listing_id) AS m2
                        WHERE p_typical_garage AND p_living AND ps.living_sqft IS NOT NULL) ga ON true
+    LEFT JOIN LATERAL (SELECT outbuilding_m2(p_listing_id) AS m2
+                       WHERE p_living AND ps.living_sqft IS NOT NULL) ob ON true
     WHERE s.listing_id = p_listing_id
 ), typical AS (
     SELECT ta.m2 / f.f AS m2, ta.m2_low / f.f AS m2_low, ta.m2_high / f.f AS m2_high, ta.source
@@ -1109,7 +1205,7 @@ WITH listed AS (
       AND (p_as_of IS NULL OR ec.lodged_on <= p_as_of)
 ), me AS (                      -- the area valued: in plans' measure, and as the sales are searched
     SELECT c.price, c.total_m2, c.living_m2, c.kind, c.kind_from, c.typical_m2, c.typical_from, o.m2 AS own_m2,
-           c.garage_m2,
+           c.garage_m2, c.outbuilding_m2,
            CASE WHEN p_area_m2 IS NOT NULL THEN 'given'
                 WHEN o.m2 IS NOT NULL AND p_own_certificate THEN 'own certificate'
                 WHEN c.cap_m2 IS NOT NULL THEN 'capped'
@@ -1245,7 +1341,7 @@ WITH listed AS (
                        AND (s.value #>> '{}')::numeric > 0.8 AND (s.value #>> '{}')::numeric <= 1.2), 1) AS shift
 ), ok AS (
     SELECT me.price, me.total_m2, me.living_m2, me.area_from, me.kind, me.kind_from, me.typical_m2,
-           me.typical_from, me.own_m2, me.garage_m2,
+           me.typical_from, me.own_m2, me.garage_m2, me.outbuilding_m2,
            me.m2 * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2,
            me.m2_low * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2_low,
            me.m2_high * CASE WHEN b.basis = 'sold' THEN me.factor ELSE 1 END AS m2_high,
@@ -1327,7 +1423,8 @@ SELECT p_listing_id,
        round(ok.own_m2::numeric, 1),
        CASE WHEN ok.area_from = 'plan less garage' THEN ok.garage_m2 END,
        bu.year,
-       bu.source
+       bu.source,
+       CASE WHEN ok.area_from IN ('plan less garage', 'plan less outbuilding') THEN ok.outbuilding_m2 END
 FROM fitted ok
 CROSS JOIN built bu
 CROSS JOIN sale_fit sf
@@ -1507,7 +1604,8 @@ CREATE FUNCTION offer_price(
     area_from       text,       -- as estimate_price's: plan, agent, certificates, typical or capped
     layout_discount numeric,    -- off the value, for a layout its descriptions name (FR-12.15)
     construction_discount numeric,  -- off the value, for a non-standard construction they name
-    use_discount    numeric     -- off the value, for a house converted to flats or an HMO
+    use_discount    numeric,    -- off the value, for a house converted to flats or an HMO
+    sale_type       text        -- as estimate_price's: F for a flat, also one listed as a house (FR-12.22)
 ) LANGUAGE sql STABLE AS $$
 WITH e AS (
     SELECT * FROM estimate_price(p_listing_id, p_radius_km, p_size_tol, p_min_comps, p_living, p_type,
@@ -1518,7 +1616,7 @@ WITH e AS (
     SELECT e.asking_price,
            e.estimate,
            e.basis,
-           e.comps, e.radius_km, e.size_tol, e.area_from,
+           e.comps, e.radius_km, e.size_tol, e.area_from, e.sale_type,
            CASE WHEN p_value IS NULL THEN e.layout_discount END AS layout_discount,
            CASE WHEN p_value IS NULL THEN e.construction_discount END AS construction_discount,
            CASE WHEN p_value IS NULL THEN e.use_discount END AS use_discount,
@@ -1574,6 +1672,7 @@ SELECT p_listing_id,
        best.area_from,
        best.layout_discount,
        best.construction_discount,
-       best.use_discount
+       best.use_discount,
+       best.sale_type
 FROM best;
 $$;

@@ -37,3 +37,25 @@ async def test_a_browser_crash_is_raised():
 def test_the_script_reads_the_flag_then_the_fees_text():
     assert AUCTION_SCRIPT.index("auctionOnly") < AUCTION_SCRIPT.index("auctionFeesDisclaimer")
     assert "analyticsProperty" in AUCTION_SCRIPT
+
+
+@pytest.mark.parametrize("flag", [False, None, True])
+async def test_fr310_a_description_that_says_auction_sets_the_flag(monkeypatch, flag):
+    from scraper import property_parser
+
+    async def _flag(page, listing_id):
+        return flag
+
+    async def _description(page, listing_id):
+        return text
+
+    monkeypatch.setattr(property_parser, "extract_is_auction", _flag)
+    monkeypatch.setattr(property_parser, "extract_description", _description)
+    page = AsyncMock()
+    page.query_selector.return_value = None
+    page.query_selector_all.return_value = []
+    url = "https://www.rightmove.co.uk/properties/987654"
+    text = "For Sale via auction on 21st December"
+    assert (await property_parser.extract_property_details(page, url))["is_auction"] is True
+    text = "A terraced house"
+    assert (await property_parser.extract_property_details(page, url))["is_auction"] is flag
