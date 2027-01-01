@@ -98,7 +98,9 @@ floorplan-graphs  read which rooms of each stored floorplan open into
           Claude Haiku reads each plan, and Claude Sonnet again where
           Haiku is unsure or finds a bedroom reached only through another
           (ANTHROPIC_API_KEY). Plans stored before the
-          floorplan task read them, or whose reading failed. --listing
+          floorplan task read them, or whose reading failed, and those
+          with a building apart from the house whose size was not read
+          (FR-12.21). --listing
           reads those listings' plans again, --all every plan. Lists the
           bedrooms reached only through another bedroom (a "2+1", which
           house_condition then reads as the layout two_plus_one), and

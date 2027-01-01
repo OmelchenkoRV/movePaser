@@ -195,19 +195,32 @@ async def set_rooms(conn: asyncpg.Connection, listing_id: str, image_key: str,
     )
 
 
+# A floor the room graph names as a building apart from the house, as
+# outbuilding_m2 knows one (db/estimate_price.sql).
+APART_FLOOR = (r"out ?-?build|building ?[2-9]|external|summer ?house|log cabin"
+               r"|garden (office|room|studio|building)|detached (office|studio|building|room)")
+
+
 async def graphs_to_read(conn: asyncpg.Connection, everything: bool = False, limit: Optional[int] = None,
                          listing_ids: Optional[Sequence[str]] = None) -> List[Tuple[str, str]]:
     """(listing_id, image_key) of the plans whose room graph is not read
     yet, or of every plan, or of these listings' plans (FR-7.23): those of
-    listings still on the market first."""
+    listings still on the market first. A graph read before the sizes of
+    the buildings apart were (FR-12.21) is read again where it has one."""
     rows = await conn.fetch(
         """SELECT f.listing_id, f.image_key FROM listing_floorplans f
            LEFT JOIN v_listing_latest v ON v.listing_id = f.listing_id
            LEFT JOIN statuses st ON st.id = v.status_id
-           WHERE ($1 OR f.room_graph IS NULL) AND ($3::text[] IS NULL OR f.listing_id = ANY($3::text[]))
+           WHERE ($1 OR f.room_graph IS NULL
+                  OR (NOT f.room_graph ? 'apart' AND EXISTS (
+                      SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(f.room_graph -> 'floors') = 'array'
+                                                              THEN f.room_graph -> 'floors' ELSE '[]' END) fl
+                      WHERE fl ->> 'floor' ~* $4)))
+             AND ($3::text[] IS NULL OR f.listing_id = ANY($3::text[]))
            ORDER BY coalesce(upper(st.name) = 'OFF THE MARKET', false), f.listing_id, f.image_key
            LIMIT $2""",
         everything or listing_ids is not None, limit, None if listing_ids is None else list(listing_ids),
+        APART_FLOOR,
     )
     return [(r["listing_id"], r["image_key"]) for r in rows]
 

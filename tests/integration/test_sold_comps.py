@@ -1411,6 +1411,28 @@ async def test_fr1221_which_buildings_come_off(pool, fn, plan, m2):  # noqa: F81
     assert await fn.fetchval("SELECT outbuilding_m2($1)", me) == (Decimal(m2) if m2 else None)
 
 
+UNSIZED = '[{"kind": "living", "name": "Living Room", "size_m": [3.43, 2.95]}, ' \
+          '{"kind": "study", "name": "Office", "size_m": null}]'
+
+
+def _apart(*rooms, **graph):
+    return json.dumps({**json.loads(APART), **graph, "apart": [{"room": r, "size": "", "size_m": m} for r, m in rooms]})
+
+
+@pytest.mark.parametrize("plan, m2", [
+    (dict(rooms=UNSIZED, graph=APART), None),                                                     # size not read
+    (dict(rooms=UNSIZED, graph=_apart(("Office", [2.41, 3.99]))), "9.6"),                          # by the model
+    (dict(rooms=OFFICE, graph=_apart(("Office", [2.41, 3.99]))), "9.6"),                           # once, not twice
+    (dict(rooms=OFFICE, graph=_apart(("Office", None))), "9.6"),                                   # OCR's then
+    (dict(rooms=UNSIZED, graph=_apart(("Office", [2.41, 3.99]), ("Garage", [5, 2.5]))), "9.6"),    # garage off already
+    (dict(rooms=UNSIZED, graph=_apart(("Studio", [3, 3]), ("Shower", [1, 2]), floors=[])), "11.0"),
+])
+async def test_fr1221_the_size_the_model_read_comes_first(pool, fn, plan, m2):  # noqa: F811
+    me = await _semi(pool, fn)
+    await _plan_of(fn, me, **plan)
+    assert await fn.fetchval("SELECT outbuilding_m2($1)", me) == (Decimal(m2) if m2 else None)
+
+
 async def test_fr1221_a_total_that_leaves_its_parts_out_keeps_its_area(pool, fn):  # noqa: F811
     me = await _semi(pool, fn)
     await _plan_of(fn, me, rooms=OFFICE, graph=APART)

@@ -156,3 +156,20 @@ def test_without_a_key_there_is_no_client(monkeypatch):
     assert GraphClient.from_env() is None
     monkeypatch.setenv("ANTHROPIC_API_KEY", " sk-test ")
     assert GraphClient.from_env().api_key == "sk-test"
+
+
+@pytest.mark.parametrize("size, metres", [
+    ("7'11\" x 13'1\"", [2.41, 3.99]),
+    ("2.41m x 3.99m", [2.41, 3.99]),
+    ("2.41 x 3.99", [2.41, 3.99]),                  # its unit not printed
+    ("", None),
+])
+def test_fr1221_a_room_apart_is_stored_with_its_size(size, metres):
+    answer = {**_answer([_floor(["Office"], [], floor="Building 2")]), "rooms_apart": [{"room": "Office", "size": size}]}
+    stored = RoomGraph([Reading(PRIMARY, answer)]).as_json()
+    assert stored["apart"] == [{"room": "Office", "size": size, "size_m": metres}]
+
+
+def test_a_plan_with_no_building_apart_stores_none():
+    assert RoomGraph([Reading(PRIMARY, _answer([]))]).as_json()["apart"] == []
+    assert RoomGraph([Reading(PRIMARY, None, "not JSON")]).as_json()["apart"] == []     # and is not read again for it

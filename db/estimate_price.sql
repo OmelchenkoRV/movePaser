@@ -686,15 +686,17 @@ $$;
 
 -- The m² of the buildings apart from the house that its plan counts
 -- (FR-12.21): a garden office, a studio, an outbuilding. They are the rooms
--- the room graph puts on a floor of their own ("outbuilding", "Building 2"),
--- or that are named as one, with the dimensions the plan prints; a garage
--- is taken off already (floorplan_living_sqft). NULL with none, where the
--- plan's total leaves them out (area_with_parts_sqft), under 6 m² (a shed)
--- and over 40% of the living area (no house then, or a misread).
+-- the room graph's model read as apart, at the size it read on the plan
+-- (room_graph's apart); else those on a floor of their own ("outbuilding",
+-- "Building 2"), or named as one, at the size OCR read. A garage is taken
+-- off already (floorplan_living_sqft). NULL with none, where the plan's
+-- total leaves them out (area_with_parts_sqft), under 6 m² (a shed) and
+-- over 40% of the living area (no house then, or a misread).
 CREATE FUNCTION outbuilding_m2(p_listing_id text) RETURNS numeric LANGUAGE sql STABLE AS $$
 WITH plan AS (                  -- the plan its area is from: the largest
     SELECT CASE WHEN jsonb_typeof(f.rooms) = 'array' THEN f.rooms ELSE '[]' END AS rooms,
            CASE WHEN jsonb_typeof(f.room_graph->'floors') = 'array' THEN f.room_graph->'floors' ELSE '[]' END AS floors,
+           CASE WHEN jsonb_typeof(f.room_graph->'apart') = 'array' THEN f.room_graph->'apart' ELSE '[]' END AS apart,
            f.area_with_parts_sqft
     FROM listing_floorplans f
     WHERE f.listing_id = p_listing_id AND f.area_sqft IS NOT NULL
@@ -707,6 +709,12 @@ WITH plan AS (                  -- the plan its area is from: the largest
     FROM plan p,
          jsonb_array_elements(p.floors) fl,
          jsonb_array_elements_text(CASE WHEN jsonb_typeof(fl->'rooms') = 'array' THEN fl->'rooms' ELSE '[]' END) room
+), seen AS (                    -- the rooms apart the model read a size of
+    SELECT regexp_replace(lower(r->>'room'), '[^a-z0-9]', '', 'g') AS key,
+           (r->'size_m'->>0)::numeric * (r->'size_m'->>1)::numeric AS m2
+    FROM plan p, jsonb_array_elements(p.apart) r
+    WHERE jsonb_typeof(r->'size_m') = 'array' AND jsonb_array_length(r->'size_m') = 2
+      AND r->>'room' !~* 'garage|car ?port|porch'
 ), sized AS (                   -- the plan's rooms with their dimensions
     SELECT r->>'name' AS name, regexp_replace(lower(r->>'name'), '[^a-z0-9]', '', 'g') AS key,
            (r->'size_m'->>0)::numeric * (r->'size_m'->>1)::numeric AS m2
@@ -714,11 +722,15 @@ WITH plan AS (                  -- the plan its area is from: the largest
     WHERE coalesce(r->>'kind', '') NOT IN ('garage', 'porch') AND length(coalesce(r->>'name', '')) > 2
       AND jsonb_typeof(r->'size_m') = 'array' AND jsonb_array_length(r->'size_m') = 2
 ), apart AS (
-    SELECT sum(s.m2) AS m2
-    FROM sized s
-    WHERE s.name ~* 'garden (office|studio)|summer ?house|out ?-?building|log cabin'
-       OR (EXISTS (SELECT 1 FROM drawn d WHERE d.apart AND starts_with(d.key, s.key))
-           AND NOT EXISTS (SELECT 1 FROM drawn d WHERE NOT d.apart AND starts_with(d.key, s.key)))
+    SELECT sum(m2) AS m2 FROM (
+        SELECT m2 FROM seen
+        UNION ALL
+        SELECT s.m2 FROM sized s
+        WHERE NOT EXISTS (SELECT 1 FROM seen WHERE starts_with(seen.key, s.key) OR starts_with(s.key, seen.key))
+          AND (s.name ~* 'garden (office|studio)|summer ?house|out ?-?building|log cabin'
+               OR (EXISTS (SELECT 1 FROM drawn d WHERE d.apart AND starts_with(d.key, s.key))
+                   AND NOT EXISTS (SELECT 1 FROM drawn d WHERE NOT d.apart AND starts_with(d.key, s.key))))
+    ) rooms
 )
 SELECT round(a.m2, 1)
 FROM apart a
