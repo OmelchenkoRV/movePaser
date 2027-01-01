@@ -124,3 +124,18 @@ async def test_a_graph_set_replaces_the_one_stored(db):
         assert (await graphs_to_read(conn, listing_ids=[IDS[1]])) == [(IDS[1], f"floorplans/{IDS[1]}/plan.png")]
     assert '"model": "claude-sonnet-5-5"' in await db.fetchval(
         "SELECT room_graph FROM listing_floorplans WHERE listing_id = $1", IDS[1])
+
+
+async def test_fr1221_a_graph_with_a_building_apart_and_no_size_of_it_is_read_again(db):
+    await _plans(db)
+    async with db.acquire() as conn:
+        plans = [p for p in await graphs_to_read(conn) if p[0] in IDS]
+        floors = [{"floor": "Floor 0 Building 1", "rooms": ["Kitchen"], "links": []},
+                  {"floor": "Floor 0 Building 2", "rooms": ["Office"], "links": []}]
+        for listing_id, key in plans:
+            await set_graph(conn, listing_id, key, {"floors": floors[:1]})
+        first = plans[0]
+        await set_graph(conn, *first, {"floors": floors})
+        assert [p for p in await graphs_to_read(conn) if p[0] in IDS] == [first]
+        await set_graph(conn, *first, {"floors": floors, "apart": []})
+        assert [p for p in await graphs_to_read(conn) if p[0] in IDS] == []
