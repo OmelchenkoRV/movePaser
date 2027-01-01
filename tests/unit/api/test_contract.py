@@ -32,8 +32,8 @@ PROMISED = {
     schemas.Changed: {"outcome", "listing_id", "house", "first_sight"},
     schemas.Refused: {"outcome", "detail"},
     schemas.Message: {"detail"},
-    schemas.SearchArea: {"area", "region_id", "max_price", "min_bedrooms", "property_types", "enabled", "url",
-                         "created_at", "updated_at"},
+    schemas.SearchArea: {"name", "area", "region_id", "max_price", "min_bedrooms", "max_bedrooms", "property_types",
+                         "enabled", "notify", "url", "created_at", "updated_at"},
     schemas.SearchAreas: {"areas", "enabled"},
     schemas.SearchAreaChanged: {"outcome", "area"},
     schemas.Setting: {"key", "stored_in", "description", "default", "value", "stored", "problem", "updated_at"},
@@ -60,7 +60,7 @@ NULLABLE = {
     schemas.Listing: {"agent", "branch_id", "status", "price", "is_auction"},
     schemas.House: {"address", "postcode", "reason", "hot_until", "deactivated_at"},
     schemas.Changed: {"house", "first_sight"},
-    schemas.SearchArea: set(),
+    schemas.SearchArea: {"max_bedrooms"},
     schemas.Setting: {"stored", "problem", "updated_at"},
     schemas.Viewing: {"listing_id", "attendees", "impression", "notes"},
     schemas.Photo: {"taken_at", "room_kind", "caption"},
@@ -124,7 +124,7 @@ DECLARED = {
     "GET /api/search-areas": {"200": "SearchAreas", **GUARDED},
     "POST /api/search-areas": {"201": "SearchAreaChanged", "409": "Refused", "422": REFUSED_OR_MALFORMED,
                                **GUARDED},
-    "PATCH /api/search-areas/{area}": {"200": "SearchAreaChanged", "404": "Refused", "422": REFUSED_OR_MALFORMED,
+    "PATCH /api/search-areas/{name}": {"200": "SearchAreaChanged", "404": "Refused", "422": REFUSED_OR_MALFORMED,
                                        **GUARDED},
     "GET /api/settings": {"200": "Settings", **GUARDED},
     "GET /api/settings/{key}": {"200": "Setting", "404": "Refused", "422": "Malformed", **GUARDED},
@@ -172,8 +172,8 @@ def test_times_are_london_time_with_their_offset(moment, text):
 def test_search_area_times_are_london_time():
     from api.search_areas import area_of
     summer = datetime(2026, 7, 19, 9, 0, tzinfo=timezone.utc)
-    area = area_of({"area": "Reading", "region_id": 1114, "max_price": 400000, "min_bedrooms": 3,
-                    "property_types": ["terraced"], "enabled": True, "created_at": summer, "updated_at": summer})
+    area = area_of({"name": "Reading", "area": "Reading", "region_id": 1114, "max_price": 400000, "min_bedrooms": 3,
+                    "max_bedrooms": None, "property_types": ["terraced"], "enabled": True, "notify": True, "created_at": summer, "updated_at": summer})
     assert area.model_dump(mode="json")["created_at"] == "2026-07-19T10:00:00+01:00"
 
 

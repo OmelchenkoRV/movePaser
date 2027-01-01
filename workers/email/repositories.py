@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from db.repositories.app_settings import load_app_settings
 from db.repositories.neighbours import neighbours_of_listings
 from db.repositories.viewings import viewing_summaries
+from db.repositories.search_areas import quiet_listings
 from db.repositories.relations import POSSIBLE_MATCH, relations_with_sources
 from db.repositories.verdicts import REJECT, rejected_possible_matches, verdicts_for
 from db.repositories.watchlist import CHECK_FAILING_AFTER, FAILING_CHECKS_SQL, WATCHED_LISTINGS_SQL
@@ -141,12 +142,26 @@ class PropertyRepository:
             row_dict['change_type'] = ChangeType(row_dict['change_type'])
             snapshots.append(PropertySnapshot(**row_dict, flags=flags))
 
+        snapshots = await self._leave_out_quiet(snapshots)
         snapshots = await self._apply_verdicts(snapshots)
         await self._mark_watched(snapshots)
         await self._mark_relations(snapshots)
         await self._mark_neighbours(snapshots)
         await self._mark_viewed(snapshots)
         return order_for_email(snapshots)
+
+    async def _leave_out_quiet(self, snapshots: List[PropertySnapshot]) -> List[PropertySnapshot]:
+        """FR-10.8: leave out the listings only searches with notify off
+        found. Their snapshots stay unsent, so switching notify on brings in
+        those of the lookback window, and no older ones."""
+        quiet = await quiet_listings(self.conn, [s.listing_id for s in snapshots])
+        kept = [s for s in snapshots if s.listing_id not in quiet]
+        if len(kept) < len(snapshots):
+            logger.info(
+                "Cards of quiet searches left out of the email",
+                extra={"left_out": len(snapshots) - len(kept)},
+            )
+        return kept
 
     async def _apply_verdicts(self, snapshots: List[PropertySnapshot]) -> List[PropertySnapshot]:
         """FR-6.3, FR-8.13: leave out the cards of houses with a REJECT

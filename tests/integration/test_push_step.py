@@ -12,6 +12,7 @@ import asyncpg
 import pytest
 
 from db.config import DB_CONFIG
+from db.repositories.search_areas import SearchAreaRepository
 from workers.email.repositories import PropertyRepository
 from workers.push.ntfy import PublishResult
 from workers.push.step import PushSettings, run_push_step
@@ -275,6 +276,35 @@ async def test_content_and_the_marked_email(pool):
         (IDS[1], "Davis Tate, Reading", 360000)]
     assert snapshots.index(card) == 0          # watched cards come first
     assert removed not in [str(s.snapshot_id) for s in snapshots]
+
+
+async def test_a_quiet_search_s_listings_are_stored_and_left_out_of_the_daily_email(pool):
+    quiet, watched, other = IDS[8], IDS[9], IDS[10]
+    searches = SearchAreaRepository(pool)
+    async with pool.acquire() as conn:
+        user_id = await conn.fetchval("SELECT id FROM users WHERE send_notification AND is_active ORDER BY id LIMIT 1")
+
+    async def emailed(hours=1):
+        async with pool.acquire() as conn:
+            cards = await PropertyRepository(conn).get_unsent_snapshots_for_user(user_id, lookback_hours=hours)
+        return {c.listing_id for c in cards if c.listing_id in IDS}
+
+    try:
+        await searches.found("Reading-2-bed-semis", [quiet, watched])
+        await searches.found("Reading", [other])
+        await _house(pool, (watched, "ITEST-PUSH-DAVIS"))
+        await _snapshot(pool, quiet, 300000, ago=timedelta(hours=30))
+        for listing_id in (quiet, watched, other):
+            await _snapshot(pool, listing_id, 290000, ago=timedelta(minutes=5))
+        assert await emailed() == {watched, other}          # a watched house is in it whatever found it
+
+        # Switched on, the changes of the last day come in, and no older ones.
+        await searches.update("Reading-2-bed-semis", notify=True)
+        assert await emailed() == {quiet, watched, other}
+    finally:
+        await searches.update("Reading-2-bed-semis", notify=False)
+        async with pool.acquire() as conn:
+            await conn.execute("DELETE FROM search_listings WHERE listing_id = ANY($1::text[])", IDS)
 
 
 # ---------------------------------------------------------------------------

@@ -133,23 +133,32 @@ class SearchAreaIn(_Body):
     region_id: int = Field(examples=[1114], description="From a Rightmove search URL: REGION%5E1114 is 1114")
     max_price: int = Field(examples=[400000])
     min_bedrooms: int = 3
+    max_bedrooms: Optional[int] = Field(None, examples=[2], description="null: no upper limit")
     property_types: List[str] = Field(default_factory=lambda: list(HOUSE_TYPES),
                                       description="Rightmove's propertyTypes values")
     enabled: bool = True
+    name: Optional[str] = Field(None, max_length=60, examples=["Reading-2-bed-semis"],
+                                description="For a second search of an area: letters, digits and hyphens. "
+                                            "null: the area")
+    notify: bool = Field(True, description="false: the listings are stored and left out of the daily email")
 
 
 class SearchAreaPatch(_Body):
+    notify: Optional[bool] = Field(None, description="Whether the daily email carries its listings")
     enabled: Optional[bool] = Field(None, description="false pauses the search from the next daily scrape")
     max_price: Optional[int] = Field(None, examples=[425000])
 
 
 class SearchArea(BaseModel):
+    name: str = Field(description="What PATCH finds it by: the area, unless it was given another")
     area: str
     region_id: int
     max_price: int
     min_bedrooms: int
+    max_bedrooms: Optional[int]
     property_types: List[str]
     enabled: bool
+    notify: bool = Field(description="false: its listings are stored and left out of the daily email")
     url: str = Field(description="The search URL the daily scrape opens")
     created_at: datetime
     updated_at: datetime

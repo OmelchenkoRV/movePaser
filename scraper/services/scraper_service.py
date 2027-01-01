@@ -75,7 +75,8 @@ class ScraperService:
         self,
         base_url: str,
         page_size: int = 24,
-        max_pages: int = 50
+        max_pages: int = 50,
+        search: Optional[str] = None
     ) -> List[Tuple[str, str]]:
         """
         Phase 1: URL Discovery with hash-based change detection.
@@ -88,6 +89,7 @@ class ScraperService:
             base_url: Search URL
             page_size: Results per page
             max_pages: Maximum pages to scrape
+            search: The search's name, recorded with what it found
 
         Returns:
             List of (listing_id, url) tuples for all discovered properties
@@ -159,6 +161,8 @@ class ScraperService:
         # how many cards we saw vs. what the state-service insert
         # categorised them as. Replaces five separate prints whose
         # numbers a reader had to mentally reassemble.
+        if search is not None and all_cards:
+            await self.state_service.note_search(search, [card[0] for card in all_cards])
         stats = await self.state_service.insert_discovered_urls_with_hash(all_cards)
         logger.info(
             "Phase 1 complete",

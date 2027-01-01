@@ -41,7 +41,7 @@ async def run_phases(scraper, search_configs, max_properties=None, listing_ids=N
     total_discovered = 0
     for i, config in enumerate(search_configs, 1):
         try:
-            discovered = await scraper.discover_urls(config["url"])
+            discovered = await scraper.discover_urls(config["url"], search=config.get("name"))
             total_discovered += len(discovered)
             logger.info(
                 "Phase 1 discovery complete for search",
