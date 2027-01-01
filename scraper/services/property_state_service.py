@@ -3,6 +3,7 @@ Property State Service - Wraps PropertyStateManager with clean interface
 """
 from typing import List, Tuple, Dict
 from db.property_state_v2 import PropertyStateManager
+from db.repositories.search_areas import SearchAreaRepository
 from scraper.utils_pom.hash_utils import compute_scrape_hash
 
 
@@ -32,6 +33,11 @@ class PropertyStateService:
             Dict with counts: inserted, reset, skipped
         """
         return await self.manager.insert_discovered_urls_batch_with_hash(cards)
+
+    async def note_search(self, search: str, listing_ids: List[str]) -> None:
+        """Record which search found the listings, before they are stored
+        (FR-10.8): a quiet search's stay out of the daily email."""
+        await SearchAreaRepository(self.manager.pool).found(search, listing_ids)
 
     async def get_properties_to_check(self, limit: int = 1000) -> List[Dict]:
         """

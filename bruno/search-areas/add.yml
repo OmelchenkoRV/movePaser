@@ -27,10 +27,12 @@ settings:
   forwardAuthorizationHeader: true
 
 docs: |-
-  Add a search: 201 `added`, 409 `area_exists`.
+  Add a search: 201 `added`, 409 `area_exists` when there is one of its name.
 
   `area` is the name in Rightmove's search URL (displayLocationIdentifier without .html).
   `region_id` comes from that URL too: locationIdentifier=REGION%5E1114 is 1114. Fill in both
   from a Rightmove search for the area: as written, region 0 is refused with 422.
-  `min_bedrooms` (default 3), `property_types` (default houses) and `enabled` (default true)
-  are optional.
+  `min_bedrooms` (default 3), `max_bedrooms` (default none), `property_types` (default houses),
+  `enabled` (default true) and `name` (default the area) are optional. A second search of an area
+  needs a name of its own, such as Reading-2-bed-semis. With `notify` false (default true) its listings are stored
+  and left out of the daily email.

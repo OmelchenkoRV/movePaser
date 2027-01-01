@@ -23,5 +23,6 @@ settings:
   forwardAuthorizationHeader: true
 
 docs: |-
-  Switch a search on or off, or change its price cap; send either or both. The area comes from
-  the environment's `searchArea`, in any case. 200 `updated`, 404 `area_not_found`.
+  Switch a search on or off, or change its price cap; send either or both (its email: the next request). Its name (the area, or the
+  search's own name such as Reading-2-bed-semis) comes from the environment's `searchArea`,
+  in any case. 200 `updated`, 404 `area_not_found`.

@@ -122,11 +122,30 @@ def test_a_definition_sets_only_its_own_fields():
     assert shared.items() <= query.items()
 
 
+def test_a_second_search_of_an_area_has_its_own_name_and_an_upper_limit():
+    search = SearchDefinition("Reading", region_id=1114, max_price=400_000, min_bedrooms=2, max_bedrooms=2,
+                              property_types=("semi-detached",), name="Reading-2-bed-semis")
+    url = build_url(search)
+    _, query = _query(url)
+    assert (query["minBedrooms"], query["maxBedrooms"]) == (["2"], ["2"])
+    assert query["propertyTypes"] == ["semi-detached"]
+    assert extract_town_from_url(url) == "Reading"                # the area's, not the name
+    assert search.description == "Reading - semi-detached, 2 beds, max £400,000"
+
+
+def test_a_search_is_named_after_its_area_and_has_no_upper_limit_by_default():
+    search = SearchDefinition("Reading", region_id=1114, max_price=400_000)
+    assert (search.name, search.max_bedrooms) == ("Reading", None)
+    assert "maxBedrooms" not in build_url(search)
+    upto = SearchDefinition("Reading", region_id=1114, max_price=400_000, min_bedrooms=2, max_bedrooms=3)
+    assert upto.description == "Reading - houses, 2-3 beds, max £400,000"
+
+
 def test_the_scraper_gets_the_enabled_searches():
     searches = [SearchDefinition("Woking", region_id=1474, max_price=400_000),
                 SearchDefinition("Epsom", region_id=488, max_price=450_000, enabled=False)]
     assert get_enabled_urls(searches) == [{
-        "url": build_url(searches[0]), "enabled": True, "area": "Woking",
+        "url": build_url(searches[0]), "enabled": True, "area": "Woking", "name": "Woking",
         "description": "Woking - houses, 3+ beds, max £400,000",
     }]
     assert get_enabled_urls([]) == []
@@ -146,6 +165,11 @@ def test_property_types_from_the_database_are_a_list():
     (dict(max_price=-1), "max_price"),
     (dict(max_price=True), "max_price"),
     (dict(min_bedrooms=11), "min_bedrooms"),
+    (dict(max_bedrooms=2), "max_bedrooms"),                       # under the minimum, 3
+    (dict(max_bedrooms=11), "max_bedrooms"),
+    (dict(max_bedrooms=True), "max_bedrooms"),
+    (dict(name="2 bed semis"), "name"),
+    (dict(name=""), "name"),
     (dict(property_types=()), "property type"),
     (dict(property_types=("castle",)), "castle"),
 ])

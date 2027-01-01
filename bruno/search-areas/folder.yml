@@ -11,6 +11,6 @@ docs:
     The searches of the daily scrape (FR-10.8), the rows of search_areas. A change takes effect at the
     next daily scrape, which reads the enabled searches when it starts.
 
-    404 no search for that area; 409 the area has a search already; 422 a value the rules refuse.
+    404 no search of that name; 409 there is one of that name already; 422 a value the rules refuse.
     Every answer carries an `outcome`.
   type: text/markdown

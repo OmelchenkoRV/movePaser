@@ -17,7 +17,8 @@ from workers.task_handlers import _parse_listing_ids, scraper_handler
 
 pytestmark = [pytest.mark.unit]
 
-CONFIGS = [{"url": "https://search/1"}, {"url": "https://search/2"}]
+CONFIGS = [{"url": "https://search/1", "name": "Reading"},
+           {"url": "https://search/2", "name": "Reading-2-bed-semis"}]
 
 
 def _scraper():
@@ -44,7 +45,25 @@ class TestRunPhases:
         await run_phases(scraper, CONFIGS, 50, None)
 
         assert [c.args[0] for c in scraper.discover_urls.await_args_list] == ["https://search/1", "https://search/2"]
+        assert [c.kwargs["search"] for c in scraper.discover_urls.await_args_list] == ["Reading", "Reading-2-bed-semis"]
         scraper.smart_scrape.assert_awaited_once_with(max_properties=50)
+
+
+@pytest.mark.asyncio
+async def test_a_search_is_on_record_before_its_listings_are_stored():
+    """Stored first, they would pass for listings of before, and a quiet
+    search's would be in the email."""
+    calls = []
+    state = MagicMock()
+    state.note_search = AsyncMock(side_effect=lambda *a: calls.append(a))
+    state.insert_discovered_urls_with_hash = AsyncMock(
+        side_effect=lambda cards: calls.append("stored") or {"inserted": 1, "reset": 0, "skipped": 0})
+    page = MagicMock(load_search_page=AsyncMock(), has_property_cards=AsyncMock(return_value=True),
+                     get_property_cards=AsyncMock(side_effect=[[("111", "u", 300000, None)], []]))
+    service = ScraperService(search_page=page, detail_page=MagicMock(), db=MagicMock(),
+                             state_service=state, scrapes_service=MagicMock())
+    await service.discover_urls("https://search/2", search="Reading-2-bed-semis")
+    assert calls == [("Reading-2-bed-semis", ["111"]), "stored"]
 
 
 def _service(rows):
