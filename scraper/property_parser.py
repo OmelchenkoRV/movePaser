@@ -27,6 +27,7 @@ from scraper.extractors.info_reel import (
 )
 from scraper.extractors.price import extract_price, extract_price_qualifier
 from scraper.extractors.status import extract_status
+from utils.auction_text import says_auction
 
 __all__ = ["parse_address", "extract_property_details"]
 
@@ -67,6 +68,8 @@ async def extract_property_details(page, url):
     data["bedrooms"] = await extract_bedrooms(page, listing_id)
     data["property_type"] = await extract_property_type(page, listing_id)
     data["description"] = await extract_description(page, listing_id)
+    if says_auction(data["description"]):       # a lot its agent lists as a private sale (FR-3.10)
+        data["is_auction"] = True
     data["status"], data["status_extraction_failed"] = await extract_status(page, listing_id)
     data["bathrooms"] = await extract_bathrooms(page, listing_id)
     data["added_on"] = await extract_added_on(page, listing_id)
