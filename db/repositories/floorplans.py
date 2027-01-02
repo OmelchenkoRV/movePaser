@@ -206,12 +206,15 @@ async def graphs_to_read(conn: asyncpg.Connection, everything: bool = False, lim
     """(listing_id, image_key) of the plans whose room graph is not read
     yet, or of every plan, or of these listings' plans (FR-7.23): those of
     listings still on the market first. A graph read before the sizes of
-    the buildings apart were (FR-12.21) is read again where it has one."""
+    the buildings apart were, or whether the total counts them (FR-12.21),
+    is read again where it has one."""
     rows = await conn.fetch(
         """SELECT f.listing_id, f.image_key FROM listing_floorplans f
            LEFT JOIN v_listing_latest v ON v.listing_id = f.listing_id
            LEFT JOIN statuses st ON st.id = v.status_id
            WHERE ($1 OR f.room_graph IS NULL
+                  OR (jsonb_typeof(f.room_graph -> 'apart') = 'array' AND f.room_graph -> 'apart' <> '[]'
+                      AND NOT f.room_graph ? 'apart_counted')
                   OR (NOT f.room_graph ? 'apart' AND EXISTS (
                       SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(f.room_graph -> 'floors') = 'array'
                                                               THEN f.room_graph -> 'floors' ELSE '[]' END) fl

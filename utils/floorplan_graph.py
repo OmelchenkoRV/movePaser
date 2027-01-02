@@ -30,6 +30,8 @@ apart: the rooms of a building drawn apart from the house, such as a
 garden office, with the size the plan prints, for its area to come off the
 house's (FR-12.21, outbuilding_m2 in db/estimate_price.sql). The model
 reads the size, as OCR misses some ("7'11" x 13'1"", all narrow strokes).
+apart_counted: whether the plan says its total counts them ("yes", "no" or
+"not stated"), as some totals leave them out ("Excluding Outbuilding").
 
 walk_through: worked out from the links, not taken on the model's word: a
 bedroom whose links, a cupboard's, a wardrobe's or an en-suite's aside,
@@ -87,6 +89,12 @@ rooms_apart: every room of a building that stands apart from the house (a garden
 store, anything drawn under "Outbuilding" or "Building 2"), by its name as in rooms, with its size exactly as printed
 on the plan, or "" when no size is printed. Empty when the house is the only building drawn.
 
+apart_counted: whether the total floor area printed on the plan counts the rooms_apart. "yes" when the plan says so
+("Including Outbuilding", "the total area includes all areas shown"), or prints an area for the outbuilding that adds
+up to the total with the floors'. "no" when it says the total leaves them out ("Excluding Outbuilding", "Excluding
+Gym"), or prints an area for the outbuilding and the floors' areas add up to the total without it. Otherwise "not
+stated", and when rooms_apart is empty or no total is printed.
+
 is_floorplan: false when the image is not a floorplan (a photo, a site plan, a blank page); then leave floors empty.
 confidence: high when every door is clear; medium when a few are hard to make out; low when the plan is too small,
 faint or cluttered to be sure of the links.
@@ -131,10 +139,12 @@ SCHEMA: Dict[str, Any] = {
                 "additionalProperties": False,
             },
         },
+        "apart_counted": {"type": "string", "enum": ["yes", "no", "not stated"]},
         "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
         "notes": {"type": "string"},
     },
-    "required": ["is_floorplan", "floors", "walk_through_bedrooms", "rooms_apart", "confidence", "notes"],
+    "required": ["is_floorplan", "floors", "walk_through_bedrooms", "rooms_apart", "apart_counted", "confidence",
+                 "notes"],
     "additionalProperties": False,
 }
 
@@ -235,6 +245,7 @@ class RoomGraph:
             "walk_through": kept.walk_through,
             "model_walk_through": answer.get("walk_through_bedrooms") or [],
             "apart": apart_of(answer),
+            "apart_counted": answer.get("apart_counted") or "not stated",
             "confidence": answer.get("confidence"),
             "notes": answer.get("notes") or kept.problem,
             "tokens": {r.model: [r.input_tokens, r.output_tokens] for r in self.readings},
