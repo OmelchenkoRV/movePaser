@@ -1433,6 +1433,60 @@ async def test_fr1221_the_size_the_model_read_comes_first(pool, fn, plan, m2):  
     assert await fn.fetchval("SELECT outbuilding_m2($1)", me) == (Decimal(m2) if m2 else None)
 
 
+BIG = '[{"kind": "living", "name": "Living Room", "size_m": [10, 6]}, {"kind": "bedroom", "name": "Bedroom", ' \
+      '"size_m": [6, 5]}, {"kind": "study", "name": "Office", "size_m": [2.41, 3.99]}]'           # 90 m² of its 98.7
+
+
+@pytest.mark.parametrize("plan, m2", [
+    (dict(rooms=OFFICE, graph=_apart(("Office", [2.41, 3.99]), apart_counted="no")), None),
+    (dict(rooms=OFFICE, graph=_apart(("Office", [2.41, 3.99]), apart_counted="yes")), "9.6"),
+    (dict(rooms=BIG, graph=_apart(("Office", [2.41, 3.99]), apart_counted="not stated")), None),   # under its rooms
+    (dict(rooms=BIG, graph=_apart(("Office", [2.41, 3.99]), apart_counted="yes")), "9.6"),          # the plan says
+])
+async def test_fr1221_a_total_that_does_not_count_it_keeps_its_area(pool, fn, plan, m2):  # noqa: F811
+    me = await _semi(pool, fn)
+    await _plan_of(fn, me, **plan)
+    assert await fn.fetchval("SELECT outbuilding_m2($1)", me) == (Decimal(m2) if m2 else None)
+
+
+@pytest.mark.parametrize("certificate, m2", [(98, None), (90, "9.6")])
+async def test_fr1221_its_own_certificate_says_whether_the_total_counts_it(pool, fn, certificate, m2):  # noqa: F811
+    me = await _semi(pool, fn)
+    await _plan_of(fn, me, rooms=OFFICE, graph=APART)
+    await fn.execute("""INSERT INTO epc_certificates (certificate_id, postcode, address1, floor_m2, lodged_on, details_at)
+                        VALUES ('itest-apart', 'ZZ9 9ZZ', '1 Itest Road', $1, '2020-01-01', now())""", certificate)
+    await fn.execute("""UPDATE dwellings SET epc_certificate_id = 'itest-apart'
+                        WHERE id = (SELECT dwelling_id FROM listings WHERE listing_id = $1)""", me)
+    assert await fn.fetchval("SELECT outbuilding_m2($1)", me) == (Decimal(m2) if m2 else None)
+
+
+async def test_fr1221_a_plan_of_the_house_alone_has_nothing_to_take_off(pool, fn):  # noqa: F811
+    """A set of plans: both buildings, the house, each floor, the other building. Its settled size is the house's."""
+    me = await _semi(pool, fn)
+    await _plan_of(fn, me, rooms=OFFICE, graph=_apart(("Office", [2.41, 3.99]), ("Garage", [5, 2.5])))
+    for key, sqft in (("house", 850), ("ground", 430), ("first", 420), ("other", 212)):
+        await fn.execute("""INSERT INTO listing_floorplans (listing_id, image_key, source_url, area_sqft, area_source, rooms,
+                                                            area_excludes_garage)
+                            VALUES ($1, 'itest/' || $2, 'https://example.com', $3, 'TOTAL', '[]', false)""", me, key, sqft)
+    assert await fn.fetchval("SELECT size_sqft FROM v_plan_sizes WHERE listing_id = $1", me) == 850
+    assert await fn.fetchval("SELECT outbuilding_m2($1)", me) is None
+    assert await fn.fetchval("SELECT garage_to_take_off($1)", me) is None
+
+
+@pytest.mark.parametrize("graph, garage", [
+    (_apart(("Garage / Office", [3.48, 2.47]), floors=[{"floor": "Building 2", "rooms": ["Garage / Office"]}]), "8.6"),
+    (_apart(("Garage / Office", None), floors=[{"floor": "Building 2", "rooms": ["Garage / Office"]}]), "12.5"),
+    (_apart(("Garage / Office", [3.48, 2.47]), floors=[{"floor": "Building 2", "rooms": ["Garage / Office"]}],
+            apart_counted="no"), None),
+])
+async def test_fr1219_a_garage_apart_comes_off_once_at_its_own_size(pool, fn, graph, garage):  # noqa: F811
+    me = await _semi(pool, fn)
+    await _plan_of(fn, me, graph=graph,
+                   rooms='[{"kind": "study", "name": "Garage / Office", "size_m": [3.48, 2.47]}]' if garage == "8.6" else "[]")
+    assert await fn.fetchval("SELECT garage_to_take_off($1)", me) == (Decimal(garage) if garage else None)
+    assert await fn.fetchval("SELECT outbuilding_m2($1)", me) is None
+
+
 async def test_fr1221_a_total_that_leaves_its_parts_out_keeps_its_area(pool, fn):  # noqa: F811
     me = await _semi(pool, fn)
     await _plan_of(fn, me, rooms=OFFICE, graph=APART)

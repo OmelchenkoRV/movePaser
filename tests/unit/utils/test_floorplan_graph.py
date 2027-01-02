@@ -173,3 +173,9 @@ def test_fr1221_a_room_apart_is_stored_with_its_size(size, metres):
 def test_a_plan_with_no_building_apart_stores_none():
     assert RoomGraph([Reading(PRIMARY, _answer([]))]).as_json()["apart"] == []
     assert RoomGraph([Reading(PRIMARY, None, "not JSON")]).as_json()["apart"] == []     # and is not read again for it
+
+
+@pytest.mark.parametrize("said, stored", [("no", "no"), ("yes", "yes"), (None, "not stated")])
+def test_fr1221_whether_the_total_counts_the_rooms_apart_is_stored(said, stored):
+    answer = {**_answer([]), **({"apart_counted": said} if said else {})}
+    assert RoomGraph([Reading(PRIMARY, answer)]).as_json()["apart_counted"] == stored

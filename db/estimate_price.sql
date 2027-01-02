@@ -650,13 +650,16 @@ $$;
 -- or only its room graph saw. NULL with no garage, one taken off already
 -- (sized, or its area printed), a total that leaves it out or a sum of
 -- rooms (its largest plan's), a garage converted to a room, and where it
--- would be over a quarter of the living area (a flat's, in a block).
+-- would be over a quarter of the living area (a flat's, in a block). One in
+-- a building apart whose size the room graph's model read (its apart) is
+-- that size, not the typical one, up to 40%; NULL where the total leaves
+-- the buildings apart out, or the settled size is the house's own plan's.
 CREATE FUNCTION garage_to_take_off(p_listing_id text) RETURNS numeric LANGUAGE sql STABLE AS $$
 WITH plans AS (
     SELECT f.*, CASE WHEN jsonb_typeof(f.rooms) = 'array' THEN f.rooms ELSE '[]' END AS named
     FROM listing_floorplans f WHERE f.listing_id = p_listing_id
 ), largest AS (
-    SELECT area_source, area_excludes_garage FROM plans
+    SELECT area_source, area_excludes_garage, area_sqft, room_graph FROM plans
     WHERE area_sqft IS NOT NULL ORDER BY area_sqft DESC, image_key LIMIT 1
 ), garage AS (
     SELECT bool_or(p.area_garage_sqft IS NOT NULL OR EXISTS (
@@ -673,14 +676,25 @@ WITH plans AS (
                                                    THEN fl->'rooms' ELSE '[]' END) room
                WHERE room ~* 'garage|car ?port' AND room !~* 'conver|former')) AS there
     FROM plans p
+), apart AS (                   -- garages in a building apart, as the room graph's model read them
+    SELECT count(*) > 0 AS there,
+           sum((r->'size_m'->>0)::numeric * (r->'size_m'->>1)::numeric) AS m2,
+           coalesce(bool_and(jsonb_typeof(r->'size_m') = 'array'), false) AS sized
+    FROM largest l,
+         jsonb_array_elements(CASE WHEN jsonb_typeof(l.room_graph->'apart') = 'array'
+                                   THEN l.room_graph->'apart' ELSE '[]' END) r
+    WHERE r->>'room' ~* 'garage|car ?port' AND r->>'room' !~* 'conver|former'
 )
-SELECT t.m2
+SELECT round(t.m2, 1)
 FROM largest l
 CROSS JOIN garage g
+CROSS JOIN apart a
 JOIN v_plan_sizes ps ON ps.listing_id = p_listing_id
-CROSS JOIN LATERAL (SELECT typical_garage_m2() AS m2 WHERE g.there AND NOT g.sized) t
+CROSS JOIN LATERAL (SELECT CASE WHEN a.sized THEN a.m2 ELSE typical_garage_m2() END AS m2
+                    WHERE g.there AND NOT g.sized) t
 WHERE l.area_source = 'TOTAL' AND NOT coalesce(l.area_excludes_garage, false)
-  AND t.m2 <= 0.25 * ps.living_sqft / 10.764
+  AND NOT (a.there AND (coalesce(l.room_graph->>'apart_counted', '') = 'no' OR ps.size_sqft < 0.98 * l.area_sqft))
+  AND t.m2 <= (CASE WHEN a.sized THEN 0.4 ELSE 0.25 END) * ps.living_sqft / 10.764
 $$;
 
 
@@ -688,16 +702,24 @@ $$;
 -- (FR-12.21): a garden office, a studio, an outbuilding. They are the rooms
 -- the room graph's model read as apart, at the size it read on the plan
 -- (room_graph's apart); else those on a floor of their own ("outbuilding",
--- "Building 2"), or named as one, at the size OCR read. A garage is taken
--- off already (floorplan_living_sqft). NULL with none, where the plan's
--- total leaves them out (area_with_parts_sqft), under 6 m² (a shed) and
--- over 40% of the living area (no house then, or a misread).
+-- "Building 2"), or named as one, at the size OCR read. A garage is
+-- garage_to_take_off's. NULL with none, under 6 m² (a shed), over 40% of the
+-- living area (no house then, or a misread), and where the area the house
+-- is valued at has none in it:
+--   - the plans' settled size is the house's own, smaller than the largest
+--     plan's, which has the other building too;
+--   - the plan prints the total with its parts besides, or says its total
+--     leaves them out (room_graph's apart_counted: "no").
+-- Where the plan does not say, the total is taken to count them, unless the
+-- house without them would be smaller than its own rooms, or its own
+-- certificate's area is nearer the total than the total without them.
 CREATE FUNCTION outbuilding_m2(p_listing_id text) RETURNS numeric LANGUAGE sql STABLE AS $$
 WITH plan AS (                  -- the plan its area is from: the largest
     SELECT CASE WHEN jsonb_typeof(f.rooms) = 'array' THEN f.rooms ELSE '[]' END AS rooms,
            CASE WHEN jsonb_typeof(f.room_graph->'floors') = 'array' THEN f.room_graph->'floors' ELSE '[]' END AS floors,
            CASE WHEN jsonb_typeof(f.room_graph->'apart') = 'array' THEN f.room_graph->'apart' ELSE '[]' END AS apart,
-           f.area_with_parts_sqft
+           coalesce(f.room_graph->>'apart_counted', 'not stated') AS counted,
+           f.area_sqft, f.area_with_parts_sqft
     FROM listing_floorplans f
     WHERE f.listing_id = p_listing_id AND f.area_sqft IS NOT NULL
     ORDER BY f.area_sqft DESC, f.image_key LIMIT 1
@@ -711,32 +733,51 @@ WITH plan AS (                  -- the plan its area is from: the largest
          jsonb_array_elements_text(CASE WHEN jsonb_typeof(fl->'rooms') = 'array' THEN fl->'rooms' ELSE '[]' END) room
 ), seen AS (                    -- the rooms apart the model read a size of
     SELECT regexp_replace(lower(r->>'room'), '[^a-z0-9]', '', 'g') AS key,
+           r->>'room' ~* 'garage|car ?port|porch' AS garage,
            (r->'size_m'->>0)::numeric * (r->'size_m'->>1)::numeric AS m2
     FROM plan p, jsonb_array_elements(p.apart) r
     WHERE jsonb_typeof(r->'size_m') = 'array' AND jsonb_array_length(r->'size_m') = 2
-      AND r->>'room' !~* 'garage|car ?port|porch'
-), sized AS (                   -- the plan's rooms with their dimensions
-    SELECT r->>'name' AS name, regexp_replace(lower(r->>'name'), '[^a-z0-9]', '', 'g') AS key,
-           (r->'size_m'->>0)::numeric * (r->'size_m'->>1)::numeric AS m2
-    FROM plan p, jsonb_array_elements(p.rooms) r
-    WHERE coalesce(r->>'kind', '') NOT IN ('garage', 'porch') AND length(coalesce(r->>'name', '')) > 2
-      AND jsonb_typeof(r->'size_m') = 'array' AND jsonb_array_length(r->'size_m') = 2
-), apart AS (
-    SELECT sum(m2) AS m2 FROM (
-        SELECT m2 FROM seen
-        UNION ALL
-        SELECT s.m2 FROM sized s
-        WHERE NOT EXISTS (SELECT 1 FROM seen WHERE starts_with(seen.key, s.key) OR starts_with(s.key, seen.key))
-          AND (s.name ~* 'garden (office|studio)|summer ?house|out ?-?building|log cabin'
-               OR (EXISTS (SELECT 1 FROM drawn d WHERE d.apart AND starts_with(d.key, s.key))
-                   AND NOT EXISTS (SELECT 1 FROM drawn d WHERE NOT d.apart AND starts_with(d.key, s.key))))
-    ) rooms
+), sized AS (                   -- the plan's rooms with their dimensions, and whether they are apart
+    SELECT z.m2, z.was_seen,
+           z.name ~* 'garden (office|studio)|summer ?house|out ?-?building|log cabin'
+           OR (EXISTS (SELECT 1 FROM drawn d WHERE d.apart AND starts_with(d.key, z.key))
+               AND NOT EXISTS (SELECT 1 FROM drawn d WHERE NOT d.apart AND starts_with(d.key, z.key))) AS apart
+    FROM (
+        SELECT r.name, r.m2, r.key,
+               EXISTS (SELECT 1 FROM seen WHERE starts_with(seen.key, r.key) OR starts_with(r.key, seen.key)) AS was_seen
+        FROM (
+            SELECT r->>'name' AS name, regexp_replace(lower(r->>'name'), '[^a-z0-9]', '', 'g') AS key,
+                   (r->'size_m'->>0)::numeric * (r->'size_m'->>1)::numeric AS m2
+            FROM plan p, jsonb_array_elements(p.rooms) r
+            WHERE coalesce(r->>'kind', '') NOT IN ('garage', 'porch') AND length(coalesce(r->>'name', '')) > 2
+              AND jsonb_typeof(r->'size_m') = 'array' AND jsonb_array_length(r->'size_m') = 2
+        ) r
+    ) z
+), found AS (
+    SELECT (SELECT sum(m2) FROM (SELECT m2 FROM seen WHERE NOT garage
+                                 UNION ALL
+                                 SELECT m2 FROM sized WHERE apart AND NOT was_seen) rooms) AS m2,
+           (SELECT sum(m2) FROM sized WHERE NOT apart AND NOT was_seen) AS house_rooms_m2
+), house AS (
+    SELECT ps.size_sqft, ps.living_sqft / 10.764 AS living_m2,
+           ps.living_sqft / 10.764 - coalesce(garage_to_take_off(p_listing_id), 0) AS m2,
+           (SELECT ec.floor_m2 FROM listings li
+            JOIN dwellings d ON d.id = li.dwelling_id
+            JOIN epc_certificates ec ON ec.certificate_id = d.epc_certificate_id
+            WHERE li.listing_id = p_listing_id AND ec.floor_m2 > 0) AS certificate_m2
+    FROM v_plan_sizes ps WHERE ps.listing_id = p_listing_id
 )
-SELECT round(a.m2, 1)
-FROM apart a
+SELECT round(f.m2, 1)
+FROM found f
 CROSS JOIN plan p
-JOIN v_plan_sizes ps ON ps.listing_id = p_listing_id
-WHERE p.area_with_parts_sqft IS NULL AND a.m2 >= 6 AND a.m2 <= 0.4 * ps.living_sqft / 10.764
+CROSS JOIN house h
+WHERE f.m2 >= 6 AND f.m2 <= 0.4 * h.living_m2
+  AND h.size_sqft >= 0.98 * p.area_sqft
+  AND p.area_with_parts_sqft IS NULL
+  AND (p.counted = 'yes'
+       OR (p.counted <> 'no'
+           AND h.m2 - f.m2 >= coalesce(f.house_rooms_m2, 0)
+           AND coalesce(abs(h.m2 - f.m2 - h.certificate_m2) <= abs(h.m2 - h.certificate_m2), true)))
 $$;
 
 

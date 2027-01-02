@@ -137,5 +137,10 @@ async def test_fr1221_a_graph_with_a_building_apart_and_no_size_of_it_is_read_ag
         first = plans[0]
         await set_graph(conn, *first, {"floors": floors})
         assert [p for p in await graphs_to_read(conn) if p[0] in IDS] == [first]
+        apart = [{"room": "Office", "size": "", "size_m": None}]
+        await set_graph(conn, *first, {"floors": floors, "apart": apart})              # before it read what the total counts
+        assert [p for p in await graphs_to_read(conn) if p[0] in IDS] == [first]
+        await set_graph(conn, *first, {"floors": floors, "apart": apart, "apart_counted": "not stated"})
+        assert [p for p in await graphs_to_read(conn) if p[0] in IDS] == []
         await set_graph(conn, *first, {"floors": floors, "apart": []})
         assert [p for p in await graphs_to_read(conn) if p[0] in IDS] == []
